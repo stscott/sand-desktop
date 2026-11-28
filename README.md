@@ -77,7 +77,7 @@ sand-desktop ctl pour X Y AMOUNT       # drop a heap of AMOUNT grains centred on
 sand-desktop ctl dissolve ADDRESS|active  # crumble a window into sand, then close it (target required)
 sand-desktop ctl status                # grid, state (active/idle/hidden), grains, steps
 sand-desktop ctl quit
-sand-desktop debug-render --scenario dune|window-slide|dissolve [--frames N] [--out PREFIX]
+sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike [--frames N] [--out PREFIX]
 ```
 
 The control socket is `$XDG_RUNTIME_DIR/sand-desktop.sock`. The binary is also linked as

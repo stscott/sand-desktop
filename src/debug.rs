@@ -209,7 +209,7 @@ pub fn main(args: &[String]) -> i32 {
     let o = match parse(args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("debug-render: {e}\nusage: sand-desktop debug-render --scenario dune|window-slide|dissolve [--frames N] [--out PREFIX]");
+            eprintln!("debug-render: {e}\nusage: sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike [--frames N] [--out PREFIX]");
             return 2;
         }
     };
