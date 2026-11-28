@@ -80,6 +80,11 @@ const PIVOT: V2 = [0.0, -80.0];
 const REAR: V2 = [-42.0, -48.0];
 const PIVOT_ROLLED: V2 = [0.0, -56.0];
 const TROT: f32 = 380.0;
+/// The dig: both front paws rake across one spot (local x), alternating, one scrape each
+/// DIG_SCRAPE seconds; the dug sand lands in a spoil heap between and behind the hind legs.
+const DIG_X: f32 = 80.0;
+const DIG_SCRAPE: f32 = 0.15;
+const GRAVITY: f32 = 900.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
@@ -115,7 +120,10 @@ pub struct Pug {
     /// The current bite got its grains (sucks are read back asynchronously).
     bitten: bool,
     bite_t: f32,
-    dig_t: f32,
+    /// Ground under the hole and behind the hind feet at the last scrape: (x, y) pixels each.
+    dig_ground: [f32; 4],
+    /// The last suck was a dig scrape (its grains may arrive after the state moved on to Eat).
+    dig_suck: bool,
     tongue: f32,
     flick: f32,
     head_dip: f32,
@@ -171,7 +179,8 @@ impl Pug {
             dry_t: 0.0,
             bitten: false,
             bite_t: 0.0,
-            dig_t: 0.0,
+            dig_ground: [0.0; 4],
+            dig_suck: false,
             tongue: 0.0,
             flick: 0.0,
             head_dip: 0.0,
@@ -270,9 +279,22 @@ impl Pug {
         self.world(self.head_pt(NOSE))
     }
 
-    /// Front of the near front paw, where it digs.
+    /// The dig spot: under the front paws as they rake.
     fn paw(&self) -> V2 {
-        self.world([HIPS[3][0] + 22.0, 0.0])
+        self.world([DIG_X, 0.0])
+    }
+
+    /// A front paw (local) while digging: reach forward lifted, then touch down at the front
+    /// of the spot and rake back across it. The near paw scrapes on even DIG_SCRAPE ticks, the
+    /// far one on odd ticks; a scrape starts at touchdown.
+    fn dig_paw(&self, near: bool) -> V2 {
+        let ph = (self.state_t / (2.0 * DIG_SCRAPE) + if near { 0.5 } else { 0.0 }).fract();
+        if ph < 0.5 {
+            let u = ph / 0.5;
+            [DIG_X - 12.0 + 24.0 * smooth(u), -12.0 * (u * std::f32::consts::PI).sin()]
+        } else {
+            [DIG_X + 12.0 - 24.0 * (ph - 0.5) / 0.5, 0.0]
+        }
     }
 
     fn update_hit(&mut self) {
@@ -436,12 +458,15 @@ impl Creature for Pug {
                 }
             }
             State::Dig => {
-                self.dig_t += dt;
-                if self.dig_t > 0.15 {
-                    self.dig_t = 0.0;
+                let tick = (self.state_t / DIG_SCRAPE).floor();
+                if tick != ((self.state_t - dt) / DIG_SCRAPE).floor() {
+                    // A paw touches down: scoop from right under it.
                     let p = self.paw();
-                    let gy = env.ground(p[0]);
-                    suck = Some(Suck { x: p[0] / env.cell, y: (gy + 6.0 * s) / env.cell, r: 18.0 * s / env.cell, max: 60 });
+                    let gy = env.ground(p[0].clamp(0.0, env.w_px - 1.0));
+                    let bx = self.world([-60.0, 0.0])[0];
+                    self.dig_ground = [p[0], gy, bx, env.ground(bx.clamp(0.0, env.w_px - 1.0))];
+                    suck = Some(Suck { x: p[0] / env.cell, y: (gy + 5.0 * s) / env.cell, r: 13.0 * s / env.cell, max: 60 });
+                    self.dig_suck = true;
                 }
                 if self.state_t > 2.4 {
                     self.set(State::Eat);
@@ -461,6 +486,7 @@ impl Creature for Pug {
                     self.ground_at_mouth = gy;
                     let left = self.appetite as u64 - self.eaten.min(self.appetite as u64);
                     suck = Some(Suck { x: x / env.cell, y: (gy + 8.0 * s) / env.cell, r: 14.0 * s / env.cell, max: (left as u32).clamp(1, 220) });
+                    self.dig_suck = false;
                     if !self.bitten && (self.bite_t - dt) < 0.16 {
                         let n = self.nose();
                         self.dust([n[0], gy], 2, rng);
@@ -545,7 +571,7 @@ impl Creature for Pug {
 
         // Particles: eaten grains into the mouth, flying grains land back in the sand, dust fades.
         let mouth = self.mouth();
-        self.flyers.update(dt, env, mouth, 520.0 * s, 900.0 * s);
+        self.flyers.update(dt, env, mouth, 520.0 * s, GRAVITY * s);
         self.emotes.update(dt, s);
         self.update_hit();
         suck
@@ -564,12 +590,25 @@ impl Creature for Pug {
             }
         }
         let s = self.s;
-        if self.state == State::Dig {
-            // Dug sand flies backwards between the legs and lands behind.
-            for g in grains {
-                let pos = [(g[0] as f32 + 0.5) * cell, (g[1] as f32 + 0.5) * cell - 4.0 * s];
-                let vel = [-self.facing * (220.0 + rng.f() * 300.0) * s, -(220.0 + rng.f() * 220.0) * s];
-                self.flyers.throw(pos, vel, g[2], 3.4 * s.max(0.7));
+        if self.dig_suck {
+            // Dug sand flicks back between the legs in short, low arcs and lands in a spoil heap
+            // from just behind the hole to just behind the hind feet.
+            let g = GRAVITY * s;
+            let [x0, g0, x1, g1] = self.dig_ground;
+            for gr in grains {
+                let pos = [(gr[0] as f32 + 0.5) * cell, (gr[1] as f32 + 0.5) * cell - 4.0 * s];
+                let local = 30.0 - 125.0 * rng.f().powf(0.8);
+                let tx = self.x + local * s * self.facing;
+                let k = if (x1 - x0).abs() > 1.0 { (tx - x0) / (x1 - x0) } else { 0.0 };
+                let dy = g0 + (g1 - g0) * k - pos[1];
+                let mut vy = -(150.0 + rng.f() * 90.0) * s;
+                if vy * vy + 2.0 * g * dy < 0.0 {
+                    // Uphill: throw just high enough.
+                    vy = -(2.0 * g * -dy).sqrt() * 1.15 - 20.0 * s;
+                }
+                let t = (-vy + (vy * vy + 2.0 * g * dy).max(0.0).sqrt()) / g;
+                let vel = [(tx - pos[0]) / t.max(0.05), vy];
+                self.flyers.throw(pos, vel, gr[2], 3.4 * s.max(0.7));
             }
         } else {
             self.dry_t = 0.0;
@@ -625,9 +664,8 @@ impl Creature for Pug {
         for (i, hip) in HIPS.iter().enumerate() {
             let a = 2.0 * std::f32::consts::PI * (self.phase + LEG_PHASE[i]);
             let mut foot = [hip[0] + a.sin() * 16.0 * self.walk, -(a.cos().max(0.0)) * 10.0 * self.walk];
-            if self.state == State::Dig && i >= 1 && i % 2 == 1 {
-                let k = (self.state_t * 14.0 + i as f32 * 1.6).sin();
-                foot = [hip[0] + 10.0 + 14.0 * k, -6.0 - 6.0 * k.max(0.0)];
+            if self.state == State::Dig && i % 2 == 1 {
+                foot = self.dig_paw(i == 3);
             }
             if i % 2 == 1 {
                 foot[0] += e * if i == 3 { 14.0 } else { -6.0 };
