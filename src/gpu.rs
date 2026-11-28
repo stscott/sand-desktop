@@ -635,6 +635,12 @@ impl Sim {
 
     /// Blocking grid readback (headless debug rendering only).
     pub fn read_grid_blocking(&mut self, gpu: &Gpu) -> Vec<u32> {
+        // An async grid readback may be pending (edits): finish and drop it first, the
+        // buffer can't take a new copy while mapped. Its edits are retried by the caller.
+        if self.grid_rb.in_flight {
+            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            let _ = self.grid_rb.take(|_| ());
+        }
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(&self.grid, 0, &self.grid_rb.buf, 0, (self.gw * self.gh * 4) as u64);
         gpu.queue.submit([enc.finish()]);

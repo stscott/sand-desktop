@@ -360,19 +360,37 @@ impl App {
         let gw = o.width.div_ceil(cell);
         let gh = o.height.div_ceil(cell);
         if o.sim.as_ref().map(|s| (s.gw, s.gh)) != Some((gw, gh)) {
-            let restored = persist::load(&o.name, gw, gh);
-            let cells = match restored {
-                Some((cells, colony)) => {
-                    eprintln!("sand-desktop: restored the sand{} from disk", if colony.is_some() { " and the ant colony" } else { "" });
-                    o.colony = colony;
-                    if let Some(c) = &o.colony {
-                        o.ant_rect = [c.x0, c.y0, c.w, c.h];
-                    }
-                    cells
+            let cells = if let Some(old) = o.sim.as_mut() {
+                // The surface changed size while running (the bar hides in fullscreen, an
+                // output reconfigures): keep the live sand, read back from the GPU, aligned
+                // to the bottom. The disk copy is only for startup; it may be older.
+                let (ow, oh) = (old.gw as usize, old.gh as usize);
+                let src = old.read_grid_blocking(gpu);
+                let (nw, nh) = (gw as usize, gh as usize);
+                let mut cells = vec![0u32; nw * nh];
+                for y in 0..nh.min(oh) {
+                    let (sy, dy) = (oh - 1 - y, nh - 1 - y);
+                    let n = nw.min(ow);
+                    cells[dy * nw..dy * nw + n].copy_from_slice(&src[sy * ow..sy * ow + n]);
                 }
-                None => {
-                    o.colony = None;
-                    Grid::initial(gw as i32, gh as i32, self.cfg.density, self.cfg.wind, &mut self.rng).data
+                eprintln!("sand-desktop: {} resized {ow}x{oh} -> {nw}x{nh} cells; sand carried over", o.name);
+                // Colony coordinates no longer line up; the ants will found a new one.
+                o.colony = None;
+                cells
+            } else {
+                match persist::load(&o.name, gw, gh) {
+                    Some((cells, colony)) => {
+                        eprintln!("sand-desktop: restored the sand{} from disk", if colony.is_some() { " and the ant colony" } else { "" });
+                        o.colony = colony;
+                        if let Some(c) = &o.colony {
+                            o.ant_rect = [c.x0, c.y0, c.w, c.h];
+                        }
+                        cells
+                    }
+                    None => {
+                        o.colony = None;
+                        Grid::initial(gw as i32, gh as i32, self.cfg.density, self.cfg.wind, &mut self.rng).data
+                    }
                 }
             };
             o.grains = cells.iter().filter(|&&v| v != 0).count();
@@ -691,7 +709,11 @@ impl App {
                     o.idle_steps += steps;
                     if o.idle_steps >= settle && o.running {
                         o.running = false;
-                        eprintln!("sand-desktop: {} settled after {} steps", o.name, sim.step);
+                        // Something moved since the last save: the 5-minute save picks it up.
+                        o.save_dirty = true;
+                        if !o.zoo.active() {
+                            eprintln!("sand-desktop: {} settled after {} steps", o.name, sim.step);
+                        }
                     }
                 } else {
                     o.idle_steps = 0;
