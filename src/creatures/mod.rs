@@ -1,0 +1,502 @@
+//! Creatures that visit the sand: the elephant (eats the excess) and surprise visitors (the
+//! pug, ...). A creature runs on the CPU (state machine, rig, particles) and talks to the GPU
+//! through a small per-frame interface:
+//!
+//! - a suck request (grains within a radius are removed from the grid and handed back to
+//!   [`Creature::sucked`] with their colours),
+//! - drops: grains it puts back ([`Creature::drops`], pixels + grain value; they appear in the
+//!   first free cell at or above the point and then fall),
+//! - a [`Rig`] uniform drawn by its own WGSL function `fs_<name>` in `<name>.wgsl`,
+//! - particles (grains in flight, dust, emote hearts: see [`Flyers`] and [`Emotes`]).
+//!
+//! Adding a creature: write `<name>.rs` (a type implementing [`Creature`] plus a `pub const
+//! SPEC: Spec`) and `<name>.wgsl` (`fn fs_<name>(p: vec2<f32>) -> vec4<f32>` drawing from the
+//! `rig` uniform; p is in surface pixels), declare `pub mod <name>;` below and add
+//! `<name>::SPEC` to [`REGISTRY`]. The scheduler, `ctl visit <name>`, the quiet rule, petting
+//! (input box) and the debug scenario `visit:<name>` then work for it. Its config keys are
+//! read with [`Config::num`] (`<name>_scale`, `<name>_visits_per_hour`, ...).
+
+use crate::config::{Config, Palette};
+use crate::grid::{PACKED, Rng};
+
+pub mod elephant;
+pub mod pug;
+
+/// Every creature. Ids (the `rig.on` value its shader is selected by) are the index + 1.
+pub const REGISTRY: &[Spec] = &[elephant::SPEC, pug::SPEC];
+
+pub const TRUNK_JOINTS: usize = 12;
+pub const MAX_PARTICLES: usize = 8192;
+
+/// A registry entry.
+pub struct Spec {
+    pub name: &'static str,
+    /// Its drawing: defines `fn fs_<name>(p: vec2<f32>) -> vec4<f32>`.
+    pub wgsl: &'static str,
+    /// Comes on its own at `<name>_visits_per_hour` (Poisson; this is the default rate).
+    /// The elephant is not a surprise visitor (it comes for the grain cap and `ctl feed`).
+    pub surprise: bool,
+    pub default_visits_per_hour: f32,
+    /// Make one that walks in now.
+    pub spawn: fn(env: &Env, cfg: &Config, rng: &mut Rng) -> Box<dyn Creature>,
+}
+
+/// The registry id (rig.on) of a creature.
+pub fn id_of(name: &str) -> u32 {
+    REGISTRY.iter().position(|s| s.name == name).map_or(0, |i| i as u32 + 1)
+}
+
+pub fn spec(name: &str) -> Option<&'static Spec> {
+    REGISTRY.iter().find(|s| s.name == name)
+}
+
+/// The render shader: the shared part plus every creature's drawing and the dispatch entry
+/// point that picks one by `rig.on`.
+pub fn shader_source(base: &str) -> String {
+    let mut s = String::from(base);
+    let mut dispatch = String::from("@fragment\nfn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {\n    switch rig.on {\n");
+    for (i, c) in REGISTRY.iter().enumerate() {
+        s.push('\n');
+        s.push_str(c.wgsl);
+        dispatch += &format!("        case {}u: {{ return fs_{}(in.px); }}\n", i + 1, c.name);
+    }
+    dispatch += "        default: { return vec4<f32>(0.0); }\n    }\n}\n";
+    s.push('\n');
+    s.push_str(&dispatch);
+    s
+}
+
+/// What a creature sees: the resting pile height per grid column (cells), the number of
+/// window-coloured grains per column, and the surface size.
+pub struct Env<'a> {
+    pub heights: &'a [u32],
+    pub colored: &'a [u32],
+    /// Pixels per cell.
+    pub cell: f32,
+    pub w_px: f32,
+    pub h_px: f32,
+}
+
+impl Env<'_> {
+    /// Ground (top of the resting pile) at pixel column `x`, in pixels from the top.
+    pub fn ground(&self, x: f32) -> f32 {
+        if self.heights.is_empty() {
+            return self.h_px;
+        }
+        let c = ((x / self.cell) as i32).clamp(0, self.heights.len() as i32 - 1) as usize;
+        self.h_px - self.heights[c] as f32 * self.cell
+    }
+
+    /// Grains resting in piles (approximate total).
+    pub fn pile_grains(&self) -> u64 {
+        self.heights.iter().map(|&h| h as u64).sum()
+    }
+
+    /// Best column (pixels) to eat at, between `lo` and `hi`: tall heaps and window-coloured
+    /// grains first. Returns the x and its score (0 when there is nothing worth eating).
+    pub fn best_heap(&self, lo: f32, hi: f32) -> (f32, f32) {
+        let n = self.heights.len();
+        if n == 0 {
+            return ((lo + hi) * 0.5, 0.0);
+        }
+        let floor = {
+            let mut hs: Vec<u32> = self.heights.to_vec();
+            hs.sort_unstable();
+            hs[n / 5] as f32
+        };
+        let (c0, c1) = (((lo / self.cell) as usize).min(n - 1), ((hi / self.cell) as usize).min(n - 1));
+        let win = 30usize;
+        let mut best = (c0, 0.0f32);
+        let mut c = c0;
+        while c <= c1 {
+            let a = c.saturating_sub(win);
+            let b = (c + win).min(n - 1);
+            let mut s = 0.0;
+            for k in a..=b {
+                s += (self.heights[k] as f32 - floor).max(0.0) + 1.5 * self.colored[k] as f32;
+            }
+            s /= (b - a + 1) as f32;
+            if s > best.1 {
+                best = (c, s);
+            }
+            c += 4;
+        }
+        (best.0 as f32 * self.cell + self.cell * 0.5, best.1)
+    }
+}
+
+/// Remove grains within `r` cells of (x, y) (cell coords), at most `max` this frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Suck {
+    pub x: f32,
+    pub y: f32,
+    pub r: f32,
+    pub max: u32,
+}
+
+/// Rig uniform for the render shader (all positions in surface pixels). The field names are
+/// the elephant's; other creatures reuse the slots freely and document their meaning in their
+/// `.wgsl`. `on` and `bbox` (the quad drawn) are set by every creature.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Rig {
+    /// Registry id of the creature drawn (0 = none); see [`id_of`].
+    pub on: u32,
+    pub _p: [u32; 3],
+    pub bbox: [f32; 4],
+    /// body ellipse: cx, cy, rx, ry
+    pub body: [f32; 4],
+    /// head circle: cx, cy, r, smooth-union radius
+    pub head: [f32; 4],
+    /// cheek circle: cx, cy, r, chew (0..1)
+    pub cheek: [f32; 4],
+    /// ear ellipse: cx, cy, rx, ry
+    pub ear: [f32; 4],
+    /// ear angle, facing (+1/-1 with turn squash), blink (0..1), outline width
+    pub misc: [f32; 4],
+    /// eye: cx, cy, r, _
+    pub eye: [f32; 4],
+    /// tusk: ax, ay, bx, by
+    pub tusk: [f32; 4],
+    /// legs: hip.xy, foot.xy (0, 1 far side; 2, 3 near side)
+    pub legs: [[f32; 4]; 4],
+    /// hip radius, foot radius, _, _
+    pub leg_r: [f32; 4],
+    /// tail: base.xy, tip.xy
+    pub tail: [f32; 4],
+    /// trunk joints: x, y, radius, _
+    pub trunk: [[f32; 4]; TRUNK_JOINTS],
+    /// mouth: cx, cy, r, open (0..1)
+    pub mouth: [f32; 4],
+    pub body_col: [f32; 4],
+    pub dark_col: [f32; 4],
+    pub ear_col: [f32; 4],
+    pub tip_col: [f32; 4],
+}
+
+/// A particle: position in pixels, the grain value (for its colour), size (half-width) in
+/// pixels. A value below 0x100 draws an emote heart in the theme accent with alpha v/255.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Particle {
+    pub x: f32,
+    pub y: f32,
+    pub v: u32,
+    pub size: f32,
+}
+
+pub trait Creature {
+    /// Registry name.
+    fn name(&self) -> &'static str;
+    /// Advance by `dt` seconds. Returns a suck request for this frame, if any.
+    fn update(&mut self, dt: f32, env: &Env, rng: &mut Rng) -> Option<Suck>;
+    /// Grains removed from the grid by the last suck: (cell x, cell y, value, ok).
+    fn sucked(&mut self, grains: &[[u32; 4]], cell: f32, rng: &mut Rng);
+    /// Fill the rig uniform (`on` = its registry id) and append particles for this frame.
+    fn draw(&self, rig: &mut Rig, particles: &mut Vec<Particle>, pal: &Palette);
+    /// Grains eaten (removed from the grid) so far.
+    fn eaten(&self) -> u64;
+    /// Gone from the screen.
+    fn finished(&self) -> bool;
+    /// One-line description for logs and `ctl status`.
+    fn status(&self) -> String;
+    /// Where small things (ants) should run from: (x, y, radius) in pixels.
+    fn danger(&self) -> Option<(f32, f32, f32)> {
+        None
+    }
+    /// Wrap up quickly and leave (a game started).
+    fn hurry(&mut self);
+    /// Grains to put back into the grid (pixels, value): sneezes, digging, spraying.
+    fn drops(&mut self) -> Vec<(f32, f32, u32)> {
+        Vec::new()
+    }
+    /// Clickable box in pixels (x0, y0, x1, y1): while Some, clicks there come to it.
+    fn hitbox(&self) -> Option<[f32; 4]> {
+        None
+    }
+    /// Petted (clicked) at a point (pixels); `held` while the button stays down and moves.
+    fn pet(&mut self, _at: (f32, f32), _held: bool) {}
+    /// The pointer is over it (pixels), or the button was released / the pointer left (None).
+    fn look(&mut self, _at: Option<(f32, f32)>) {}
+    /// Times petted this visit.
+    fn pets(&self) -> u32 {
+        0
+    }
+}
+
+/// Shared particle helper: grains flying into a mouth/nozzle, grains thrown through the air
+/// that land back in the sand (they become drops), and dust that fades.
+#[derive(Default)]
+pub struct Flyers {
+    parts: Vec<Flyer>,
+    drops: Vec<(f32, f32, u32)>,
+}
+
+struct Flyer {
+    pos: [f32; 2],
+    vel: [f32; 2],
+    v: u32,
+    kind: u8,
+    life: f32,
+    size: f32,
+}
+
+impl Flyers {
+    /// A grain pulled into `target` (passed to `update`), vanishing when it gets there.
+    pub fn eat(&mut self, pos: [f32; 2], v: u32, size: f32) {
+        self.push(Flyer { pos, vel: [0.0, -40.0], v, kind: 0, life: 0.0, size });
+    }
+    /// A grain thrown with a velocity (px/s); it falls and lands back in the sand.
+    pub fn throw(&mut self, pos: [f32; 2], vel: [f32; 2], v: u32, size: f32) {
+        self.push(Flyer { pos, vel, v, kind: 1, life: 0.0, size });
+    }
+    /// A puff of dust (fades in 0.6 s, not put back).
+    pub fn dust(&mut self, pos: [f32; 2], vel: [f32; 2], v: u32, size: f32) {
+        self.push(Flyer { pos, vel, v, kind: 2, life: 0.0, size });
+    }
+    fn push(&mut self, f: Flyer) {
+        if self.parts.len() < 4000 {
+            self.parts.push(f);
+        }
+    }
+    /// Move everything; `target` is where eaten grains go, `speed` how fast (px/s).
+    /// `gravity` in px/s². Landed thrown grains become drops.
+    pub fn update(&mut self, dt: f32, env: &Env, target: [f32; 2], speed: f32, gravity: f32) {
+        for p in &mut self.parts {
+            p.life += dt;
+            match p.kind {
+                0 => {
+                    let d = [target[0] - p.pos[0], target[1] - p.pos[1]];
+                    let dl = (d[0] * d[0] + d[1] * d[1]).sqrt().max(0.5);
+                    let k = (20.0 * dt).min(1.0);
+                    p.vel = [p.vel[0] * (1.0 - k) + d[0] / dl * speed * k, p.vel[1] * (1.0 - k) + d[1] / dl * speed * k];
+                    let step = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1]).sqrt() * dt;
+                    if step >= dl || p.life > 0.8 {
+                        p.life = -1.0;
+                    } else {
+                        p.pos = [p.pos[0] + p.vel[0] * dt, p.pos[1] + p.vel[1] * dt];
+                    }
+                }
+                1 => {
+                    p.vel[1] += gravity * dt;
+                    p.pos = [p.pos[0] + p.vel[0] * dt, p.pos[1] + p.vel[1] * dt];
+                    let x = p.pos[0].clamp(0.0, env.w_px - 1.0);
+                    let g = env.ground(x);
+                    if p.vel[1] > 0.0 && p.pos[1] >= g - 1.0 {
+                        self.drops.push((x, g - 0.5 * env.cell, p.v & !PACKED));
+                        p.life = -1.0;
+                    } else if p.life > 4.0 || p.pos[0] < -50.0 || p.pos[0] > env.w_px + 50.0 {
+                        p.life = -1.0;
+                    }
+                }
+                _ => {
+                    p.vel[1] += gravity * 0.33 * dt;
+                    p.pos = [p.pos[0] + p.vel[0] * dt, p.pos[1] + p.vel[1] * dt];
+                    if p.life > 0.6 {
+                        p.life = -1.0;
+                    }
+                }
+            }
+        }
+        self.parts.retain(|p| p.life >= 0.0);
+    }
+    /// Landed grains to hand back via [`Creature::drops`].
+    pub fn take_drops(&mut self) -> Vec<(f32, f32, u32)> {
+        std::mem::take(&mut self.drops)
+    }
+    pub fn draw(&self, out: &mut Vec<Particle>) {
+        for p in &self.parts {
+            out.push(Particle { x: p.pos[0], y: p.pos[1], v: p.v, size: p.size });
+        }
+    }
+}
+
+/// Shared emotes: hearts that float up and fade (drawn by the particle pass in the theme
+/// accent colour).
+#[derive(Default)]
+pub struct Emotes {
+    hearts: Vec<([f32; 2], f32, f32)>,
+}
+
+impl Emotes {
+    pub fn heart(&mut self, pos: [f32; 2], phase: f32) {
+        if self.hearts.len() < 24 {
+            self.hearts.push((pos, 0.0, phase));
+        }
+    }
+    /// `scale`: creature size factor (rise speed and heart size).
+    pub fn update(&mut self, dt: f32, scale: f32) {
+        for h in &mut self.hearts {
+            h.1 += dt;
+            h.0[1] -= 46.0 * scale * dt;
+            h.0[0] += 14.0 * scale * dt * (h.2 + h.1 * 4.0).sin();
+        }
+        self.hearts.retain(|h| h.1 < 1.6);
+    }
+    pub fn draw(&self, out: &mut Vec<Particle>, scale: f32) {
+        for h in &self.hearts {
+            let a = (1.0 - h.1 / 1.6).clamp(0.0, 1.0) * (h.1 / 0.15).min(1.0);
+            out.push(Particle { x: h.0[0], y: h.0[1], v: (a * 255.0).clamp(1.0, 255.0) as u32, size: (10.0 + 4.0 * h.1) * scale });
+        }
+    }
+    /// Pixels covered (for the rig bounding box): (x, y) list.
+    pub fn points(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
+        self.hearts.iter().map(|h| h.0)
+    }
+}
+
+/// The creature currently visiting (if any) plus how much the elephant still has to eat.
+pub struct Zoo {
+    cfg: Config,
+    pub current: Option<Box<dyn Creature>>,
+    /// Grains still to eat over this and later elephant visits.
+    pub wanted: u64,
+    pub visits: u32,
+    /// Pets over all visits (for fun, in `ctl status`).
+    pub pets: u32,
+}
+
+impl Zoo {
+    pub fn new(cfg: &Config) -> Zoo {
+        Zoo { cfg: cfg.clone(), current: None, wanted: 0, visits: 0, pets: 0 }
+    }
+
+    pub fn danger(&self) -> Option<(f32, f32, f32)> {
+        self.current.as_ref().and_then(|c| c.danger())
+    }
+
+    pub fn status(&self) -> Option<String> {
+        self.current.as_ref().map(|c| c.status())
+    }
+
+    pub fn active(&self) -> bool {
+        self.current.is_some()
+    }
+
+    /// Name of the visitor on screen.
+    pub fn visitor(&self) -> Option<&'static str> {
+        self.current.as_ref().map(|c| c.name())
+    }
+
+    /// Ask for `amount` more grains to be eaten; the elephant comes if nobody is visiting.
+    /// Returns false if another creature is on screen.
+    pub fn feed(&mut self, amount: u64, env: &Env, rng: &mut Rng) -> bool {
+        match self.visitor() {
+            None => {
+                self.wanted += amount;
+                self.visits = 0;
+                self.spawn_elephant(env, rng);
+                true
+            }
+            Some("elephant") => {
+                self.wanted += amount;
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// A visitor from the registry walks in, unless someone is already on screen.
+    pub fn visit(&mut self, name: &str, env: &Env, rng: &mut Rng) -> bool {
+        if self.current.is_some() {
+            return false;
+        }
+        if name == "elephant" {
+            return self.feed(env.pile_grains(), env, rng);
+        }
+        let Some(s) = spec(name) else { return false };
+        self.current = Some((s.spawn)(env, &self.cfg, rng));
+        true
+    }
+
+    fn spawn_elephant(&mut self, env: &Env, rng: &mut Rng) {
+        self.visits += 1;
+        let c = &self.cfg;
+        self.current = Some(Box::new(elephant::Elephant::new(env, c.elephant_scale, c.elephant_speed, c.trunk_reach_px, self.wanted, rng)));
+    }
+
+    /// Per frame. Returns a suck request.
+    pub fn update(&mut self, dt: f32, env: &Env, rng: &mut Rng) -> Option<Suck> {
+        let c = self.current.as_mut()?;
+        let suck = c.update(dt, env, rng);
+        if c.finished() {
+            let elephant = c.name() == "elephant";
+            let eaten = c.eaten();
+            self.pets += c.pets();
+            self.current = None;
+            if elephant {
+                self.wanted = self.wanted.saturating_sub(eaten);
+                // Another visit if a lot is still wanted (bounded, so `all` always ends).
+                if self.wanted > 2000 && self.visits < 3 {
+                    self.spawn_elephant(env, rng);
+                } else {
+                    self.wanted = 0;
+                }
+            }
+        }
+        suck
+    }
+
+    pub fn sucked(&mut self, grains: &[[u32; 4]], cell: f32, rng: &mut Rng) {
+        if let Some(c) = self.current.as_mut() {
+            c.sucked(grains, cell, rng);
+        }
+    }
+
+    /// Grains the visitor puts back, pixels + value.
+    pub fn drops(&mut self) -> Vec<(f32, f32, u32)> {
+        self.current.as_mut().map_or_else(Vec::new, |c| c.drops())
+    }
+
+    pub fn hitbox(&self) -> Option<[f32; 4]> {
+        self.current.as_ref().and_then(|c| c.hitbox())
+    }
+
+    /// Pet the visitor if it can be petted.
+    pub fn pet(&mut self, at: (f32, f32), held: bool) -> bool {
+        match self.current.as_mut() {
+            Some(c) if c.hitbox().is_some() => {
+                c.pet(at, held);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn look(&mut self, at: Option<(f32, f32)>) {
+        if let Some(c) = self.current.as_mut() {
+            c.look(at);
+        }
+    }
+
+    /// Pets so far, including the current visit.
+    pub fn pet_count(&self) -> u32 {
+        self.pets + self.current.as_ref().map_or(0, |c| c.pets())
+    }
+
+    /// A game started: wrap up quickly; no more elephant visits.
+    pub fn hurry(&mut self) {
+        self.wanted = 0;
+        if let Some(c) = self.current.as_mut() {
+            c.hurry();
+        }
+    }
+
+    /// Vanish at once (fullscreen).
+    pub fn vanish(&mut self) {
+        if let Some(c) = &self.current {
+            self.pets += c.pets();
+        }
+        self.current = None;
+        self.wanted = 0;
+    }
+
+    pub fn draw(&self, rig: &mut Rig, particles: &mut Vec<Particle>, pal: &Palette) {
+        *rig = bytemuck::Zeroable::zeroed();
+        particles.clear();
+        if let Some(c) = &self.current {
+            c.draw(rig, particles, pal);
+        }
+        particles.truncate(MAX_PARTICLES);
+    }
+}

@@ -7,9 +7,22 @@
 //! y = 0 (y grows downward) and scaled by `scale`; the render shader draws it as smooth SDF
 //! shapes from the world-space positions computed here.
 
-use crate::config::Palette;
-use crate::creature::{Creature, Env, Particle, Rig, Suck, TRUNK_JOINTS};
+use super::{Creature, Env, Particle, Rig, Spec, Suck, TRUNK_JOINTS, id_of};
+use crate::config::{Config, Palette};
 use crate::grid::Rng;
+
+pub const SPEC: Spec = Spec {
+    name: "elephant",
+    wgsl: include_str!("elephant.wgsl"),
+    surprise: false,
+    default_visits_per_hour: 0.0,
+    spawn,
+};
+
+/// `ctl visit elephant`: it comes for (roughly) all the sand in piles.
+fn spawn(env: &Env, cfg: &Config, rng: &mut Rng) -> Box<dyn Creature> {
+    Box::new(Elephant::new(env, cfg.elephant_scale, cfg.elephant_speed, cfg.trunk_reach_px, env.pile_grains(), rng))
+}
 
 type V2 = [f32; 2];
 
@@ -76,6 +89,8 @@ struct P {
     v: u32,
     kind: u8, // 0 sucked, 1 shot into the mouth, 2 dust
     life: f32,
+    /// Grains this particle stands for (a big suck shows one particle per many grains).
+    w: u32,
 }
 
 pub struct Elephant {
@@ -101,6 +116,12 @@ pub struct Elephant {
     tip_x: f32,
     aim: f32,
     aim_t: f32,
+    /// Trunk opening reach (px at scale 1).
+    reach: f32,
+    /// Time the tip has been unable to touch the sand.
+    far_t: f32,
+    /// A game started: leave now, quickly.
+    hurry: bool,
     ik_w: f32,
     curl_w: f32,
     suck_w: f32,
@@ -119,7 +140,7 @@ pub struct Elephant {
 }
 
 impl Elephant {
-    pub fn new(env: &Env, scale: f32, speed: f32, wanted: u64, rng: &mut Rng) -> Elephant {
+    pub fn new(env: &Env, scale: f32, speed: f32, reach: f32, wanted: u64, rng: &mut Rng) -> Elephant {
         let s = scale;
         let margin = REACH_X * s + 60.0 * s;
         let (hx, _) = env.best_heap(margin, env.w_px - margin);
@@ -146,6 +167,9 @@ impl Elephant {
             since_suck: 0.0,
             tip_x: hx,
             aim: hx,
+            reach,
+            far_t: 0.0,
+            hurry: false,
             aim_t: 0.0,
             ik_w: 0.0,
             curl_w: 0.0,
@@ -279,15 +303,20 @@ impl Elephant {
             let a = std::f32::consts::PI * (1.05 + rng.f() * 0.9);
             let sp = (40.0 + rng.f() * 90.0) * self.s;
             let v = self.recent.get(rng.next() as usize % self.recent.len().max(1)).copied().unwrap_or(0x6000_0000 | (rng.next() & 0xFF_FFFF));
-            self.parts.push(P { pos: at, vel: [a.cos() * sp, a.sin() * sp], v, kind: 2, life: 0.0 });
+            self.parts.push(P { pos: at, vel: [a.cos() * sp, a.sin() * sp], v, kind: 2, life: 0.0, w: 0 });
         }
     }
 
-    /// Choose what to do after a mouthful.
+    /// Choose what to do after a mouthful: a heap near where we stand if there is a decent
+    /// one (short walks), else the best on screen.
     fn next(&mut self, env: &Env) {
         let margin = REACH_X * self.s + 60.0 * self.s;
-        let (hx, score) = env.best_heap(margin, env.w_px - margin);
-        let done = self.eaten >= self.wanted || self.visit > 25.0 || score < 1.0;
+        let (gx, gscore) = env.best_heap(margin, env.w_px - margin);
+        let near = 900.0 * self.s;
+        let (lx, lscore) = env.best_heap((self.x - near).max(margin), (self.x + near).min(env.w_px - margin));
+        let (hx, score) = if lscore >= 0.5 * gscore { (lx, lscore) } else { (gx, gscore) };
+        // One long visit (no exit and re-entry between mouthfuls), bounded at 70 s.
+        let done = self.eaten >= self.wanted || self.visit > 70.0 || score < 1.0;
         if done {
             // Leave by the nearest edge.
             let want = if self.x < env.w_px * 0.5 { -1.0 } else { 1.0 };
@@ -324,6 +353,10 @@ impl Creature for Elephant {
     fn update(&mut self, dt: f32, env: &Env, rng: &mut Rng) -> Option<Suck> {
         let dt = dt.min(0.05);
         self.t += dt;
+        if self.hurry && !matches!(self.state, State::Exit | State::Turn | State::Gone) {
+            self.wanted = self.eaten;
+            self.next(env);
+        }
         self.visit += dt;
         self.state_t += dt;
         self.w_px = env.w_px;
@@ -341,6 +374,7 @@ impl Creature for Elephant {
             match self.state {
                 State::Exit => {
                     if self.x < -380.0 * s || self.x > env.w_px + 380.0 * s {
+                        eprintln!("sand-desktop: elephant visit: ate {} grains in {:.1} s", self.eaten, self.visit);
                         self.set(State::Gone);
                     }
                 }
@@ -358,7 +392,7 @@ impl Creature for Elephant {
         let mut suck = None;
         match self.state {
             State::Lower => {
-                self.ik_w = approach(self.ik_w, 1.0, dt / 0.7);
+                self.ik_w = approach(self.ik_w, 1.0, dt / 0.45);
                 self.curl_w = approach(self.curl_w, 0.0, dt / 0.4);
                 if self.ik_w >= 1.0 {
                     self.set(State::Vacuum);
@@ -370,18 +404,36 @@ impl Creature for Elephant {
                 self.suck_w = approach(self.suck_w, 1.0, dt * 3.0);
                 self.since_suck += dt;
                 let tip = self.tip();
-                let close = len(sub(tip, self.tip_target)) < 30.0 * s;
-                if close {
-                    suck = Some(Suck {
-                        x: tip[0] / env.cell,
-                        y: tip[1] / env.cell,
-                        r: 56.0 * s / env.cell,
-                        max: 1400,
-                    });
+                // The opening nearly touches the sand: only grains within `reach` of it, in the
+                // cone along the trunk's axis, are pulled in. Speed comes from the sweep and
+                // the digging; sand further away avalanches down into the hollow by itself.
+                let r = self.reach * s;
+                let axis = {
+                    let d = sub(tip, self.joints[TRUNK_JOINTS - 2]);
+                    mul(d, 1.0 / len(d).max(1e-3))
+                };
+                let touching = len(sub(tip, self.tip_target)) < 24.0 * s;
+                if touching {
+                    self.far_t = 0.0;
+                    let c = add(tip, mul(axis, 0.6 * r));
+                    suck = Some(Suck { x: c[0] / env.cell, y: c[1] / env.cell, r: r / env.cell, max: 4096 });
+                } else if self.state_t > 0.6 {
+                    self.far_t += dt;
                 }
-                let full = self.belly >= 20000 || self.eaten >= self.wanted;
-                let dry = self.since_suck > 0.9 && self.state_t > 1.2;
-                if full || dry || self.state_t > 8.0 || self.visit > 21.0 {
+                // The hollow got too deep (or the heap too far) for the trunk: step closer.
+                let mut stepping = false;
+                if self.far_t > 0.6 {
+                    self.far_t = 0.0;
+                    let to = self.x + self.facing * 70.0 * s;
+                    if to > 60.0 * s && to < env.w_px - 60.0 * s {
+                        self.stand_x = to;
+                        self.set(State::Walk);
+                        stepping = true;
+                    }
+                }
+                let full = self.belly >= 60000 || self.eaten >= self.wanted;
+                let dry = self.since_suck > 1.2 && self.state_t > 1.5;
+                if !stepping && (full || dry || self.state_t > 14.0 || self.visit > 68.0) {
                     if self.belly > 0 {
                         self.set(State::Curl);
                     } else {
@@ -391,8 +443,8 @@ impl Creature for Elephant {
             }
             State::Curl => {
                 self.suck_w = approach(self.suck_w, 0.0, dt * 4.0);
-                self.ik_w = approach(self.ik_w, 0.0, dt / 0.45);
-                self.curl_w = approach(self.curl_w, 1.0, dt / 0.6);
+                self.ik_w = approach(self.ik_w, 0.0, dt / 0.35);
+                self.curl_w = approach(self.curl_w, 1.0, dt / 0.4);
                 if self.curl_w >= 1.0 {
                     self.set(State::Shoot);
                     self.shot_left = 140;
@@ -400,7 +452,7 @@ impl Creature for Elephant {
             }
             State::Shoot => {
                 // A burst of sand from the trunk tip into the mouth.
-                let n = ((self.shot_left as f32) * (dt / (0.5 - self.state_t).max(dt))).ceil() as u32;
+                let n = ((self.shot_left as f32) * (dt / (0.35 - self.state_t).max(dt))).ceil() as u32;
                 let n = n.min(self.shot_left);
                 self.shot_left -= n;
                 let tip = self.tip();
@@ -409,10 +461,10 @@ impl Creature for Elephant {
                     let v = self.recent.get(rng.next() as usize % self.recent.len().max(1)).copied().unwrap_or(0x6000_0000);
                     let d = sub(mouth, tip);
                     let sp = 2.5 + rng.f() * 1.5;
-                    let jitter = [(rng.f() - 0.5) * 60.0 * s, (rng.f() - 0.5) * 60.0 * s];
-                    self.parts.push(P { pos: tip, vel: add(mul(d, sp), jitter), v, kind: 1, life: 0.0 });
+                    let jitter = [(rng.f() - 0.5) * 16.0 * s, (rng.f() - 0.5) * 16.0 * s];
+                    self.parts.push(P { pos: tip, vel: add(mul(d, sp), jitter), v, kind: 1, life: 0.0, w: 0 });
                 }
-                if self.state_t > 0.55 {
+                if self.state_t > 0.4 {
                     self.set(State::Chew);
                     self.chew = 0.0;
                     let m = self.mouth();
@@ -421,8 +473,8 @@ impl Creature for Elephant {
             }
             State::Chew => {
                 self.chew += dt;
-                self.curl_w = approach(self.curl_w, 0.0, dt / 0.7);
-                if self.state_t > 0.95 {
+                self.curl_w = approach(self.curl_w, 0.0, dt / 0.5);
+                if self.state_t > 0.6 {
                     self.chew = 0.0;
                     self.belly = 0;
                     self.next(env);
@@ -440,31 +492,33 @@ impl Creature for Elephant {
                 self.curl_w = approach(self.curl_w, 0.0, dt * 2.0);
             }
         }
-        // Tip target sweeps a little across the heap and follows the sinking surface.
-        // The tip goes for the highest sand within reach of the heap, re-aimed every 0.4 s,
-        // so it keeps sucking the peaks instead of digging a crater in one spot.
+        // While sucking, the trunk sweeps slowly side to side across the heap like a vacuum
+        // hose, following the sinking surface; its centre drifts to the highest sand in front
+        // of the elephant (never under the body or behind the legs).
         if !matches!(self.state, State::Vacuum | State::Lower) {
             self.tip_x = self.heap_x;
             self.aim = self.heap_x;
         }
         self.aim_t -= dt;
         if self.aim_t <= 0.0 && matches!(self.state, State::Vacuum | State::Lower) {
-            self.aim_t = 0.4;
-            let reach = 170.0 * s;
-            let mut best = (self.heap_x, f32::MAX);
-            let mut xx = self.heap_x - reach;
-            while xx <= self.heap_x + reach {
+            self.aim_t = 1.0;
+            let mut best = (self.x + self.facing * REACH_X * s, f32::MAX);
+            let mut ahead = 190.0 * s;
+            while ahead <= 380.0 * s {
+                let xx = self.x + self.facing * ahead;
                 let g = env.ground(xx);
                 if g < best.1 {
                     best = (xx, g);
                 }
-                xx += 6.0;
+                ahead += 6.0;
             }
             self.aim = best.0;
         }
-        self.tip_x = approach(self.tip_x, self.aim, 260.0 * s * dt);
-        let tx = self.tip_x + 18.0 * s * (self.t * 1.3).sin();
-        self.tip_target = [tx, env.ground(tx) + 4.0 * s];
+        self.tip_x = approach(self.tip_x, self.aim, 120.0 * s * dt);
+        let tx = self.tip_x + if self.state == State::Vacuum { 90.0 * s * (self.t * 1.7).sin() } else { 0.0 };
+        let tx = if matches!(self.state, State::Vacuum | State::Lower) { self.x + self.facing * (self.facing * (tx - self.x)).clamp(170.0 * s, 400.0 * s) } else { tx };
+        // The opening rests right on the surface.
+        self.tip_target = [tx, env.ground(tx) + 2.0 * s];
         self.pose(env);
 
         // Particles.
@@ -475,16 +529,22 @@ impl Creature for Elephant {
             p.life += dt;
             match p.kind {
                 0 => {
+                    // Straight into the nozzle: the velocity blends quickly toward the tip
+                    // direction (the initial lift gives at most a slight upward arc), faster
+                    // the closer the grain is; no tangential component at all.
                     let d = sub(tip, p.pos);
-                    let dl = len(d).max(1.0);
+                    let dl = len(d).max(0.5);
                     let toward = mul(d, 1.0 / dl);
-                    let swirl = [-toward[1], toward[0]];
-                    let acc = add(mul(toward, 3200.0 * s), mul(swirl, 500.0 * s * (1.0 - (p.life * 2.0).min(1.0))));
-                    p.vel = add(mul(p.vel, (1.0 - 3.0 * dt).max(0.0)), mul(acc, dt));
-                    p.pos = add(p.pos, mul(p.vel, dt));
-                    if dl < 10.0 * s || p.life > 1.6 {
+                    let speed = (500.0 + 2600.0 * 120.0 / (dl / s + 120.0)) * s;
+                    let k = (22.0 * dt).min(1.0);
+                    p.vel = add(mul(p.vel, 1.0 - k), mul(toward, speed * k));
+                    let step = len(p.vel) * dt;
+                    if step >= dl || dl < 6.0 * s || p.life > 1.4 {
+                        // Vanish exactly at the opening.
                         p.life = -1.0;
-                        absorbed += 1;
+                        absorbed += p.w;
+                    } else {
+                        p.pos = add(p.pos, mul(p.vel, dt));
                     }
                 }
                 1 => {
@@ -513,13 +573,17 @@ impl Creature for Elephant {
         }
         self.since_suck = 0.0;
         self.eaten += grains.len() as u64;
-        for g in grains {
+        // At most ~250 particles per mouthful; each stands for `stride` grains.
+        let stride = grains.len().div_ceil(250);
+        for chunk in grains.chunks(stride) {
+            let g = chunk[rng.next() as usize % chunk.len()];
             let pos = [(g[0] as f32 + 0.5) * cell, (g[1] as f32 + 0.5) * cell];
-            let up = [(rng.f() - 0.5) * 80.0 * self.s, -(60.0 + rng.f() * 120.0) * self.s];
-            if self.parts.len() < 7000 {
-                self.parts.push(P { pos, vel: up, v: g[2], kind: 0, life: 0.0 });
+            // A small straight lift off the surface; the pull takes over within a few frames.
+            let up = [0.0, -(40.0 + rng.f() * 50.0) * self.s];
+            if self.parts.len() < 4000 {
+                self.parts.push(P { pos, vel: up, v: g[2], kind: 0, life: 0.0, w: chunk.len() as u32 });
             } else {
-                self.belly += 1;
+                self.belly += chunk.len() as u32;
             }
             if self.recent.len() < 256 {
                 self.recent.push(g[2]);
@@ -538,7 +602,7 @@ impl Creature for Elephant {
         let f = self.face();
         let bob = self.bob();
         let w = |l: V2| -> V2 { [self.x + l[0] * s * f, self.root_y + l[1] * s + bob] };
-        rig.on = 1;
+        rig.on = id_of("elephant");
         let b = w([BODY[0], BODY[1]]);
         rig.body = [b[0], b[1], BODY[2] * s * f.abs().max(0.25), BODY[3] * s];
         let h = w([HEAD[0], HEAD[1]]);
@@ -612,7 +676,8 @@ impl Creature for Elephant {
         rig.bbox = [lo[0] - 4.0, lo[1] - 4.0, hi[0] + 4.0, hi[1] + 4.0];
         for p in &self.parts {
             let size = match p.kind {
-                0 => 3.6 * s.max(0.7),
+                // A particle standing for many grains is drawn as a small clump.
+                0 => 3.6 * s.max(0.7) * (p.w.max(1) as f32).sqrt().min(1.5),
                 1 => 3.4 * s.max(0.7),
                 _ => 2.0 * s.max(0.7),
             };
@@ -629,6 +694,17 @@ impl Creature for Elephant {
             let t = self.tip();
             (t[0], t[1], 56.0 * self.s)
         })
+    }
+
+    fn name(&self) -> &'static str {
+        "elephant"
+    }
+
+    fn hurry(&mut self) {
+        if !self.hurry {
+            self.hurry = true;
+            self.speed *= 2.0;
+        }
     }
 
     fn status(&self) -> String {

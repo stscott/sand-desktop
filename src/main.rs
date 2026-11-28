@@ -5,10 +5,10 @@ mod config;
 mod gpu;
 mod grid;
 mod hypr;
-mod creature;
-mod elephant;
+mod creatures;
 mod colony;
 mod persist;
+mod quiet;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ptr::NonNull;
@@ -32,19 +32,23 @@ use smithay_client_toolkit::{
         },
     },
     shm::{Shm, ShmHandler},
+    subcompositor::SubcompositorState,
+    seat::pointer::cursor_shape::CursorShapeManager,
 };
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     globals::registry_queue_init,
-    protocol::{wl_output, wl_pointer, wl_seat, wl_surface},
+    protocol::{wl_output, wl_pointer, wl_seat, wl_subsurface::WlSubsurface, wl_surface},
 };
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
+use quiet::QuietChecker;
 
 use bus::{Bus, BusRx, Msg};
 use capture::{CaptureHandler, Capturer, Image, Pending, Purpose};
 use config::{Config, Palette};
 use gpu::{CreatureFrame, Gpu, Sim, StepParams};
-use creature::{Env, Kind, Particle, Rig, Zoo};
-use colony::{AntSprite, Colony, Op, View};
+use creatures::{Env, Particle, Rig, Zoo};
+use colony::{AntSprite, Colony, MAX_OPS, OP_DROP, Op, View};
 use grid::{Grid, Rng};
 use hypr::MonState;
 
@@ -134,6 +138,42 @@ struct Out {
     last_save: Instant,
     pressed: bool,
     last_ptr: (f64, f64),
+    /// The ant colony's own sub-surface: ant frames redraw (and damage) only its rect.
+    pane: Option<Pane>,
+    pane_dirty: bool,
+    /// Input region (logical px) over a creature that can be petted.
+    pet_region: Option<[i32; 4]>,
+    /// Grains creatures put back, waiting for the GPU (at most MAX_OPS per frame).
+    drop_ops: Vec<Op>,
+}
+
+struct Pane {
+    /// Dropped before the Wayland objects (the swapchain must go first).
+    surface: Option<wgpu::Surface<'static>>,
+    wl: wl_surface::WlSurface,
+    sub: WlSubsurface,
+    /// Cells covered (x0 y0 x1 y1).
+    rect: [i32; 4],
+    /// Pixel origin and size, for the shader.
+    view: [f32; 4],
+    /// A frame callback (the ant probe) is outstanding since `sent`.
+    pending: bool,
+    sent: Instant,
+}
+
+impl Pane {
+    /// Whether the compositor is showing it (frame callbacks come back).
+    fn presenting(&self) -> bool {
+        !(self.pending && self.sent.elapsed() > Duration::from_secs(1))
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.surface = None;
+        self.sub.destroy();
+        self.wl.destroy();
+    }
 }
 
 struct Dissolve {
@@ -166,6 +206,7 @@ struct App {
     /// Ants on (config `ants`, toggled by `ctl ants on|off`).
     ants_on: bool,
     capturer: Capturer,
+    subcompositor: Option<SubcompositorState>,
     /// Focus-out snapshots for windows closed some other way than `ctl dissolve`.
     cache: HashMap<u64, (Instant, Image)>,
     /// Windows being dissolved by `ctl dissolve` (no longer slippery; their close is ours).
@@ -174,6 +215,18 @@ struct App {
     active: u64,
     /// Last known geometry of every visible window: output name and surface-relative rect.
     known: HashMap<u64, (String, hypr::Rect)>,
+    /// Game / busy-GPU detection; spontaneous activity waits while it says quiet.
+    quiet: QuietChecker,
+    /// The quiet verdict last acted on.
+    quiet_now: Option<String>,
+    last_quiet_req: Instant,
+    /// Next surprise visit per registered creature (Poisson), and one waiting for a quiet check.
+    next_visit: Vec<(&'static str, Instant)>,
+    pending_visit: Option<&'static str>,
+    /// The automatic elephant was deferred because of a game.
+    elephant_deferred: bool,
+    cursor_shape: Option<CursorShapeManager>,
+    cursor_dev: Option<WpCursorShapeDeviceV1>,
 }
 
 fn to_cells(rects: &[hypr::Rect], cell: u32, skip: &HashSet<u64>) -> Vec<[i32; 4]> {
@@ -202,9 +255,31 @@ impl App {
             let Ok(region) = Region::new(&self.compositor) else { continue };
             if self.draw {
                 region.add(0, 0, o.width.max(1) as i32, o.height.max(1) as i32);
+            } else if let Some(r) = o.pet_region {
+                region.add(r[0], r[1], r[2] - r[0], r[3] - r[1]);
             }
             o.layer.wl_surface().set_input_region(Some(region.wl_region()));
             o.layer.commit();
+        }
+    }
+
+    /// While a pettable creature is on screen the input region is its tight bounding box
+    /// (updated as it moves); otherwise empty (or everything in draw mode).
+    fn update_pet_region(&mut self, i: usize) {
+        let o = &self.outs[i];
+        let sc = o.scale.max(1) as f32;
+        let want = o.zoo.hitbox().map(|b| [(b[0] / sc).floor() as i32, (b[1] / sc).floor() as i32, (b[2] / sc).ceil() as i32, (b[3] / sc).ceil() as i32]);
+        let moved = match (want, o.pet_region) {
+            (Some(a), Some(b)) => (0..4).any(|k| (a[k] - b[k]).abs() > 2),
+            (None, None) => false,
+            _ => true,
+        };
+        if moved {
+            if want.is_none() || o.pet_region.is_none() {
+                eprintln!("sand-desktop: input region {}", want.map_or("cleared".to_string(), |r| format!("set to pug {r:?}")));
+            }
+            self.outs[i].pet_region = want;
+            self.set_input_regions();
         }
     }
 
@@ -356,6 +431,8 @@ impl App {
 
     fn tick(&mut self, i: usize) {
         self.update_render_params(i);
+        self.sync_pane(i);
+        self.update_pet_region(i);
         let qh = self.qh();
         let sps = self.cfg.steps_per_sec as f32;
         let (wind_cfg, wind_steps) = (self.cfg.wind, self.cfg.wind_steps.max(1));
@@ -398,6 +475,15 @@ impl App {
             o.running = true;
             o.last_event = now;
             o.dirty = true;
+            // Grains a creature puts back (sneezes, digging): drop ops on the GPU.
+            let c = cell_px * sc;
+            for (x, y, v) in o.zoo.drops() {
+                o.drop_ops.push([(x / c) as u32, (y / c).max(0.0) as u32, OP_DROP, v]);
+            }
+        }
+        if !o.drop_ops.is_empty() {
+            o.dirty = true;
+            o.running = true;
         }
         if had_creature {
             o.zoo.draw(&mut o.rig, &mut o.parts, &self.pal);
@@ -413,7 +499,9 @@ impl App {
         }
         let want_rb = !o.edits.is_empty() && !sim.grid_rb.in_flight && !o.fullscreen;
         let keep_going = !o.fullscreen && (o.running || editing || o.wind_left > 0 || o.zoo.active());
-        if steps == 0 && !want_rb && !o.dirty {
+        let main_needed = steps > 0 || want_rb || o.dirty;
+        let pane_needed = o.pane.is_some() && (main_needed || o.pane_dirty);
+        if !main_needed && !pane_needed {
             // Nothing changed this vsync (sim rate < refresh rate): no redraw, just keep the
             // frame-callback clock running.
             if keep_going {
@@ -424,14 +512,22 @@ impl App {
             }
             return;
         }
-        let surface = o.surface.as_ref().unwrap();
-        let tex = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+        let acquire = |s: &wgpu::Surface| match s.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
             other => {
                 eprintln!("sand-desktop: get_current_texture: {other:?}");
-                return;
+                None
             }
         };
+        let tex = if main_needed {
+            match acquire(o.surface.as_ref().unwrap()) {
+                Some(t) => Some(t),
+                None => return,
+            }
+        } else {
+            None
+        };
+        let pane_tex = if pane_needed { o.pane.as_ref().and_then(|p| p.surface.as_ref()).and_then(acquire) } else { None };
         let wind = wind_cfg * o.wind_left as f32 / wind_steps as f32;
         o.wind_left = o.wind_left.saturating_sub(steps);
         let gpu = self.gpu.as_mut().unwrap();
@@ -439,35 +535,136 @@ impl App {
         o.ant_sprites.clear();
         if self.ants_on {
             if let Some(c) = &o.colony {
-                o.ant_sprites = c.sprites(cell_phys);
+                o.ant_sprites = c.sprites(cell_phys, 9.4 * self.cfg.ant_scale * o.scale as f32);
             }
         }
+        sim.set_colony_rect(gpu, o.colony.as_ref().map(|c| c.rect()));
+        let (w_px, h_px) = ((o.width * o.scale as u32) as f32, (o.height * o.scale as u32) as f32);
+        sim.set_main_view(gpu, w_px, h_px, o.pane.as_ref().map(|p| p.rect));
+        if let Some(p) = &o.pane {
+            sim.set_pane_view(gpu, p.view);
+        }
         let ant_view = o.ant_req.then_some(o.ant_rect);
+        // Ant ops first (their results are read back by index), then drops.
+        let mut ops: Vec<Op> = if o.ant_req { o.ant_ops.clone() } else { Vec::new() };
+        let room = MAX_OPS.saturating_sub(ops.len()).min(o.drop_ops.len());
+        ops.extend(o.drop_ops.drain(..room));
         let cf = CreatureFrame {
             rig: &o.rig,
             particles: &o.parts,
             suck,
             want_heights: o.zoo.active() || o.ant_found,
             ants: &o.ant_sprites,
-            ant_ops: if o.ant_req { &o.ant_ops } else { &[] },
+            ant_ops: &ops,
             ant_view,
         };
         if o.ant_req {
             o.ant_req = false;
             o.ant_wait = true;
         }
-        sim.frame(gpu, &tex.texture, o.format, steps, &StepParams { wind, loose, slip, friction, slope }, want_rb, Some(&cf));
-        o.dirty = false;
-        // Frame callbacks only while something is moving; settled or fullscreen = no callbacks.
-        // An ant frame asks for one too, as a probe: if it never comes back, the compositor is
-        // not showing us (locked, display off) and the ants stop.
-        if keep_going || ant_view.is_some() {
-            let s = o.layer.wl_surface();
-            s.frame(&qh, FrameCallbackData(s.clone()));
-            o.frame_pending = true;
+        let sp = StepParams { wind, loose, slip, friction, slope };
+        sim.frame(gpu, tex.as_ref().map(|t| &t.texture), pane_tex.as_ref().map(|t| &t.texture), o.format, steps, &sp, want_rb, Some(&cf));
+        o.pane_dirty = false;
+        if let Some(tex) = tex {
+            o.dirty = false;
+            // Frame callbacks only while something is moving; settled or fullscreen = no
+            // callbacks. Without a pane an ant frame asks for one too, as a probe: if it never
+            // comes back, the compositor is not showing us (locked, display off) and the ants stop.
+            if keep_going || (ant_view.is_some() && o.pane.is_none()) {
+                let s = o.layer.wl_surface();
+                s.frame(&qh, FrameCallbackData(s.clone()));
+                o.frame_pending = true;
+            }
+            o.blanked = o.fullscreen;
+            gpu.queue.present(tex);
         }
-        o.blanked = o.fullscreen;
-        gpu.queue.present(tex);
+        if let (Some(t), Some(p)) = (pane_tex, o.pane.as_mut()) {
+            // The pane's own probe; only its small rect is damaged on screen.
+            if ant_view.is_some() && !p.pending {
+                p.wl.frame(&qh, FrameCallbackData(p.wl.clone()));
+                p.pending = true;
+                p.sent = Instant::now();
+            }
+            gpu.queue.present(t);
+        }
+    }
+
+    /// Keep the ant colony's sub-surface in step with the colony: create it when a colony
+    /// exists (and we are visible), drop it in fullscreen or without a colony. Its creation
+    /// or removal redraws the full surface (which leaves the pane's rect to it).
+    fn sync_pane(&mut self, i: usize) {
+        let cell = self.cfg.cell_px as i32;
+        let o = &self.outs[i];
+        let want = match (&o.colony, &o.sim, &self.subcompositor) {
+            (Some(c), Some(sim), Some(_)) if !o.fullscreen => {
+                let m = 10;
+                let r = c.rect();
+                Some([(r[0] - m).max(0), (r[1] - m).max(0), (r[2] + m).min(sim.gw as i32), (r[3] + m).min(sim.gh as i32)])
+            }
+            _ => None,
+        };
+        if want == o.pane.as_ref().map(|p| p.rect) {
+            return;
+        }
+        self.outs[i].pane = None;
+        self.outs[i].dirty = true;
+        let Some(r) = want else { return };
+        let (Some(sub), Some(gpu)) = (&self.subcompositor, &self.gpu) else { return };
+        let qh = self.qh();
+        let o = &mut self.outs[i];
+        let (sub_s, wl) = sub.create_subsurface(o.layer.wl_surface().clone(), &qh);
+        sub_s.set_position(r[0] * cell, r[1] * cell);
+        sub_s.set_desync();
+        if let Ok(region) = Region::new(&self.compositor) {
+            wl.set_input_region(Some(region.wl_region()));
+        }
+        wl.set_buffer_scale(o.scale);
+        let display = raw_window_handle::RawDisplayHandle::Wayland(raw_window_handle::WaylandDisplayHandle::new(
+            NonNull::new(self.conn.backend().display_ptr() as *mut _).unwrap(),
+        ));
+        let window = raw_window_handle::RawWindowHandle::Wayland(raw_window_handle::WaylandWindowHandle::new(
+            NonNull::new(wl.id().as_ptr() as *mut _).unwrap(),
+        ));
+        let surface = match unsafe {
+            gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: Some(display), raw_window_handle: window })
+        } {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("sand-desktop: colony pane surface: {e}");
+                sub_s.destroy();
+                wl.destroy();
+                return;
+            }
+        };
+        let caps = surface.get_capabilities(&gpu.adapter);
+        let sc = o.scale;
+        let (w, h) = (((r[2] - r[0]) * cell * sc) as u32, ((r[3] - r[1]) * cell * sc) as u32);
+        surface.configure(
+            &gpu.device,
+            &wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: o.format,
+                width: w,
+                height: h,
+                present_mode: if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) { wgpu::PresentMode::Mailbox } else { caps.present_modes[0] },
+                desired_maximum_frame_latency: 2,
+                alpha_mode: if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) { wgpu::CompositeAlphaMode::PreMultiplied } else { caps.alpha_modes[0] },
+                color_space: wgpu::SurfaceColorSpace::Auto,
+                view_formats: vec![],
+            },
+        );
+        let px = (cell * sc) as f32;
+        eprintln!("sand-desktop: {} colony pane {}x{} px at {},{}", o.name, w, h, r[0] * cell, r[1] * cell);
+        o.pane = Some(Pane {
+            surface: Some(surface),
+            wl,
+            sub: sub_s,
+            rect: r,
+            view: [r[0] as f32 * px, r[1] as f32 * px, w as f32, h as f32],
+            pending: false,
+            sent: Instant::now(),
+        });
+        o.pane_dirty = true;
     }
 
     fn qh(&self) -> QueueHandle<App> {
@@ -573,7 +770,12 @@ impl App {
                     }
                 }
                 o.grains = count;
-                if auto && count > max_grains && !o.zoo.active() {
+                if auto && count > max_grains && !o.zoo.active() && self.quiet_now.is_some() {
+                    if !self.elephant_deferred {
+                        eprintln!("sand-desktop: over the cap, but quiet ({}); the elephant waits", self.quiet_now.as_deref().unwrap_or(""));
+                    }
+                    self.elephant_deferred = true;
+                } else if auto && count > max_grains && !o.zoo.active() {
                     let env = Env {
                         heights: &o.heights,
                         colored: &o.colored,
@@ -816,6 +1018,11 @@ impl App {
                     if self.draw { "on" } else { "off" },
                     if self.capturer.available() { "toplevel-export" } else { "unavailable" }
                 );
+                s += &format!("quiet: {}\n", self.quiet_now.as_deref().unwrap_or("no"));
+                s += &format!("pets {}\n", self.outs.iter().map(|o| o.zoo.pet_count()).sum::<u32>());
+                for (name, t) in &self.next_visit {
+                    s += &format!("next {name} visit in {:.0} s\n", t.saturating_duration_since(Instant::now()).as_secs_f32());
+                }
                 for o in &self.outs {
                     if let Some(z) = o.zoo.status() {
                         s += &format!("{}: {z}\n", o.name);
@@ -880,11 +1087,30 @@ impl App {
                 }
                 format!("ants {}\n", if self.ants_on { "on" } else { "off" })
             }
+            ["visit", name] => match creatures::spec(name) {
+                Some(s) => self.visit(s.name, true),
+                None => format!("error: no creature {name}; known: {}\n", creatures::REGISTRY.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")),
+            },
+            ["pug"] => self.visit("pug", true),
+            ["pet"] => {
+                // The same reaction as a click on the pug, at its head.
+                let Some(o) = self.outs.first_mut() else { return "error: no outputs\n".into() };
+                match o.zoo.hitbox() {
+                    Some(b) => {
+                        let at = (b[0] + (b[2] - b[0]) * 0.7, b[1] + (b[3] - b[1]) * 0.3);
+                        o.zoo.pet(at, false);
+                        eprintln!("sand-desktop: pug petted (ctl), pets {}", o.zoo.pet_count());
+                        self.wake(0);
+                        format!("petted; pets {}\n", self.outs[0].zoo.pet_count())
+                    }
+                    None => "error: no pug on screen\n".into(),
+                }
+            }
             ["quit"] => {
                 self.exit = true;
                 "bye\n".into()
             }
-            _ => "error: commands: draw on|off|toggle, carve x1 y1 x2 y2, pour x y amount, feed [amount|all], dissolve <address|active>, status, quit\n".into(),
+            _ => "error: commands: draw on|off|toggle, carve x1 y1 x2 y2, pour x y amount, feed [amount|all], pug, pet, ants on|off|spawn, dissolve <address|active>, status, quit\n".into(),
         }
     }
 
@@ -920,6 +1146,7 @@ impl App {
             Msg::Theme => {
                 self.theme_due = Some(Instant::now() + Duration::from_millis(200));
             }
+            Msg::Quiet => self.quiet_changed(),
             Msg::Ctl(cmd, reply) => {
                 let r = self.handle_ctl(&cmd);
                 let _ = reply.send(r);
@@ -985,6 +1212,13 @@ impl App {
             }
             if o.colony.is_none() {
                 if self.cfg.ants && !o.ant_found && o.last_event.elapsed() > after && !o.running {
+                    if self.quiet_now.is_some() || self.quiet.fresh(Duration::from_secs(40)).is_none() {
+                        if self.last_quiet_req.elapsed() > Duration::from_secs(30) {
+                            self.last_quiet_req = now;
+                            self.quiet.request(false);
+                        }
+                        continue;
+                    }
                     o.ant_found = true;
                     o.dirty = true;
                     self.wake(i);
@@ -995,14 +1229,30 @@ impl App {
                 if now < t {
                     continue;
                 }
+                // Wake only when no game or busy GPU (checked fresh).
+                if self.quiet_now.is_some() || self.quiet.fresh(Duration::from_secs(40)).is_none() {
+                    o.ant_sleep_until = Some(now + if self.quiet_now.is_some() { Duration::from_secs(30) } else { Duration::from_millis(1500) });
+                    if self.quiet_now.is_none() || self.last_quiet_req.elapsed() > Duration::from_secs(30) {
+                        self.last_quiet_req = now;
+                        self.quiet.request(o.running || o.zoo.active());
+                    }
+                    continue;
+                }
                 o.ant_sleep_until = None;
                 o.ant_awake_until = now + awake;
+            }
+            if self.last_quiet_req.elapsed() > Duration::from_secs(30) {
+                self.last_quiet_req = now;
+                self.quiet.request(true);
             }
             if now >= o.ant_awake_until && !sleep.is_zero() {
                 o.ant_sleep_until = Some(now + sleep);
                 continue;
             }
-            let presenting = !(o.frame_pending && o.last_tick.elapsed() > Duration::from_secs(1));
+            let presenting = match &o.pane {
+                Some(p) => p.presenting(),
+                None => !(o.frame_pending && o.last_tick.elapsed() > Duration::from_secs(1)),
+            };
             let covered = o.colony.as_ref().is_some_and(|c| o.wins.iter().any(|r| c.covered_by(r)));
             if !presenting || covered || o.ant_wait || o.ant_req || now < o.ant_next || !o.edits.is_empty() {
                 continue;
@@ -1028,14 +1278,128 @@ impl App {
             }
             o.ant_req = true;
             o.ant_next = now + tick;
-            o.dirty = true;
-            self.wake(i);
+            if o.pane.is_some() {
+                // Only the pane redraws, unless a full frame is coming anyway.
+                o.pane_dirty = true;
+                if !o.frame_pending || o.last_tick.elapsed() > Duration::from_secs(1) {
+                    self.tick(i);
+                }
+            } else {
+                o.dirty = true;
+                self.wake(i);
+            }
         }
+    }
+
+    /// The quiet verdict changed (or a check finished): hurry visitors off and put the ants to
+    /// sleep when a game starts; run deferred spawns when it is clear.
+    fn quiet_changed(&mut self) {
+        let st = self.quiet.state();
+        let now = Instant::now();
+        if st.reason != self.quiet_now {
+            if let Some(r) = &st.reason {
+                for o in &mut self.outs {
+                    if o.zoo.active() {
+                        eprintln!("sand-desktop: quiet ({r}): the visitor hurries off");
+                        o.zoo.hurry();
+                    }
+                    if o.colony.is_some() && o.ant_sleep_until.is_none() {
+                        o.ant_sleep_until = Some(now + Duration::from_secs(30));
+                    }
+                }
+            } else if self.elephant_deferred {
+                self.elephant_deferred = false;
+                let max = self.cfg.max_grains;
+                for i in 0..self.outs.len() {
+                    let o = &mut self.outs[i];
+                    if self.cfg.elephant_auto && o.grains > max && !o.zoo.active() && !o.fullscreen {
+                        let sc = o.scale as f32;
+                        let env = Env { heights: &o.heights, colored: &o.colored, cell: self.cfg.cell_px as f32 * sc, w_px: o.width as f32 * sc, h_px: o.height as f32 * sc };
+                        let excess = (o.grains - max * 85 / 100) as u64;
+                        eprintln!("sand-desktop: quiet over; the deferred elephant comes for {excess}");
+                        o.zoo.feed(excess, &env, &mut self.rng);
+                        self.gust(i);
+                    }
+                }
+            }
+            self.quiet_now = st.reason.clone();
+        }
+        if let Some(name) = self.pending_visit.take() {
+            let r = self.visit(name, false);
+            eprintln!("sand-desktop: surprise {name} visit: {}", r.trim());
+        }
+    }
+
+    /// Next surprise visit of `name` at `<name>_visits_per_hour`: exponential intervals (a
+    /// Poisson process), at least a minute apart.
+    fn schedule_visit(&mut self, name: &'static str) {
+        self.next_visit.retain(|(n, _)| *n != name);
+        let Some(spec) = creatures::spec(name).filter(|s| s.surprise) else { return };
+        let rate = self.cfg.num(&format!("{name}_visits_per_hour"), spec.default_visits_per_hour).clamp(0.0, 120.0);
+        if rate > 0.0 {
+            let mean = 3600.0 / rate;
+            let dt = (-(1.0 - self.rng.f()).max(1e-6).ln() * mean).max(60.0);
+            self.next_visit.push((name, Instant::now() + Duration::from_secs_f32(dt)));
+        }
+    }
+
+    /// A visit from `name`. `manual` (ctl visit) skips the idle, sand, screen and quiet
+    /// checks; nobody comes while a window is fullscreen or someone else is on screen.
+    fn visit(&mut self, name: &'static str, manual: bool) -> String {
+        let Some(o) = self.outs.first() else { return "error: no outputs\n".into() };
+        if o.fullscreen {
+            return "skipped: a window is fullscreen\n".into();
+        }
+        if let Some(v) = o.zoo.visitor() {
+            return format!("skipped: the {v} is already visiting\n");
+        }
+        if !manual {
+            if self.draw {
+                return "skipped: draw mode is on\n".into();
+            }
+            if o.running || o.last_event.elapsed() < Duration::from_secs(60) {
+                return "skipped: the sand is not idle\n".into();
+            }
+            if o.grains < 3000 {
+                return "skipped: no sand to eat\n".into();
+            }
+            if screen_off_or_locked() {
+                return "skipped: screen locked or off\n".into();
+            }
+            match self.quiet.fresh(Duration::from_secs(40)) {
+                Some(st) if st.reason.is_none() => {}
+                Some(st) => return format!("suppressed: quiet ({})\n", st.reason.unwrap_or_default()),
+                None => {
+                    self.pending_visit = Some(name);
+                    self.last_quiet_req = Instant::now();
+                    self.quiet.request(false);
+                    return "waiting for a quiet check\n".into();
+                }
+            }
+        }
+        let cell = self.cfg.cell_px as f32;
+        let o = &mut self.outs[0];
+        let sc = o.scale as f32;
+        let env = Env { heights: &o.heights, colored: &o.colored, cell: cell * sc, w_px: o.width as f32 * sc, h_px: o.height as f32 * sc };
+        if !o.zoo.visit(name, &env, &mut self.rng) {
+            return "skipped: someone is already visiting\n".into();
+        }
+        eprintln!("sand-desktop: the {name} visits ({})", if manual { "ctl" } else { "surprise" });
+        o.running = true;
+        o.last_event = Instant::now();
+        self.wake(0);
+        format!("the {name} is coming\n")
     }
 
     fn timers(&mut self) {
         let now = Instant::now();
         self.ant_timers(now);
+        let due: Vec<&'static str> = self.next_visit.iter().filter(|(_, t)| *t <= now).map(|(n, _)| *n).collect();
+        for name in due {
+            self.schedule_visit(name);
+            let r = self.visit(name, false);
+            eprintln!("sand-desktop: surprise {name} visit: {}", r.trim());
+        }
         for i in 0..self.outs.len() {
             if self.outs[i].ant_found && self.outs[i].heights.len() == self.outs[i].sim.as_ref().map_or(0, |s| s.gw as usize) {
                 self.found_colony(i);
@@ -1099,19 +1463,32 @@ impl App {
                 Some(_) => {
                     if let Some(t) = o.ant_sleep_until {
                         ants.push(t);
-                    } else if !(o.frame_pending && o.last_tick.elapsed() > Duration::from_secs(1)) && !o.ant_wait {
+                    } else if o.pane.as_ref().map_or(!(o.frame_pending && o.last_tick.elapsed() > Duration::from_secs(1)), |p| p.presenting()) && !o.ant_wait {
                         ants.push(o.ant_next.min(o.ant_awake_until));
                     }
                 }
             }
         }
-        [self.poll_due, self.theme_due]
+        [self.poll_due, self.theme_due, self.next_visit.iter().map(|(_, t)| *t).min()]
             .into_iter()
             .flatten()
             .chain(self.dissolves.iter().map(|d| d.next_at))
             .chain(ants)
             .min()
     }
+}
+
+/// Display off (DPMS) or the screen locked: no spontaneous visits.
+fn screen_off_or_locked() -> bool {
+    let dpms_off = hypr::request("j/monitors")
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_array().map(|a| a.iter().any(|m| m["dpmsStatus"] == serde_json::Value::Bool(false))))
+        .unwrap_or(false);
+    let locked = std::fs::read_dir("/proc").map_or(false, |d| {
+        d.flatten().any(|e| std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "hyprlock"))
+    });
+    dpms_off || locked
 }
 
 fn close_window(addr: u64) {
@@ -1180,6 +1557,8 @@ impl CompositorHandler for App {
             if !(self.outs[i].fullscreen && self.outs[i].blanked) {
                 self.tick(i);
             }
+        } else if let Some(p) = self.outs.iter_mut().filter_map(|o| o.pane.as_mut()).find(|p| &p.wl == s) {
+            p.pending = false;
         }
     }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
@@ -1230,7 +1609,7 @@ impl OutputHandler for App {
             last_tick: Instant::now(),
             acc: 0.0,
             grains: 0,
-            zoo: Zoo::new(Kind::Elephant, self.cfg.elephant_scale, self.cfg.elephant_speed),
+            zoo: Zoo::new(&self.cfg),
             heights: Vec::new(),
             colored: Vec::new(),
             rig: bytemuck::Zeroable::zeroed(),
@@ -1251,6 +1630,10 @@ impl OutputHandler for App {
             last_save: Instant::now(),
             pressed: false,
             last_ptr: (0.0, 0.0),
+            pane: None,
+            pane_dirty: false,
+            pet_region: None,
+            drop_ops: Vec::new(),
         });
     }
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
@@ -1310,11 +1693,42 @@ impl SeatHandler for App {
 }
 
 impl PointerHandler for App {
-    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+    fn pointer_frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, ptr: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         let c = self.cfg.cell_px as f64;
         for e in events {
             let Some(i) = self.out_idx(&e.surface) else { continue };
+            // A hand cursor over us (only the pug's box gets events unless draw mode is on).
+            if let PointerEventKind::Enter { serial } = e.kind {
+                if self.cursor_dev.is_none() {
+                    self.cursor_dev = self.cursor_shape.as_ref().map(|m| m.get_shape_device(ptr, qh));
+                }
+                if let Some(d) = &self.cursor_dev {
+                    d.set_shape(serial, if self.draw { Shape::Crosshair } else { Shape::Pointer });
+                }
+            }
             if !self.draw {
+                // Petting: a press on the pug, held or repeated; hovering makes it look.
+                let o = &mut self.outs[i];
+                let sc = o.scale as f32;
+                let pp = (e.position.0 as f32 * sc, e.position.1 as f32 * sc);
+                let on = o.zoo.hitbox().is_some_and(|b| pp.0 >= b[0] && pp.0 <= b[2] && pp.1 >= b[1] && pp.1 <= b[3]);
+                match e.kind {
+                    PointerEventKind::Press { button: BTN_LEFT, .. } if on => {
+                        o.pressed = true;
+                        if o.zoo.pet(pp, false) {
+                            eprintln!("sand-desktop: pug petted (click), pets {}", o.zoo.pet_count());
+                        }
+                    }
+                    PointerEventKind::Release { button: BTN_LEFT, .. } | PointerEventKind::Leave { .. } => {
+                        o.pressed = false;
+                        o.zoo.look(None);
+                    }
+                    PointerEventKind::Motion { .. } if o.pressed && on => {
+                        o.zoo.pet(pp, true);
+                    }
+                    PointerEventKind::Motion { .. } | PointerEventKind::Enter { .. } if on => o.zoo.look(Some(pp)),
+                    _ => {}
+                }
                 continue;
             }
             let o = &mut self.outs[i];
@@ -1365,6 +1779,7 @@ fn run() -> i32 {
     let qh = queue.handle();
     QH.with(|q| *q.borrow_mut() = Some(qh.clone()));
     let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
+    let compositor_wl = compositor.wl_compositor().clone();
     let layer_shell = LayerShell::bind(&globals, &qh).expect("zwlr_layer_shell_v1");
     let shm = Shm::bind(&globals, &qh).expect("wl_shm");
     let export = globals.bind(&qh, 1..=2, capture::ManagerData).ok();
@@ -1373,6 +1788,12 @@ fn run() -> i32 {
         if export.is_some() { "hyprland_toplevel_export_v1" } else { "unavailable" }
     );
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    let cfg = Config::load();
+    let quiet = QuietChecker::spawn(
+        quiet::Rules { patterns: cfg.game_process_patterns.clone(), busy_pct: cfg.gpu_busy_pct, busy_mem_mb: cfg.gpu_busy_mem_mb },
+        bus.clone(),
+    );
+    let cursor_shape = CursorShapeManager::bind(&globals, &qh).ok();
     let mut app = App {
         registry: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -1383,7 +1804,7 @@ fn run() -> i32 {
         conn: conn.clone(),
         pointer: None,
         gpu: None,
-        cfg: Config::load(),
+        cfg,
         pal: Palette::load(),
         outs: Vec::new(),
         mons: HashMap::new(),
@@ -1395,11 +1816,20 @@ fn run() -> i32 {
         theme_due: None,
         ants_on: true,
         capturer: Capturer::new(export),
+        subcompositor: SubcompositorState::bind(compositor_wl, &globals, &qh).ok(),
         cache: HashMap::new(),
         dissolving: HashSet::new(),
         dissolves: Vec::new(),
         active: hypr::active_window().unwrap_or(0),
         known: HashMap::new(),
+        quiet,
+        quiet_now: None,
+        last_quiet_req: Instant::now(),
+        next_visit: Vec::new(),
+        pending_visit: None,
+        elephant_deferred: false,
+        cursor_shape,
+        cursor_dev: None,
     };
     app.refresh_hypr();
     eprintln!("sand-desktop: config {:?}", app.cfg);
@@ -1417,6 +1847,10 @@ fn run() -> i32 {
         libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
     }
     app.ants_on = app.cfg.ants;
+    for s in creatures::REGISTRY {
+        app.schedule_visit(s.name);
+    }
+    app.quiet.request(false);
     while !app.exit && !STOP.load(std::sync::atomic::Ordering::Relaxed) {
         if queue.dispatch_pending(&mut app).is_err() {
             break;

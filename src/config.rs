@@ -55,8 +55,23 @@ pub struct Config {
     /// Ants work for this long, then sleep (no ticks at all) for ants_sleep_secs.
     pub ants_awake_secs: f32,
     pub ants_sleep_secs: f32,
+    /// Ant size: 1.0 is about 16 logical px long.
+    pub ant_scale: f32,
+    /// The elephant pulls only grains within this many px of its trunk opening.
+    pub trunk_reach_px: f32,
+    // Visitor creatures read their own keys (`<name>_scale`, `<name>_visits_per_hour`, ...)
+    // from the raw table via `Config::num`.
+    /// Extra process names (substrings of the command name or argv[0]) that count as games.
+    pub game_process_patterns: Vec<String>,
+    /// A GPU above this utilisation (%) for two samples 1 s apart counts as busy.
+    pub gpu_busy_pct: u32,
+    /// Another process with this much VRAM in compute use (MB) counts as busy.
+    pub gpu_busy_mem_mb: u64,
     /// Optional substring of the GPU adapter name to use (empty = automatic).
     pub adapter: String,
+    /// The whole config file, for creature-specific keys.
+    #[serde(skip)]
+    pub raw: toml::Table,
 }
 
 impl Default for Config {
@@ -79,15 +94,21 @@ impl Default for Config {
             repose_deg: 32.0,
             max_active_secs: 15.0,
             elephant_auto: true,
-            elephant_speed: 320.0,
+            elephant_speed: 440.0,
             elephant_scale: 1.0,
             ants: true,
             ants_after_mins: 10.0,
             ants_max: 40,
-            ants_fps: 10.0,
+            ants_fps: 8.0,
             ants_awake_secs: 60.0,
             ants_sleep_secs: 240.0,
+            ant_scale: 1.0,
+            trunk_reach_px: 36.0,
+            game_process_patterns: Vec::new(),
+            gpu_busy_pct: 40,
+            gpu_busy_mem_mb: 2000,
             adapter: String::new(),
+            raw: toml::Table::new(),
         }
     }
 }
@@ -99,13 +120,14 @@ pub fn home() -> PathBuf {
 impl Config {
     pub fn load() -> Self {
         let path = home().join(".config/sand-desktop/config.toml");
-        let mut cfg = match std::fs::read_to_string(&path) {
-            Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut cfg: Config = toml::from_str(&text).unwrap_or_else(|e| {
+            if !text.is_empty() {
                 eprintln!("sand-desktop: bad config {}: {e}; using defaults", path.display());
-                Config::default()
-            }),
-            Err(_) => Config::default(),
-        };
+            }
+            Config::default()
+        });
+        cfg.raw = toml::from_str(&text).unwrap_or_default();
         cfg.cell_px = cfg.cell_px.clamp(1, 64);
         cfg.density = cfg.density.clamp(0.0, 0.6);
         cfg.opacity = cfg.opacity.clamp(0.0, 1.0);
@@ -127,7 +149,19 @@ impl Config {
         cfg.ants_fps = cfg.ants_fps.clamp(1.0, 30.0);
         cfg.ants_awake_secs = cfg.ants_awake_secs.max(5.0);
         cfg.ants_sleep_secs = cfg.ants_sleep_secs.max(0.0);
+        cfg.ant_scale = cfg.ant_scale.clamp(0.4, 3.0);
+        cfg.trunk_reach_px = cfg.trunk_reach_px.clamp(10.0, 200.0);
+        cfg.gpu_busy_pct = cfg.gpu_busy_pct.clamp(5, 100);
         cfg
+    }
+
+    /// A number from the config file (any key, e.g. a creature's `pug_scale`), or `default`.
+    pub fn num(&self, key: &str, default: f32) -> f32 {
+        match self.raw.get(key) {
+            Some(toml::Value::Float(f)) => *f as f32,
+            Some(toml::Value::Integer(i)) => *i as f32,
+            _ => default,
+        }
     }
 }
 

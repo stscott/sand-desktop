@@ -195,7 +195,11 @@ impl Gpu {
         let sim_module = module("sim", include_str!("sim.wgsl"));
         let hop_module = module("hop", include_str!("hop.wgsl"));
         let prep_module = module("prep", include_str!("prep.wgsl"));
-        let render_module = module("render", include_str!("render.wgsl"));
+        // The shared render shader plus every creature's drawing and the dispatch entry point.
+        let render_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("render"),
+            source: wgpu::ShaderSource::Wgsl(crate::creatures::shader_source(include_str!("render.wgsl")).into()),
+        });
         let suck_module = module("suck", include_str!("suck.wgsl"));
         let cells_module = module("cells", include_str!("cells.wgsl"));
         let layout = |label, l: &wgpu::BindGroupLayout| {
@@ -363,12 +367,14 @@ pub struct Sim {
     counter: wgpu::Buffer,
     sim_params: wgpu::Buffer,
     render_params: wgpu::Buffer,
+    pane_params: wgpu::Buffer,
     wins: wgpu::Buffer,
     heights: wgpu::Buffer,
     sim_bg: wgpu::BindGroup,
     hop_bg: wgpu::BindGroup,
     prep_bg: wgpu::BindGroup,
     render_bg: wgpu::BindGroup,
+    pane_bg: wgpu::BindGroup,
     rig: wgpu::Buffer,
     particles: wgpu::Buffer,
     suck_params: wgpu::Buffer,
@@ -396,7 +402,7 @@ pub struct Sim {
 }
 
 /// Most grains one suck dispatch can take.
-pub const MAX_SUCK: u32 = 1024;
+pub const MAX_SUCK: u32 = 4096;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -458,7 +464,11 @@ impl Sim {
         let cells_params = buf("cells params", 32, B::UNIFORM | B::COPY_DST);
         let cells_size = ((256 + MAX_VIEW_CELLS) * 4) as u64;
         let cells_out = buf("cells out", cells_size, B::STORAGE | B::COPY_SRC);
-        let render_params = buf("render params", std::mem::size_of::<RenderParams>() as u64, B::UNIFORM | B::COPY_DST);
+        // The render params are followed by the colony rect, the cut rect (cells; x0 y0 x1 y1,
+        // all 0 = none) and the view (origin and size in pixels). The colony pane has its own.
+        let rp_size = std::mem::size_of::<RenderParams>() as u64 + 48;
+        let render_params = buf("render params", rp_size, B::UNIFORM | B::COPY_DST);
+        let pane_params = buf("pane params", rp_size, B::UNIFORM | B::COPY_DST);
         let prep_params = buf("prep params", 16, B::UNIFORM | B::COPY_DST);
         gpu.queue.write_buffer(&prep_params, 0, bytemuck::cast_slice(&[gw, gh, 0u32, 0u32]));
         let wins = buf("wins", std::mem::size_of::<Wins>() as u64, B::STORAGE | B::COPY_DST);
@@ -510,6 +520,16 @@ impl Sim {
             e(6, particles.as_entire_binding()),
             e(7, ants.as_entire_binding()),
         ]);
+        let pane_bg = bg("pane", &gpu.render_bgl, &[
+            e(0, grid.as_entire_binding()),
+            e(1, pane_params.as_entire_binding()),
+            e(2, wgpu::BindingResource::TextureView(&shade_view)),
+            e(3, wgpu::BindingResource::Sampler(&gpu.sampler)),
+            e(4, wins.as_entire_binding()),
+            e(5, rig.as_entire_binding()),
+            e(6, particles.as_entire_binding()),
+            e(7, ants.as_entire_binding()),
+        ]);
         let suck_bg = bg("suck", &gpu.suck_bgl, &[
             e(0, grid.as_entire_binding()),
             e(1, suck_params.as_entire_binding()),
@@ -533,12 +553,14 @@ impl Sim {
             counter,
             sim_params,
             render_params,
+            pane_params,
             wins,
             heights,
             sim_bg,
             hop_bg,
             prep_bg,
             render_bg,
+            pane_bg,
             rig,
             particles,
             suck_params,
@@ -581,6 +603,30 @@ impl Sim {
             accent: pal.accent,
         };
         gpu.queue.write_buffer(&self.render_params, 0, bytemuck::bytes_of(&p));
+        gpu.queue.write_buffer(&self.pane_params, 0, bytemuck::bytes_of(&p));
+    }
+
+    /// The ant colony's rect (cells, x0 y0 x1 y1): empty cells under sand in it are drawn as
+    /// a dark tunnel back wall. `None` clears it.
+    pub fn set_colony_rect(&self, gpu: &Gpu, rect: Option<[i32; 4]>) {
+        let r = rect.unwrap_or([0; 4]);
+        let off = std::mem::size_of::<RenderParams>() as u64;
+        gpu.queue.write_buffer(&self.render_params, off, bytemuck::cast_slice(&r));
+        gpu.queue.write_buffer(&self.pane_params, off, bytemuck::cast_slice(&r));
+    }
+
+    /// The full surface's view (size in pixels) and the cells it leaves to the colony pane.
+    pub fn set_main_view(&self, gpu: &Gpu, w_px: f32, h_px: f32, cut: Option<[i32; 4]>) {
+        let off = std::mem::size_of::<RenderParams>() as u64 + 16;
+        gpu.queue.write_buffer(&self.render_params, off, bytemuck::cast_slice(&cut.unwrap_or([0; 4])));
+        gpu.queue.write_buffer(&self.render_params, off + 16, bytemuck::cast_slice(&[0.0f32, 0.0, w_px, h_px]));
+    }
+
+    /// The colony pane's view: origin and size in pixels.
+    pub fn set_pane_view(&self, gpu: &Gpu, view: [f32; 4]) {
+        let off = std::mem::size_of::<RenderParams>() as u64 + 16;
+        gpu.queue.write_buffer(&self.pane_params, off, bytemuck::cast_slice(&[0i32; 4]));
+        gpu.queue.write_buffer(&self.pane_params, off + 16, bytemuck::cast_slice(&view));
     }
 
     pub fn upload(&self, gpu: &Gpu, cells: &[u32]) {
@@ -615,12 +661,15 @@ impl Sim {
         v
     }
 
-    /// Encode `steps` sim steps, the movement-counter readback copy, an optional grid
-    /// readback copy, the shading prep and the render pass, and submit. The caller presents.
+    /// Encode queued edits/ops, `steps` sim steps, the readback copies and the shading prep,
+    /// then draw into `target` (the full surface) and/or `pane` (the ant colony's
+    /// sub-surface), and submit. With a pane the ants are drawn only there. The caller presents.
+    #[allow(clippy::too_many_arguments)]
     pub fn frame(
         &mut self,
         gpu: &mut Gpu,
-        target: &wgpu::Texture,
+        target: Option<&wgpu::Texture>,
+        pane: Option<&wgpu::Texture>,
         format: wgpu::TextureFormat,
         steps: u32,
         sp: &StepParams,
@@ -757,6 +806,16 @@ impl Sim {
                 let bytes = ((256 + v[2] * v[3]) * 4) as u64;
                 enc.copy_buffer_to_buffer(&self.cells_out, 0, &self.ants_rb.buf, 0, bytes);
                 start_ants = true;
+            } else if !cf.ant_ops.is_empty() {
+                // Only operations (a creature putting grains back): no snapshot.
+                let n = cf.ant_ops.len().min(MAX_OPS);
+                gpu.queue.write_buffer(&self.ant_ops, 0, bytemuck::cast_slice(&cf.ant_ops[..n]));
+                let p: [u32; 8] = [n as u32, self.gw, self.gh, 0, 0, 0, 0, 0];
+                gpu.queue.write_buffer(&self.cells_params, 0, bytemuck::cast_slice(&p));
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("drops"), timestamp_writes: None });
+                pass.set_bind_group(0, &self.cells_bg, &[]);
+                pass.set_pipeline(&gpu.ops_pipeline);
+                pass.dispatch_workgroups(1, 1, 1);
             }
             if !cf.ants.is_empty() {
                 let n = cf.ants.len().min(MAX_ANTS_DRAWN);
@@ -772,9 +831,11 @@ impl Sim {
             pass.set_bind_group(0, &self.prep_bg, &[]);
             pass.dispatch_workgroups(self.gw.div_ceil(8), self.gh.div_ceil(8), 1);
         }
-        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let [sand, creature_pipe, particle_pipe, ant_pipe] = gpu.render_pipelines(format);
-        {
+        let draws = [(target, &self.render_bg, pane.is_none()), (pane, &self.pane_bg, true)];
+        for (tex, bgp, ants) in draws {
+            let Some(tex) = tex else { continue };
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("draw"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -792,7 +853,7 @@ impl Sim {
                 multiview_mask: None,
             });
             rp.set_pipeline(&sand);
-            rp.set_bind_group(0, &self.render_bg, &[]);
+            rp.set_bind_group(0, bgp, &[]);
             rp.draw(0..3, 0..1);
             if let Some(cf) = creature {
                 if cf.rig.on != 0 {
@@ -803,7 +864,7 @@ impl Sim {
                     rp.set_pipeline(&particle_pipe);
                     rp.draw(0..6, 0..cf.particles.len() as u32);
                 }
-                if !cf.ants.is_empty() {
+                if ants && !cf.ants.is_empty() {
                     rp.set_pipeline(&ant_pipe);
                     rp.draw(0..6, 0..cf.ants.len().min(MAX_ANTS_DRAWN) as u32);
                 }
@@ -833,4 +894,4 @@ use crate::colony::{AntSprite, MAX_ANTS_DRAWN, MAX_OPS, Op};
 
 /// Largest colony snapshot (cells).
 pub const MAX_VIEW_CELLS: usize = 320 * 340;
-use crate::creature::{MAX_PARTICLES, Particle, Rig, Suck};
+use crate::creatures::{MAX_PARTICLES, Particle, Rig, Suck};

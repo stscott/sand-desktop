@@ -84,6 +84,28 @@ misbehaves only this process dies. It never runs inside omarchy-shell.
   colony collapses the tunnels; the ants burrow out and re-dig from the new surface. Ants run
   from the trunk (and can be sucked up). They stop in fullscreen, while the screen is locked
   or off (no frame callbacks), and while a window covers the colony.
+- **Surprise visitors** (`src/creatures/`): one file per creature plus its SDF drawing in
+  `<name>.wgsl`, listed in `creatures/mod.rs` `REGISTRY`. Each comes at random
+  (`<name>_visits_per_hour`, Poisson, at least a minute apart) when the sand has been idle a
+  minute, there is sand to eat, nobody else (incl. the elephant) is on screen, the screen is
+  not locked or off, and the quiet rule allows; `ctl visit <name>` summons one any time
+  (except in fullscreen). **The pug** trots in, sniffs (dust puffs), digs (sand flies back
+  between its legs and lands behind it), licks up about `pug_appetite` grains, sneezes about
+  a tenth of them back out of its nose, maybe does a zoomie, and trots off. While a visitor
+  that can be petted is on screen, the layer's input region is its tight bounding box
+  (updated as it moves; empty again when it leaves), with a hand cursor: a click pets it
+  (^^ eyes, fast wag, tongue out, hearts in the theme accent, a wiggle); holding or three
+  quick pets give a belly-up roll. Status shows the pet count.
+- **Quiet rule:** no spontaneous activity (surprise visits, the automatic elephant, ants
+  waking) while a game or a GPU-heavy process runs: a Proton/Wine `*.exe` that is not a
+  launcher or Wine service (Battle.net alone does not count), a native Steam game
+  (SteamAppId), gamescope, a `game_process_patterns` match, a GPU above `gpu_busy_pct` for two
+  samples 1 s apart (NVML, sampled only while we are idle), or another process using more than
+  `gpu_busy_mem_mb` of VRAM for compute. Checked on a worker thread only before a spawn or
+  wake and about every 30 s while ants are scheduled. If a game starts while a visitor is on
+  screen it hurries off and the ants go to sleep. Manual ctl commands still work.
+  `ctl status` shows `quiet: game Overwatch.exe` / `quiet: gpu 0 at 78%` / `quiet: compute
+  pid 1234 6.0GB` / `quiet: no`.
 - **Persistence:** on exit (SIGTERM/SIGINT/`ctl quit`) and every 5 minutes while something
   changed, the grid and colony are saved to `~/.local/state/sand-desktop/`
   (`OUTPUT-WxH.grid`, `OUTPUT-WxH.colony.json`, atomic writes). They are restored only when
@@ -97,10 +119,13 @@ sand-desktop ctl carve X1 Y1 X2 Y2     # carve a groove (logical px, first outpu
 sand-desktop ctl pour X Y AMOUNT       # drop a heap of AMOUNT grains centred on X,Y
 sand-desktop ctl dissolve ADDRESS|active  # crumble a window into sand, then close it (target required)
 sand-desktop ctl feed [AMOUNT|all]     # call the elephant to eat AMOUNT grains (default all)
+sand-desktop ctl visit NAME            # summon a visitor (pug, elephant, ...)
+sand-desktop ctl pug                   # same as visit pug
+sand-desktop ctl pet                   # pet the visitor on screen (same as a click on it)
 sand-desktop ctl ants on|off|spawn     # enable/pause the ants; spawn founds a colony now or adds 3 ants
 sand-desktop ctl status                # grid, state (active/idle/hidden), grains, steps, elephant, ants
 sand-desktop ctl quit
-sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike|elephant|ants [--frames N] [--out PREFIX]
+sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike|elephant|ants|visit:NAME [--frames N] [--out PREFIX]
 ```
 
 The control socket is `$XDG_RUNTIME_DIR/sand-desktop.sock`. The binary is also linked as
@@ -158,14 +183,22 @@ o.bind("SUPER + ALT + D", "Toggle sand drawing", "sand-desktop ctl draw toggle")
 | `dissolve_density` | 0.4 | fraction of a dissolving window's cells that become grains (1 = one per cell) |
 | `adapter` | "" | GPU name substring to force an adapter; empty = first one that can present |
 | `elephant_auto` | true | call the elephant automatically when grains exceed `max_grains` |
-| `elephant_speed` | 320 | elephant walking speed, px/s |
+| `elephant_speed` | 440 | elephant walking speed, px/s |
 | `elephant_scale` | 1.0 | elephant size |
+| `trunk_reach_px` | 36 | the elephant pulls only grains this close to its trunk opening |
+| `pug_scale` | 1.0 | pug size (about 190 px tall at 1.0) |
+| `pug_appetite` | 5000 | grains a pug eats per visit |
+| `<name>_visits_per_hour` | 0 | surprise visits per hour for each visitor (e.g. `pug_visits_per_hour`) |
+| `game_process_patterns` | [] | extra process names that count as games (quiet rule) |
+| `gpu_busy_pct` | 40 | a GPU above this for two samples 1 s apart means quiet |
+| `gpu_busy_mem_mb` | 2000 | another compute process using this much VRAM means quiet |
 | `ants` | true | ants arrive on their own |
 | `ants_after_mins` | 10 | minutes of undisturbed sand before they arrive |
 | `ants_max` | 40 | most ants in a colony |
-| `ants_fps` | 10 | ant ticks (and re-renders) per second while awake |
+| `ants_fps` | 8 | ant ticks (and re-renders of the colony's own sub-surface) per second while awake |
 | `ants_awake_secs` | 60 | ants work this long... |
 | `ants_sleep_secs` | 240 | ...then sleep this long (0 = never sleep) |
+| `ant_scale` | 1.0 | ant size (about 16 px long at 1.0) |
 
 Restart after editing: `systemctl --user restart sand-desktop`.
 

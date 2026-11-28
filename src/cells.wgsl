@@ -1,7 +1,8 @@
 // Ant colony cell operations and the colony snapshot.
-// - apply_ops: applies the ants' operations in order (one invocation; there are only a few):
+// - apply_ops: applies queued operations in order (one invocation; there are only a few):
 //   take a grain (result: its value, or 0 if the cell was empty), put a grain (result 1 if the
-//   cell was empty and now holds it, else 0), pack a wall (set the damp-sand flag).
+//   cell was empty and now holds it, else 0), pack a wall (set the damp-sand flag), drop a
+//   grain (a creature put it back: the cell, or the first free one up to 12 cells above).
 // - extract: copies the colony rectangle of the grid into a compact buffer for the CPU.
 
 struct P {
@@ -49,6 +50,15 @@ fn apply_ops() {
             } else if op.z == 3u {
                 if v != 0u {
                     atomicStore(&grid[i], v | 0x80000000u);
+                }
+            } else if op.z == 4u {
+                for (var k2 = 0u; k2 < 12u && op.y >= k2; k2++) {
+                    let j = cell(op.x, op.y - k2);
+                    if j >= 0 && atomicLoad(&grid[j]) == 0u {
+                        atomicStore(&grid[j], op.w);
+                        r = 1u;
+                        break;
+                    }
                 }
             }
         }

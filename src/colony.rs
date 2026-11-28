@@ -18,6 +18,8 @@ use crate::grid::Rng;
 pub const OP_TAKE: u32 = 1;
 pub const OP_PUT: u32 = 2;
 pub const OP_PACK: u32 = 3;
+/// A creature puts a grain back (the cell or the first free one above it).
+pub const OP_DROP: u32 = 4;
 pub const MAX_OPS: usize = 256;
 pub const MAX_ANTS_DRAWN: usize = 128;
 
@@ -176,7 +178,7 @@ impl Colony {
         let segs = 4;
         for k in 0..segs {
             let q = (p.0 + slant * deep / segs as f32 + (rng.f() - 0.5) * 6.0, ey as f32 + deep * (k + 1) as f32 / segs as f32);
-            rasterize_tunnel(&mut plan, p, q, 2.3);
+            rasterize_tunnel(&mut plan, p, q, 3.3);
             p = q;
         }
         c.plan = plan;
@@ -233,8 +235,8 @@ impl Colony {
             return;
         }
         let mut cells = Vec::new();
-        rasterize_tunnel(&mut cells, (from.0 as f32 + 0.5, from.1 as f32 + 0.5), to, 2.1);
-        rasterize_disc(&mut cells, to.0, to.1, 9.0 + rng.f() * 5.0, 4.6 + rng.f() * 1.6);
+        rasterize_tunnel(&mut cells, (from.0 as f32 + 0.5, from.1 as f32 + 0.5), to, 3.0);
+        rasterize_disc(&mut cells, to.0, to.1, 12.0 + rng.f() * 6.0, 6.0 + rng.f() * 2.0);
         // Keep chambers at least 4 cells under the surface.
         cells.retain(|&(x, y)| y > view.surface(x) + 4 || self.plan.contains(&(x, y)));
         if cells.is_empty() {
@@ -311,7 +313,7 @@ impl Colony {
         let reach = 8 + (self.dug_total as f32).sqrt() as i32;
         let mut best: Option<(f32, i32, i32)> = None;
         for side in [1, -1] {
-            for k in 4..=reach {
+            for k in 6..=reach {
                 let x = self.entrance.0 + side * k;
                 let y = view.surface(x) - 1;
                 if view.filled(x, y) || !view.filled(x, y + 1) {
@@ -359,7 +361,7 @@ impl Colony {
         let sy = view.surface(ex);
         if (sy - self.entrance.1).abs() > 3 && sy < self.y0 + self.h - 4 {
             let mut cells = Vec::new();
-            rasterize_tunnel(&mut cells, (ex as f32 + 0.5, sy as f32 - 0.5), (ex as f32 + 0.5, self.entrance.1 as f32 + 0.5), 2.3);
+            rasterize_tunnel(&mut cells, (ex as f32 + 0.5, sy as f32 - 0.5), (ex as f32 + 0.5, self.entrance.1 as f32 + 0.5), 3.3);
             for c in cells {
                 if !self.plan.contains(&c) {
                     self.plan.push(c);
@@ -599,8 +601,9 @@ impl Colony {
         s
     }
 
-    /// Ant sprites (pixels) for drawing.
-    pub fn sprites(&self, cell: f32) -> Vec<AntSprite> {
+    /// Ant sprites (pixels) for drawing; `size` is the sprite scale in pixels (an ant is about
+    /// 1.7 × size long).
+    pub fn sprites(&self, cell: f32, size: f32) -> Vec<AntSprite> {
         self.ants
             .iter()
             .take(MAX_ANTS_DRAWN)
@@ -608,15 +611,21 @@ impl Colony {
                 let ang = if a.dx == 0 && a.dy == 0 { 0.0 } else { (a.dy as f32).atan2(a.dx as f32) };
                 AntSprite {
                     x: (a.x as f32 + 0.5) * cell,
-                    y: (a.y as f32 + 0.5) * cell,
+                    // Feet on the floor: the sprite's feet sit 0.42 size below its centre.
+                    y: (a.y as f32 + 0.5) * cell - (0.42 * size - 0.5 * cell).max(0.0),
                     angle: ang,
                     phase: a.phase,
                     carry: a.carry,
-                    size: 3.3 * cell,
+                    size,
                     _p: [0.0; 2],
                 }
             })
             .collect()
+    }
+
+    /// The colony's rect in cells (x0, y0, x1, y1).
+    pub fn rect(&self) -> [i32; 4] {
+        [self.x0, self.y0, self.x0 + self.w, self.y0 + self.h]
     }
 
     /// Whether `rect` (cells) overlaps the colony's entrance area.

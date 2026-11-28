@@ -11,6 +11,8 @@ use std::time::Duration;
 pub enum Msg {
     /// Hyprland event name and data (e.g. "closewindow", "559e532b9000").
     Hypr(String, String),
+    /// A quiet (game / busy GPU) check finished.
+    Quiet,
     Theme,
     Ctl(String, Sender<String>),
 }

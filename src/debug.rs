@@ -3,7 +3,7 @@
 //! look without touching the live screen.
 
 use crate::config::{Config, Palette};
-use crate::creature::{Env, Kind, Particle, Rig as RigU, Zoo};
+use crate::creatures::{Env, Particle, Rig as RigU, Zoo};
 use crate::gpu::{CreatureFrame, Gpu, Sim, StepParams};
 use crate::grid::{Grid, Rng};
 
@@ -57,6 +57,7 @@ impl Rig {
         let gpu = Gpu::new(instance, None, want);
         let sim = Sim::new(&gpu, grid.w as u32, grid.h as u32, &grid.data);
         sim.set_render_params(&gpu, &cfg, &Palette::load(), cfg.cell_px as f32, false);
+        sim.set_main_view(&gpu, W as f32, H as f32, None);
         let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("debug target"),
             size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
@@ -108,7 +109,7 @@ impl Rig {
             let wind = self.cfg.wind * self.wind_left as f32 / self.cfg.wind_steps.max(1) as f32;
             self.wind_left = self.wind_left.saturating_sub(n);
             let sp = StepParams { wind, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
-            self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, n, &sp, false, None);
+            self.sim.frame(&mut self.gpu, Some(&self.target), None, wgpu::TextureFormat::Rgba8Unorm, n, &sp, false, None);
             let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
             if let Some(m) = self.sim.counter_rb.take(|b| u32::from_ne_bytes(b[..4].try_into().unwrap())) {
                 moved += m as u64;
@@ -138,10 +139,11 @@ impl Rig {
         } else {
             Vec::new()
         };
-        self.ant_sprites = colony.sprites(self.cfg.cell_px as f32);
+        self.ant_sprites = colony.sprites(self.cfg.cell_px as f32, 9.4 * self.cfg.ant_scale);
+        self.sim.set_colony_rect(&self.gpu, Some(colony.rect()));
         let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
         let cf = CreatureFrame { rig: &self.rigu, particles: &[], suck: None, want_heights: false, ants: &self.ant_sprites, ant_ops: &ops, ant_view: Some([x0, y0, w, h]) };
-        self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, 0, &sp, false, Some(&cf));
+        self.sim.frame(&mut self.gpu, Some(&self.target), None, wgpu::TextureFormat::Rgba8Unorm, 0, &sp, false, Some(&cf));
         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
         let n = (w * h) as usize;
         if let Some((res, v)) = self.sim.ants_rb.take(|b| {
@@ -151,7 +153,7 @@ impl Rig {
             colony.results(&ops, &res);
             *view = v;
         }
-        self.ant_sprites = colony.sprites(self.cfg.cell_px as f32);
+        self.ant_sprites = colony.sprites(self.cfg.cell_px as f32, 9.4 * self.cfg.ant_scale);
     }
 
     /// One live-like frame with a creature: a sim step, the creature update, its suck and
@@ -161,9 +163,15 @@ impl Rig {
         let env = Env { heights: &self.heights, colored: &self.colored, cell, w_px: W as f32, h_px: H as f32 };
         let suck = zoo.update(dt, &env, rng);
         zoo.draw(&mut self.rigu, &mut self.parts, pal);
+        let ops: Vec<crate::colony::Op> = zoo
+            .drops()
+            .into_iter()
+            .take(crate::colony::MAX_OPS)
+            .map(|(x, y, v)| [(x / cell) as u32, (y / cell).max(0.0) as u32, crate::colony::OP_DROP, v])
+            .collect();
         let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
-        let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck, want_heights: true, ants: &[], ant_ops: &[], ant_view: None };
-        self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, 1, &sp, false, Some(&cf));
+        let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck, want_heights: true, ants: &[], ant_ops: &ops, ant_view: None };
+        self.sim.frame(&mut self.gpu, Some(&self.target), None, wgpu::TextureFormat::Rgba8Unorm, 1, &sp, false, Some(&cf));
         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
         let _ = self.sim.counter_rb.take(|_| ());
         if let Some(items) = self.sim.suck_rb.take(|b| {
@@ -184,7 +192,7 @@ impl Rig {
     fn snapshot(&mut self, path: &str) {
         let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
         let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck: None, want_heights: false, ants: &self.ant_sprites, ant_ops: &[], ant_view: None };
-        self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, 0, &sp, false, Some(&cf));
+        self.sim.frame(&mut self.gpu, Some(&self.target), None, wgpu::TextureFormat::Rgba8Unorm, 0, &sp, false, Some(&cf));
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
             self.target.as_image_copy(),
@@ -416,10 +424,10 @@ pub fn main(args: &[String]) -> i32 {
             });
             rig.run(400);
             let pal = Palette::load();
-            let mut zoo = Zoo::new(Kind::Elephant, rig.cfg.elephant_scale, rig.cfg.elephant_speed);
+            let mut zoo = Zoo::new(&rig.cfg);
             let before = rig.sim.read_grid_blocking(&rig.gpu).iter().filter(|&&v| v != 0).count();
             // Heights for targeting.
-            let mut z = Zoo::new(Kind::Elephant, 1.0, 1.0);
+            let mut z = Zoo::new(&rig.cfg);
             rig.creature_frame(&mut z, &mut rng, &pal, 1.0 / 60.0);
             let env = Env { heights: &rig.heights, colored: &rig.colored, cell: c as f32, w_px: W as f32, h_px: H as f32 };
             zoo.feed(before as u64, &env, &mut rng);
@@ -450,7 +458,7 @@ pub fn main(args: &[String]) -> i32 {
             // A colony at accelerated time: 10 ticks = 1 s of ant life.
             rig.run(900);
             let pal = Palette::load();
-            let mut z = Zoo::new(Kind::Elephant, 1.0, 1.0);
+            let mut z = Zoo::new(&rig.cfg);
             rig.creature_frame(&mut z, &mut rng, &pal, 1.0 / 60.0);
             let gw = rig.sim.gw as i32;
             let gh = rig.sim.gh as i32;
@@ -490,6 +498,53 @@ pub fn main(args: &[String]) -> i32 {
             }
             eprintln!("after digging out: {}", colony.summary());
             rig.snapshot(&p("dug-out"));
+        }
+        v if v.starts_with("visit:") => {
+            // Any registered visitor: a heap, then `ctl visit <name>`; petted once at 4 s and
+            // three times at 9 s if it can be petted. A frame every SAND_SNAP_EVERY frames.
+            let name = &v["visit:".len()..];
+            rig.run(600);
+            rig.edit(|g| {
+                g.pour(1900.0 / c as f32, 1500.0 / c as f32, 25_000, &mut rng);
+            });
+            rig.run(500);
+            let pal = Palette::load();
+            let mut zoo = Zoo::new(&rig.cfg);
+            rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+            let env = Env { heights: &rig.heights, colored: &rig.colored, cell: c as f32, w_px: W as f32, h_px: H as f32 };
+            if !zoo.visit(name, &env, &mut rng) {
+                eprintln!("debug-render: no creature {name}");
+                return 2;
+            }
+            let frames = if o.frames > 0 { o.frames } else { 60 * 40 };
+            let every: u32 = std::env::var("SAND_SNAP_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+            let mut shot = 0;
+            let mut petted = [false; 4];
+            for f in 0..frames {
+                rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+                let t = f as f32 / 60.0;
+                for (k, at) in [4.0f32, 9.0, 9.3, 9.6].iter().enumerate() {
+                    if !petted[k] && t >= *at {
+                        petted[k] = true;
+                        if let Some(b) = zoo.hitbox() {
+                            zoo.pet((b[0] * 0.3 + b[2] * 0.7, b[1] * 0.7 + b[3] * 0.3), false);
+                        }
+                    }
+                }
+                if f % 60 == 0 {
+                    eprintln!("t={t:.0}s {} hitbox {:?}", zoo.status().unwrap_or_default(), zoo.hitbox().map(|b| b.map(|v| v as i32)));
+                }
+                if f % every == 0 && zoo.active() {
+                    rig.snapshot(&p(&format!("{shot:03}")));
+                    shot += 1;
+                }
+                if !zoo.active() {
+                    eprintln!("{name} left after {t:.1} s, pets {}", zoo.pet_count());
+                    break;
+                }
+            }
+            rig.run(200);
+            rig.snapshot(&p("after"));
         }
         "spike" => {
             // A tall 20-cell-wide column of sand on the floor must avalanche out to the

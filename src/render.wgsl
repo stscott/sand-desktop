@@ -13,6 +13,11 @@ struct U {
     yellow: vec4<f32>,
     orange: vec4<f32>,
     accent: vec4<f32>,
+    colony: vec4<i32>,
+    // Cells left transparent (drawn by the colony pane instead); all 0 = none.
+    cut: vec4<i32>,
+    // Target origin and size in pixels: the full surface, or the colony pane's sub-rect.
+    view: vec4<f32>,
 };
 
 struct Win {
@@ -89,14 +94,43 @@ fn over_window(x: i32, y: i32) -> bool {
     return false;
 }
 
+// Inside the ant colony, an empty cell with sand somewhere above it is a tunnel: draw a dark
+// back wall (like an ant farm) instead of letting the desktop show through.
+fn tunnel_wall(pos: vec2<f32>, cx: i32, cy: i32) -> vec4<f32> {
+    let c = u.colony;
+    if cx < c.x || cx >= c.z || cy < c.y || cy >= c.w {
+        return vec4<f32>(0.0);
+    }
+    var covered = false;
+    for (var k = 1; k <= 40; k++) {
+        if cellv(cx, cy - k) != 0u {
+            covered = true;
+            break;
+        }
+    }
+    if !covered {
+        return vec4<f32>(0.0);
+    }
+    let px = vec2<u32>(pos);
+    let sp = f32(hash(px.x * 1973u + px.y * 9277u) & 255u) / 255.0;
+    let col = u.brown.rgb * (0.22 + 0.06 * sp);
+    let a = u.opacity * 0.95;
+    return vec4<f32>(col * a, a);
+}
+
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if u.hidden != 0u {
         return vec4<f32>(0.0);
     }
-    let cp = pos.xy / u.cell;
+    let gpos = pos.xy + u.view.xy;
+    let cp = gpos / u.cell;
     let cx = i32(floor(cp.x));
     let cy = i32(floor(cp.y));
+    let k = u.cut;
+    if cx >= k.x && cx < k.z && cy >= k.y && cy < k.w {
+        return vec4<f32>(0.0);
+    }
     let f = fract(cp);
     let dims = vec2<f32>(f32(u.w), f32(u.h));
     let uv = cp / dims;
@@ -109,7 +143,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let bead = select(0.0, 1.0 - smoothstep(0.40, 0.62, length(f - vec2<f32>(0.5))), v != 0u);
     let alpha = max(body, bead);
     if alpha <= 0.003 {
-        return vec4<f32>(0.0);
+        return tunnel_wall(gpos, cx, cy);
     }
     if v == 0u {
         // Fringe pixel of the smoothed surface: borrow a neighbour's grain colour.
@@ -125,7 +159,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     // Sub-cell speckle so cells never read as flat squares.
-    let px = vec2<u32>(pos.xy);
+    let px = vec2<u32>(gpos);
     let sp = f32(hash(px.x * 1973u + px.y * 9277u + (v & 0xffffu)) & 255u) / 255.0;
     col *= 0.92 + 0.16 * sp;
 
@@ -145,7 +179,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     let op = select(u.opacity, u.win_opacity, over_window(cx, cy));
     let a = alpha * op;
-    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
+    let sand = vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
+    if a < 0.999 {
+        return sand + tunnel_wall(gpos, cx, cy) * (1.0 - a);
+    }
+    return sand;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -186,13 +224,9 @@ struct Particle {
 @group(0) @binding(5) var<uniform> rig: Rig;
 @group(0) @binding(6) var<storage, read> parts: array<Particle>;
 
-fn screen_px() -> vec2<f32> {
-    return vec2<f32>(f32(u.w), f32(u.h)) * u.cell;
-}
-
 fn to_ndc(p: vec2<f32>) -> vec4<f32> {
-    let s = screen_px();
-    return vec4<f32>(p.x / s.x * 2.0 - 1.0, 1.0 - p.y / s.y * 2.0, 0.0, 1.0);
+    let q = p - u.view.xy;
+    return vec4<f32>(q.x / u.view.z * 2.0 - 1.0, 1.0 - q.y / u.view.w * 2.0, 0.0, 1.0);
 }
 
 struct CreatureOut {
@@ -269,136 +303,28 @@ fn over(dst: vec4<f32>, c: vec3<f32>, a: f32) -> vec4<f32> {
     return vec4<f32>(c * a + dst.rgb * (1.0 - a), a + dst.a * (1.0 - a));
 }
 
-@fragment
-fn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {
-    let p = in.px;
-    let s = rig.head.z / 80.0;
-    let facing = select(-1.0, 1.0, rig.misc.y >= 0.0);
-    let body = rig.body_col.rgb;
-    let dark = rig.dark_col.rgb;
-    let outline = rig.misc.w;
-    var col = vec4<f32>(0.0);
-
-    // Far legs, a shade darker (in shadow behind the body).
-    let lr = rig.leg_r;
-    let dfar = min(
-        sd_cone(p, rig.legs[0].xy, rig.legs[0].zw, lr.x, lr.y),
-        sd_cone(p, rig.legs[1].xy, rig.legs[1].zw, lr.x, lr.y),
-    );
-    if dfar < 2.0 {
-        var c = mix(body, dark, 0.45);
-        c = mix(c, dark * 0.8, smoothstep(-outline, -0.5, dfar));
-        col = over(col, c, cov(dfar));
+// Heart, y up, spanning about y 0..1 and x -0.5..0.5 (Inigo Quilez).
+fn sd_heart(q: vec2<f32>) -> f32 {
+    let p = vec2<f32>(abs(q.x), q.y);
+    if p.y + p.x > 1.0 {
+        return length(p - vec2<f32>(0.25, 0.75)) - 0.35355;
     }
-
-    // Tail with a tuft.
-    let dtail = min(
-        sd_cone(p, rig.tail.xy, rig.tail.zw, 6.5 * s, 3.5 * s),
-        sd_ellipse(p, rig.tail.zw + normalize(rig.tail.zw - rig.tail.xy) * 8.0 * s, vec2<f32>(7.0 * s, 11.0 * s)),
-    );
-    if dtail < 2.0 {
-        col = over(col, mix(dark, dark * 0.7, smoothstep(-outline, 0.0, dtail)), cov(dtail));
-    }
-
-    // Main silhouette: body, head, cheek, near legs and trunk, smoothly joined.
-    var d = sd_ellipse(p, rig.body.xy, rig.body.zw);
-    d = smin(d, sd_circle(p, rig.head.xy, rig.head.z), rig.head.w);
-    d = smin(d, sd_circle(p, rig.cheek.xy, rig.cheek.z), 10.0 * s);
-    let dl2 = sd_cone(p, rig.legs[2].xy, rig.legs[2].zw, lr.x, lr.y);
-    let dl3 = sd_cone(p, rig.legs[3].xy, rig.legs[3].zw, lr.x, lr.y);
-    d = smin(d, min(dl2, dl3), 12.0 * s);
-    var dtr = 1e9;
-    var seg = 0.0;
-    for (var i = 0; i < 11; i++) {
-        let a = rig.trunk[i];
-        let b = rig.trunk[i + 1];
-        let di = sd_cone(p, a.xy, b.xy, a.z, b.z);
-        if di < dtr {
-            dtr = di;
-            let ab = b.xy - a.xy;
-            seg = f32(i) + clamp(dot(p - a.xy, ab) / max(dot(ab, ab), 1e-3), 0.0, 1.0);
-        }
-    }
-    d = smin(d, dtr, 9.0 * s);
-    if d < 2.0 {
-        var c = body;
-        // Light from above: brighter back, darker belly and legs.
-        let top = rig.body.y - rig.body.w;
-        let k = clamp((p.y - top) / (rig.body.w * 3.2), 0.0, 1.0);
-        c *= 1.12 - 0.34 * k;
-        // Soft sheen along the back.
-        let hl = sd_ellipse(p, rig.body.xy + vec2<f32>(-0.15 * rig.body.z * facing, -0.62 * rig.body.w), vec2<f32>(0.55 * rig.body.z, 0.2 * rig.body.w));
-        c = mix(c, c * 1.22, (1.0 - smoothstep(-18.0 * s, 14.0 * s, hl)) * 0.7);
-        // Trunk: wrinkle bands and an accent-tinted tip.
-        if dtr < d + 1.5 {
-            let band = fract(seg * 2.2);
-            c *= 1.0 - 0.12 * (1.0 - smoothstep(0.0, 0.18, band)) * smoothstep(-6.0 * s, -1.0, -abs(dtr + 4.0 * s));
-            c = mix(c, rig.tip_col.rgb, smoothstep(8.5, 10.8, seg) * 0.8);
-        }
-        // Leg creases where the near legs meet the body, and shading low on the legs.
-        let dleg = min(dl2, dl3);
-        if dleg < 0.0 {
-            c *= 1.0 - 0.10 * smoothstep(-2.0 * s, 0.0, dleg);
-        }
-        // Rosy cheek.
-        let dch = sd_circle(p, rig.cheek.xy + vec2<f32>(-4.0 * s * facing, -2.0 * s), rig.cheek.z * 0.55);
-        c = mix(c, mix(c, rig.ear_col.rgb * 1.15, 0.6), (1.0 - smoothstep(-8.0 * s, 6.0 * s, dch)) * (0.35 + 0.35 * rig.cheek.w));
-        // Ambient occlusion toward the silhouette edge, then a dark outline.
-        c *= 1.0 - 0.14 * smoothstep(-22.0 * s, 0.0, d);
-        c = mix(c, dark * 0.75, smoothstep(-outline, -0.3, d));
-        col = over(col, c, cov(d));
-    }
-
-    // Toenails on the near feet.
-    for (var i = 2; i < 4; i++) {
-        let foot = rig.legs[i].zw;
-        for (var n = 0; n < 3; n++) {
-            let nc = foot + vec2<f32>((f32(n) - 0.6) * 0.42 * lr.y * facing, 0.62 * lr.y);
-            let dn = max(sd_circle(p, nc, 0.26 * lr.y), sd_cone(p, rig.legs[i].xy, rig.legs[i].zw, lr.x, lr.y));
-            if dn < 1.0 {
-                col = over(col, vec3<f32>(0.86, 0.82, 0.74) * (0.75 + 0.5 * body.r), cov(dn));
-            }
-        }
-    }
-
-    // Tusk.
-    let dtu = sd_cone(p, rig.tusk.xy, rig.tusk.zw, 6.0 * s, 3.0 * s);
-    if dtu < 2.0 {
-        col = over(col, mix(vec3<f32>(0.95, 0.92, 0.84), vec3<f32>(0.6, 0.57, 0.5), smoothstep(-2.0, 0.0, dtu)), cov(dtu));
-    }
-
-    // Mouth (open while the sand goes in, and while chewing).
-    if rig.mouth.w > 0.02 {
-        let dm = sd_ellipse(p, rig.mouth.xy, vec2<f32>(rig.mouth.z * 1.1, rig.mouth.z * 0.75 * rig.mouth.w));
-        col = over(col, vec3<f32>(0.32, 0.1, 0.12), cov(dm));
-    }
-
-    // Ear, in front of the head, with a lighter accent-tinted inside.
-    let q = rot(p - rig.ear.xy, -rig.misc.x);
-    let de = sd_ellipse(q, vec2<f32>(0.0), rig.ear.zw);
-    if de < 2.0 {
-        var c = body * (1.02 - 0.15 * clamp(q.y / rig.ear.w * 0.5 + 0.5, 0.0, 1.0));
-        let di = sd_ellipse(q, vec2<f32>(-0.06 * rig.ear.z * facing, 0.06 * rig.ear.w), rig.ear.zw * vec2<f32>(0.7, 0.74));
-        c = mix(c, rig.ear_col.rgb, (1.0 - smoothstep(-6.0 * s, 4.0 * s, di)) * 0.8);
-        c = mix(c, dark * 0.75, smoothstep(-outline, -0.3, de));
-        col = over(col, c, cov(de));
-    }
-
-    // Eye with a highlight; it blinks.
-    let er = rig.eye.z;
-    let deye = sd_ellipse(p, rig.eye.xy, vec2<f32>(er, max(er * (1.0 - 0.92 * rig.misc.z), 0.6)));
-    if deye < 2.0 {
-        col = over(col, vec3<f32>(0.08, 0.06, 0.07), cov(deye));
-        let dhl = sd_circle(p, rig.eye.xy + vec2<f32>(-0.3 * er * facing, -0.38 * er), er * 0.36);
-        col = over(col, vec3<f32>(0.95), cov(dhl) * (1.0 - rig.misc.z));
-    }
-    return col;
+    let a = p - vec2<f32>(0.0, 1.0);
+    let b = p - vec2<f32>(0.5) * max(p.x + p.y, 0.0);
+    return sqrt(min(dot(a, a), dot(b, b))) * sign(p.x - p.y);
 }
+
+// Each creature's `fn fs_<name>(p: vec2<f32>) -> vec4<f32>` (src/creatures/<name>.wgsl) is
+// appended after this file, followed by the generated `fs_creature` entry point that
+// switches on rig.on (the creature's id in the registry).
 
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) col: vec3<f32>,
+    // 1 = an emote heart (grain value below 0x100: its alpha), else a grain.
+    @location(2) @interpolate(flat) heart: u32,
+    @location(3) alpha: f32,
 };
 
 @vertex
@@ -412,12 +338,28 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     var o: ParticleOut;
     o.pos = to_ndc(vec2<f32>(pt.x, pt.y) + c * pt.size);
     o.uv = c;
-    o.col = grain_colour(pt.v);
+    if pt.v < 0x100u {
+        o.heart = 1u;
+        o.col = u.accent.rgb;
+        o.alpha = f32(pt.v) / 255.0;
+    } else {
+        o.heart = 0u;
+        o.col = grain_colour(pt.v);
+        o.alpha = 1.0;
+    }
     return o;
 }
 
 @fragment
 fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
+    // uv spans -1..1 over the quad; a heart fills it (y up). Derivatives before branching.
+    let d = sd_heart(vec2<f32>(in.uv.x * 0.62, 0.55 - in.uv.y * 0.62)) / 0.62;
+    let aa = max(fwidth(d), 1e-3);
+    if in.heart == 1u {
+        let a = clamp(0.5 - d / aa, 0.0, 1.0) * in.alpha;
+        let c = mix(in.col, vec3<f32>(1.0), 0.3 * (1.0 - smoothstep(-0.4, 0.0, d)));
+        return vec4<f32>(c * a, a);
+    }
     let a = (1.0 - smoothstep(0.55, 1.0, length(in.uv))) * u.opacity;
     return vec4<f32>(in.col * a, a);
 }
@@ -494,19 +436,19 @@ fn fs_ant(in: AntOut) -> @location(0) vec4<f32> {
             let lift = max(0.0, cos(ph + g)) * 0.08;
             let knee = hip + vec2<f32>((f32(k) - 1.0) * 0.22 + swing * 0.5, 0.2 - lift * 0.5);
             let foot = vec2<f32>(hip.x + (f32(k) - 1.0) * 0.36 + swing, 0.42 - lift);
-            dl = min(dl, min(seg_d(p, hip, knee), seg_d(p, knee, foot)) - 0.025 - 0.4 * px);
+            dl = min(dl, min(seg_d(p, hip, knee), seg_d(p, knee, foot)) - 0.045 - 0.3 * px);
         }
     }
     // Antennae, bent forward and up.
     let ab = vec2<f32>(0.52, -0.18);
     let ae = vec2<f32>(0.66, -0.4 + 0.04 * sin(ph * 2.0));
     let at = vec2<f32>(0.84, -0.3);
-    dl = min(dl, min(seg_d(p, ab, ae), seg_d(p, ae, at)) - 0.015 - 0.35 * px);
+    dl = min(dl, min(seg_d(p, ab, ae), seg_d(p, ae, at)) - 0.03 - 0.3 * px);
     let body = mix(vec3<f32>(0.06, 0.045, 0.04), u.brown.rgb * 0.35, 0.35);
     var col = vec4<f32>(0.0);
     // A faint light outline so dark ants read on dark backgrounds and in tunnels.
-    let rim = clamp(0.5 - (min(d, dl) - 1.1 * px) / px, 0.0, 1.0);
-    col = over(col, vec3<f32>(0.62, 0.58, 0.52), rim * 0.55);
+    let rim = clamp(0.5 - (min(d, dl) - 1.4 * px) / px, 0.0, 1.0);
+    col = over(col, vec3<f32>(0.93, 0.87, 0.74), rim * 0.85);
     let cl = clamp(0.5 - dl / px, 0.0, 1.0);
     col = over(col, body * 0.85, cl);
     let cb = clamp(0.5 - d / px, 0.0, 1.0);
