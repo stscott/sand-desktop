@@ -34,7 +34,13 @@ fn fs_pug(p: vec2<f32>) -> vec4<f32> {
 
     // Body, head, muzzle and near legs, smoothly joined.
     let mz = rig.cheek;
-    var d = sd_ellipse(p, rig.body.xy, rig.body.zw);
+    // Body pitched nose-down while eating (trunk[0].x), head features through the head pitch
+    // (trunk[0].y): shapes are evaluated in their unrotated frames.
+    let pb = rig.body.xy + rot(p - rig.body.xy, -rig.trunk[0].x);
+    let hq = rig.head.xy + rot(p - rig.head.xy, -rig.trunk[0].y);
+    let eu = rig.head.xy + rot(rig.eye.xy - rig.head.xy, -rig.trunk[0].y);
+    let mu = rig.head.xy + rot(mz.xy - rig.head.xy, -rig.trunk[0].y);
+    var d = sd_ellipse(pb, rig.body.xy, rig.body.zw);
     d = smin(d, sd_circle(p, rig.head.xy, rig.head.z), rig.head.w);
     d = smin(d, sd_circle(p, mz.xy, mz.z), 6.0 * s);
     let dl = min(
@@ -48,25 +54,25 @@ fn fs_pug(p: vec2<f32>) -> vec4<f32> {
         let top = rig.body.y - rig.body.w;
         let k = clamp((p.y - top) / (rig.body.w * 2.4), 0.0, 1.0);
         c *= 1.1 - 0.22 * k;
-        let belly = 1.0 - smoothstep(-10.0 * s, 16.0 * s, sd_ellipse(p, rig.body.xy + vec2<f32>(0.0, 0.62 * rig.body.w), vec2<f32>(0.6 * rig.body.z, 0.3 * rig.body.w)));
+        let belly = 1.0 - smoothstep(-10.0 * s, 16.0 * s, sd_ellipse(pb, rig.body.xy + vec2<f32>(0.0, 0.62 * rig.body.w), vec2<f32>(0.6 * rig.body.z, 0.3 * rig.body.w)));
         c = mix(c, min(fawn * 1.18 + vec3<f32>(0.06), vec3<f32>(1.0)), belly * 0.5);
         // Sheen along the back.
-        let hl = sd_ellipse(p, rig.body.xy + vec2<f32>(-0.1 * rig.body.z * f, -0.6 * rig.body.w), vec2<f32>(0.55 * rig.body.z, 0.18 * rig.body.w));
+        let hl = sd_ellipse(pb, rig.body.xy + vec2<f32>(-0.1 * rig.body.z * f, -0.6 * rig.body.w), vec2<f32>(0.55 * rig.body.z, 0.18 * rig.body.w));
         c = mix(c, c * 1.15, (1.0 - smoothstep(-12.0 * s, 10.0 * s, hl)) * 0.6);
         // Forehead wrinkles: two arcs over the eye, and one over the nose bridge.
-        let ac = rig.eye.xy + vec2<f32>(-2.0 * s * f, 28.0 * s);
-        let in_brow = step(p.y, rig.eye.y - 14.0 * s) * step(abs(p.x - rig.eye.x - 2.0 * s * f), 24.0 * s);
+        let ac = eu + vec2<f32>(-2.0 * s * f, 28.0 * s);
+        let in_brow = step(hq.y, eu.y - 14.0 * s) * step(abs(hq.x - eu.x - 2.0 * s * f), 24.0 * s);
         for (var i = 0; i < 2; i++) {
             let wr = (40.0 + 8.0 * f32(i)) * s;
-            c *= 1.0 - 0.45 * in_brow * (1.0 - smoothstep(0.4 * s, 1.6 * s, abs(length(p - ac) - wr)));
+            c *= 1.0 - 0.45 * in_brow * (1.0 - smoothstep(0.4 * s, 1.6 * s, abs(length(hq - ac) - wr)));
         }
-        let bc = mz.xy + vec2<f32>(-4.0 * s * f, 6.0 * s);
-        let in_bridge = step(p.y, mz.y - 0.55 * mz.z);
-        c *= 1.0 - 0.4 * in_bridge * (1.0 - smoothstep(0.4 * s, 1.6 * s, abs(length(p - bc) - (mz.z + 6.0 * s))));
+        let bc = mu + vec2<f32>(-4.0 * s * f, 6.0 * s);
+        let in_bridge = step(hq.y, mu.y - 0.55 * mz.z);
+        c *= 1.0 - 0.4 * in_bridge * (1.0 - smoothstep(0.4 * s, 1.6 * s, abs(length(hq - bc) - (mz.z + 6.0 * s))));
         // Black mask: muzzle, and a patch around the eye.
-        let dm = sd_circle(p, mz.xy + vec2<f32>(3.0 * s * f, 2.0 * s), mz.z * 1.02);
+        let dm = sd_circle(hq, mu + vec2<f32>(3.0 * s * f, 2.0 * s), mz.z * 1.02);
         c = mix(c, dark, 1.0 - smoothstep(-3.0 * s, 2.0 * s, dm));
-        let dpe = sd_ellipse(p, rig.eye.xy + vec2<f32>(1.0 * s * f, 1.0 * s), vec2<f32>(rig.eye.z * 1.75, rig.eye.z * 1.55));
+        let dpe = sd_ellipse(hq, eu + vec2<f32>(1.0 * s * f, 1.0 * s), vec2<f32>(rig.eye.z * 1.75, rig.eye.z * 1.55));
         c = mix(c, dark, (1.0 - smoothstep(-3.0 * s, 3.0 * s, dpe)) * 0.9);
         // Edge shading and outline.
         c *= 1.0 - 0.12 * smoothstep(-16.0 * s, 0.0, d);
@@ -75,7 +81,7 @@ fn fs_pug(p: vec2<f32>) -> vec4<f32> {
     }
 
     // Nose, twitching, with a glint.
-    let nc = mz.xy + vec2<f32>(f * (mz.z * 0.9 + 1.5 * s * mz.w), -mz.z * 0.38);
+    let nc = mz.xy + rot(vec2<f32>(f * (mz.z * 0.9 + 1.5 * s * mz.w), -mz.z * 0.38), rig.trunk[0].y);
     let dn = sd_ellipse(p, nc, vec2<f32>(7.0 * s, 5.5 * s));
     if dn < 2.0 {
         col = over(col, vec3<f32>(0.04, 0.03, 0.03), cov(dn));
