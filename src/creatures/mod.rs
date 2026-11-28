@@ -225,6 +225,30 @@ pub trait Creature {
     fn pets(&self) -> u32 {
         0
     }
+    /// Each frame before `update`: the shared world objects (things left in the sand), to
+    /// add to (the cat's poop), mark buried, or take away (the beetle rolls one off).
+    fn objects(&mut self, _objs: &mut Vec<WorldObject>) {}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ObjectKind {
+    Poop,
+}
+
+/// Something a creature left in the sand. In memory only (not saved with the sand). It rides
+/// the sand: lying on the surface it follows it; buried it stays put unless the sand above it
+/// goes (then it is back on the surface).
+#[derive(Clone, Copy, Debug)]
+pub struct WorldObject {
+    pub kind: ObjectKind,
+    /// Unique per object (creatures use it to find theirs again).
+    pub id: u32,
+    /// Pixels; y is the object's bottom.
+    pub x: f32,
+    pub y: f32,
+    pub buried: bool,
+    /// Look variation (the poop: how many nuggets, 1..3).
+    pub size: u32,
 }
 
 /// Shared particle helper: grains flying into a mouth/nozzle, grains thrown through the air
@@ -357,11 +381,15 @@ pub struct Zoo {
     pub visits: u32,
     /// Pets over all visits (for fun, in `ctl status`).
     pub pets: u32,
+    /// Things left in the sand (see [`WorldObject`]).
+    pub objects: Vec<WorldObject>,
+    /// Set when a poop was laid (the scheduler sends the beetle); cleared by the reader.
+    pub poop_news: bool,
 }
 
 impl Zoo {
     pub fn new(cfg: &Config) -> Zoo {
-        Zoo { cfg: cfg.clone(), current: None, wanted: 0, visits: 0, pets: 0 }
+        Zoo { cfg: cfg.clone(), current: None, wanted: 0, visits: 0, pets: 0, objects: Vec::new(), poop_news: false }
     }
 
     pub fn danger(&self) -> Option<(f32, f32, f32)> {
@@ -420,9 +448,22 @@ impl Zoo {
 
     /// Per frame. Returns a suck request.
     pub fn update(&mut self, dt: f32, env: &Env, rng: &mut Rng) -> Option<Suck> {
+        // Objects ride the sand.
+        for o in &mut self.objects {
+            let g = env.ground(o.x);
+            o.y = if o.buried { o.y.max(g) } else { g };
+        }
         let c = self.current.as_mut()?;
+        let poops = |v: &[WorldObject]| v.iter().filter(|o| o.kind == ObjectKind::Poop).count();
+        let before = poops(&self.objects);
+        c.objects(&mut self.objects);
+        if poops(&self.objects) > before {
+            self.poop_news = true;
+        }
         let suck = c.update(dt, env, rng);
         if c.finished() {
+            // A last word on the objects (a poop rolled off on its way out).
+            c.objects(&mut self.objects);
             let elephant = c.name() == "elephant";
             let eaten = c.eaten();
             self.pets += c.pets();

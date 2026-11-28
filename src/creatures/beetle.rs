@@ -12,7 +12,7 @@
 //! origin at the body centre), scaled by `scale`; the shader draws it in that frame from the
 //! body transform. The ball is drawn in world pixels, textured with its grains' colours.
 
-use super::{Creature, Env, Flyers, Particle, Rig, Spec, Suck, id_of};
+use super::{Creature, Emotes, Env, Flyers, ObjectKind, Particle, Rig, Spec, Suck, WorldObject, id_of};
 use crate::config::{Config, Palette};
 use crate::grid::{PACKED, Rng};
 use std::f32::consts::PI;
@@ -84,6 +84,17 @@ const SCURRY: f32 = 430.0;
 const GATHER_R: f32 = 20.0;
 /// Grain colours sent to the shader for the ball texture.
 const NCOL: usize = 48;
+/// Radius of a poop rolled into the core of a ball (px at scale 1).
+const POOP_R: f32 = 24.0;
+
+/// The poop it came for (a copy of the world object).
+struct Target {
+    id: u32,
+    x: f32,
+    y: f32,
+    n: u32,
+    buried: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
@@ -91,6 +102,8 @@ enum State {
     Enter,
     /// Turns round and pats the first ball together.
     Gather,
+    /// Digging a buried poop out with its front legs.
+    Dig,
     Push,
     /// Just short of the crest: scrabbling, barely moving, sliding back a little.
     Strain,
@@ -127,6 +140,9 @@ struct Ball {
     cols: [u32; NCOL],
     ncol: usize,
     squash: f32,
+    /// Rolled round a poop: its radius (px, 0 = plain sand) and nugget count.
+    core: f32,
+    core_n: u32,
 }
 
 pub struct Beetle {
@@ -182,6 +198,14 @@ pub struct Beetle {
     flyers: Flyers,
     drops: Vec<(f32, f32, u32)>,
     hit: [f32; 4],
+    /// The poop it came for (a world object), whether it has looked yet, spotted it, rolled
+    /// it away (remove it), or dropped it (leave it where it lies).
+    target: Option<Target>,
+    seen: bool,
+    spotted: bool,
+    poop_gone: Option<u32>,
+    poop_left: Option<(u32, f32)>,
+    emotes: Emotes,
 }
 
 impl Beetle {
@@ -265,6 +289,12 @@ impl Beetle {
             flyers: Flyers::default(),
             drops: Vec::new(),
             hit: [0.0; 4],
+            target: None,
+            seen: false,
+            spotted: false,
+            poop_gone: None,
+            poop_left: None,
+            emotes: Emotes::default(),
         };
         b.legs(env);
         b.update_hit();
@@ -315,9 +345,10 @@ impl Beetle {
         (Self::ground(env, x + h) - Self::ground(env, x - h)) / (2.0 * h)
     }
 
-    fn ball_r(&self, n: usize) -> f32 {
+    fn ball_r(&self, n: usize, core: f32) -> f32 {
         // Loosely packed sand: a tenth more room than the cells it came from.
-        (self.cell * (n as f32 / (PI * 0.9)).sqrt()).max(3.0 * self.s)
+        let sand = self.cell * self.cell * n as f32 / (PI * 0.9);
+        (core * core + sand).sqrt().max(3.0 * self.s)
     }
 
     fn grain(&self, rng: &mut Rng) -> u32 {
@@ -340,6 +371,10 @@ impl Beetle {
     /// sand (some flung, the rest dropped where it was) with a puff of dust.
     fn burst(&mut self, rng: &mut Rng) {
         let Some(b) = self.ball.take() else { return };
+        if b.core > 0.0 {
+            // The poop stays where the ball was.
+            self.poop_left = self.target.take().map(|t| (t.id, b.x));
+        }
         let s = self.s;
         let n = b.grains.len();
         self.returned += n as u64;
@@ -403,6 +438,13 @@ impl Beetle {
                         }
                         _ => {
                             let mv = if gather { 0.0 } else { 1.0 };
+                            // Digging: the front legs scrape the sand back, fast.
+                            let (sx, sl) = if self.state == State::Dig && (i == 0 || i == 3) {
+                                let k = (self.t * 17.0 + i as f32 * 1.5).sin();
+                                (self.f * (8.0 + 9.0 * k) * s, (k.max(0.0) * 6.0) * s)
+                            } else {
+                                (0.0, 0.0)
+                            };
                             let travel = if pushing { -self.f } else { self.f };
                             let (dx, lift) = if u < 0.6 {
                                 (travel * STRIDE * s * (0.5 - u / 0.6) * mv, 0.0)
@@ -410,8 +452,8 @@ impl Beetle {
                                 let k = (u - 0.6) / 0.4;
                                 (travel * STRIDE * s * (-0.5 + k) * mv, (PI * k).sin() * 7.0 * s)
                             };
-                            let x = self.c[0] + self.f * REST_X[i] * s * self.fs.abs().max(0.3) + dx;
-                            [x, Self::ground(env, x) - lift]
+                            let x = self.c[0] + self.f * REST_X[i] * s * self.fs.abs().max(0.3) + dx + sx;
+                            [x, Self::ground(env, x) - lift - sl]
                         }
                     }
                 }
@@ -503,15 +545,15 @@ impl Beetle {
                 b.cols[rng.next() as usize % NCOL] = v;
             }
         }
-        let n = b.grains.len();
-        let r = (self.cell * (n as f32 / (PI * 0.9)).sqrt()).max(3.0 * self.s).min(r_max);
+        let (n, core) = (b.grains.len(), b.core);
+        let r = self.ball_r(n, core).min(r_max.max(core));
         if let Some(b) = &mut self.ball {
             b.r = b.r.max(r);
         }
     }
 
     fn ball_full(&self) -> bool {
-        self.ball.as_ref().is_some_and(|b| self.ball_r(b.grains.len()) >= self.ball_max * self.s)
+        self.ball.as_ref().is_some_and(|b| self.ball_r(b.grains.len(), b.core) >= self.ball_max * self.s)
     }
 
     /// Suck under the front of the ball (it picks up what it rolls over).
@@ -527,9 +569,12 @@ impl Beetle {
 
     fn new_ball(&mut self, env: &Env) {
         let s = self.s;
-        let x = self.c[0] + self.f * 50.0 * s;
-        let r = 3.0 * s;
-        self.ball = Some(Ball { x, y: Self::ball_rest_y(env, x, r), r, rot: 0.0, grains: Vec::new(), cols: [0; NCOL], ncol: 0, squash: 1.0 });
+        // Round the poop it came for, or a plain clump in front.
+        let (x, r, core, core_n) = match &self.target {
+            Some(t) => (t.x, POOP_R * s, POOP_R * s, t.n),
+            None => (self.c[0] + self.f * 50.0 * s, 3.0 * s, 0.0, 0),
+        };
+        self.ball = Some(Ball { x, y: Self::ball_rest_y(env, x, r), r, rot: 0.0, grains: Vec::new(), cols: [0; NCOL], ncol: 0, squash: 1.0, core, core_n });
     }
 }
 
@@ -549,7 +594,7 @@ impl Creature for Beetle {
         if self.state == State::Gone {
             return None;
         }
-        if self.hurry && matches!(self.state, State::Enter | State::Gather | State::Regrab) && self.pose == Pose::Ground {
+        if self.hurry && matches!(self.state, State::Enter | State::Gather | State::Dig | State::Regrab) && self.pose == Pose::Ground {
             // Too early for a ball worth keeping: drop it and go.
             self.burst(rng);
             self.leave();
@@ -563,13 +608,48 @@ impl Creature for Beetle {
 
         match self.state {
             State::Enter => {
-                let goal = self.gather_x - self.dir * 50.0 * s;
-                let step = (SCURRY * s * dt).min((goal - self.c[0]).abs());
+                let tx = self.target.as_ref().map(|t| t.x);
+                let goal = tx.unwrap_or(self.gather_x) - self.dir * 50.0 * s;
+                // Spotting the poop: a heart, antennae all a-twitch, and it hurries.
+                if let Some(x) = tx
+                    && !self.spotted
+                    && (x - self.c[0]).abs() < 700.0 * s
+                {
+                    self.spotted = true;
+                    self.squash = 1.2;
+                    for k in 0..2 {
+                        let at = self.world([36.0 + 8.0 * k as f32, -30.0 - 10.0 * k as f32]);
+                        self.emotes.heart(at, rng.f() * 6.28);
+                    }
+                    eprintln!("sand-desktop: the beetle spotted the poop");
+                }
+                let sp = if self.spotted { SCURRY * 1.3 } else { SCURRY };
+                let step = (sp * s * dt).min((goal - self.c[0]).abs());
                 self.c[0] += step * (goal - self.c[0]).signum();
                 self.phase += step / (STRIDE * s * 1.6);
                 self.stand(env, dt, 0.0, 0.0);
                 if (goal - self.c[0]).abs() < 1.0 {
-                    // Pick the spot: a clump of sand right in front.
+                    // Pick the spot: the poop (dig it out if it's buried) or a clump of sand.
+                    let buried = self.target.as_ref().is_some_and(|t| t.buried);
+                    self.set(if buried { State::Dig } else { State::Gather });
+                }
+            }
+            State::Dig => {
+                self.stand(env, dt, 0.3 * smooth(self.state_t / 0.3), 0.0);
+                self.phase += dt * 3.0;
+                let t = self.target.as_ref().map_or([self.c[0], 0.0], |t| [t.x, t.y]);
+                let g = Self::ground(env, t[0]);
+                if (t[1] - g > 3.0 * s || self.state_t < 1.4) && self.state_t < 4.0 {
+                    let x = t[0] + (rng.f() - 0.5) * 16.0 * s;
+                    suck = Some(Suck { x: x / env.cell, y: (g + 2.0 * env.cell) / env.cell, r: 9.0 * s / env.cell, max: 7 });
+                } else if self.state_t > 0.4 {
+                    // Found it! A happy wiggle, then shape the ball round it.
+                    self.squash = 1.15;
+                    let at = self.world([40.0, -30.0]);
+                    self.emotes.heart(at, rng.f() * 6.28);
+                    if let Some(t) = &mut self.target {
+                        t.buried = false;
+                    }
                     self.set(State::Gather);
                 }
             }
@@ -681,6 +761,9 @@ impl Creature for Beetle {
                 let gone = |x: f32, r: f32| x < -r - 80.0 * s || x > env.w_px + r + 80.0 * s;
                 if gone(bx, br) && gone(self.c[0], 0.0) {
                     let n = self.ball.take().map_or(0, |b| b.grains.len());
+                    if let Some(t) = self.target.take() {
+                        self.poop_gone = Some(t.id);
+                    }
                     eprintln!("sand-desktop: beetle rolled a {n}-grain ball away, petted {} times", self.pets);
                     if self.hurry {
                         self.set(State::Gone);
@@ -807,7 +890,11 @@ impl Creature for Beetle {
         }
         self.droop = approach(self.droop, want_droop, dt * 3.0);
         self.eye_mode = want_mode;
-        self.antenna = (self.t * 3.0).sin() * 0.08 + if want_mode == 1.0 { 0.15 * (self.t * 30.0).sin() } else { 0.0 };
+        // Antennae: idle sway; quivering with effort; a-twitch with excitement over a poop.
+        let excited = self.spotted && matches!(self.state, State::Enter | State::Dig);
+        self.antenna = (self.t * 3.0).sin() * 0.08
+            + if want_mode == 1.0 { 0.15 * (self.t * 30.0).sin() } else { 0.0 }
+            + if excited { 0.3 * (self.t * 24.0).sin() - 0.2 } else { 0.0 };
         // Blinks.
         self.blink_in -= dt;
         if self.blink_in <= 0.0 {
@@ -828,6 +915,7 @@ impl Creature for Beetle {
             None => [1.0, if matches!(self.state, State::Push | State::Strain | State::Heave) { 0.6 } else { 0.0 }],
         };
         self.flyers.update(dt, env, self.c, 0.0, 1000.0 * s);
+        self.emotes.update(dt, s);
         let landed = self.flyers.take_drops();
         self.drops.extend(landed);
         self.legs(env);
@@ -843,6 +931,15 @@ impl Creature for Beetle {
             // The one it dropped: carried off in its jaws.
             self.eaten += grains.len() as u64;
             self.carry = Some(grains[0][2] & !PACKED);
+            return;
+        }
+        if self.state == State::Dig {
+            // Flicked back over its shoulders; they land behind it.
+            for g in grains {
+                let pos = [(g[0] as f32 + 0.5) * self.cell, (g[1] as f32 + 0.5) * self.cell];
+                let vel = [-self.f * (60.0 + rng.f() * 140.0) * self.s, -(160.0 + rng.f() * 140.0) * self.s];
+                self.flyers.throw(pos, vel, g[2] & !PACKED, 2.6 * self.s.max(0.7));
+            }
             return;
         }
         if self.ball.is_none() {
@@ -883,13 +980,16 @@ impl Creature for Beetle {
             hi = [hi[0].max(p[0] + r), hi[1].max(p[1] + r)];
         };
         grow(self.c, 62.0 * s);
+        for p in self.emotes.points() {
+            grow(p, 16.0 * s);
+        }
         for p in self.feet.iter().chain(self.knees.iter()) {
             grow(*p, 6.0 * s);
         }
         match &self.ball {
             Some(b) => {
                 rig.head = [b.x, b.y, b.r, b.rot];
-                rig.cheek = [b.ncol as f32, b.squash, 0.0, 0.0];
+                rig.cheek = [b.ncol as f32, b.squash, b.core, b.core_n as f32];
                 for i in 0..NCOL {
                     let v = if b.ncol > 0 { b.cols[i % b.ncol] } else { 0x4000_0000 };
                     rig.trunk[i / 4][i % 4] = f32::from_bits(v);
@@ -912,6 +1012,7 @@ impl Creature for Beetle {
             particles.push(Particle { x: m[0], y: m[1], v, size: 2.6 * s.max(0.7) });
         }
         self.flyers.draw(particles);
+        self.emotes.draw(particles, s);
     }
 
     fn eaten(&self) -> u64 {
@@ -924,7 +1025,7 @@ impl Creature for Beetle {
 
     fn status(&self) -> String {
         let (n, r) = self.ball.as_ref().map_or((0, 0.0), |b| (b.grains.len(), b.r));
-        format!("beetle {:?}/{:?}, ball {} grains r {:.0}px, pets {}", self.state, self.pose, n, r, self.pets)
+        format!("beetle {:?}/{:?}, ball {} grains r {:.0}px, poop {:?}, pets {}", self.state, self.pose, n, r, self.target.as_ref().map(|t| (t.id, t.x as i32, t.buried)), self.pets)
     }
 
     fn danger(&self) -> Option<(f32, f32, f32)> {
@@ -966,5 +1067,47 @@ impl Creature for Beetle {
 
     fn pets(&self) -> u32 {
         self.pets
+    }
+
+    fn objects(&mut self, objs: &mut Vec<WorldObject>) {
+        let s = self.s;
+        if let Some(id) = self.poop_gone.take() {
+            objs.retain(|o| o.id != id);
+        }
+        if let Some((id, x)) = self.poop_left.take()
+            && let Some(o) = objs.iter_mut().find(|o| o.id == id)
+        {
+            o.x = x;
+            o.buried = false;
+        }
+        if !self.seen {
+            // A poop in the sand: it comes for the nearest, from the nearer screen edge.
+            self.seen = true;
+            let x0 = self.c[0];
+            let near = objs.iter().filter(|o| o.kind == ObjectKind::Poop).min_by(|a, b| (a.x - x0).abs().total_cmp(&(b.x - x0).abs()));
+            if let Some(o) = near
+                && self.state == State::Enter
+                && !self.hurry
+            {
+                let dir = if o.x < self.w_px * 0.5 { 1.0 } else { -1.0 };
+                self.dir = dir;
+                self.f = dir;
+                self.fs = dir;
+                self.c[0] = if dir > 0.0 { -120.0 * s } else { self.w_px + 120.0 * s };
+                self.target = Some(Target { id: o.id, x: o.x, y: o.y, n: o.size.clamp(1, 3), buried: o.buried });
+                eprintln!("sand-desktop: the beetle comes for the poop at x {:.0} (buried {})", o.x, o.buried);
+            }
+        }
+        if let Some(t) = &mut self.target {
+            match objs.iter().find(|o| o.id == t.id) {
+                Some(o) => {
+                    t.y = o.y;
+                    t.buried &= o.buried;
+                }
+                // Gone (the elephant?) before it got there: a plain ball after all.
+                None if self.ball.is_none() => self.target = None,
+                None => {}
+            }
+        }
     }
 }
