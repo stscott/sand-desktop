@@ -20,10 +20,11 @@ use crate::config::{Config, Palette};
 use crate::grid::{PACKED, Rng};
 
 pub mod elephant;
+pub mod beetle;
 pub mod pug;
 
 /// Every creature. Ids (the `rig.on` value its shader is selected by) are the index + 1.
-pub const REGISTRY: &[Spec] = &[elephant::SPEC, pug::SPEC];
+pub const REGISTRY: &[Spec] = &[elephant::SPEC, pug::SPEC, beetle::SPEC];
 
 pub const TRUNK_JOINTS: usize = 12;
 pub const MAX_PARTICLES: usize = 8192;
