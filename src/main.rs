@@ -490,6 +490,17 @@ impl App {
                 h_px: o.height as f32 * sc,
             };
             suck = o.zoo.update(dt, &env, &mut self.rng);
+            // A cat poop draws the beetle: a visit 20-90 s later (the usual visit rules apply
+            // when it is due). `beetle_poop_bonus = false` turns it off.
+            let bonus = self.cfg.raw.get("beetle_poop_bonus").and_then(|v| v.as_bool()).unwrap_or(true);
+            if std::mem::take(&mut o.zoo.poop_news) && bonus {
+                let at = now + Duration::from_secs_f32(20.0 + 70.0 * self.rng.f());
+                self.next_visit.retain(|(n, t)| *n != "beetle" || *t < at);
+                if !self.next_visit.iter().any(|(n, _)| *n == "beetle") {
+                    self.next_visit.push(("beetle", at));
+                }
+                eprintln!("sand-desktop: the cat pooped; a beetle may come in {:.0} s", (at - now).as_secs_f32());
+            }
             o.running = true;
             o.last_event = now;
             o.dirty = true;

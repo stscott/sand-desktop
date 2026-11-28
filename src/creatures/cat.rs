@@ -1,7 +1,8 @@
 //! The cat: struts in on a confident catwalk (tail up in a question mark), notices the sand
 //! and freezes (eyes go huge, pupils dilate, tail puffs), sniffs it, turns in a circle once or
 //! twice, digs a little hole with its front paws (sand flicks back between its legs), then
-//! squats over it with a deadpan, half-lidded stare at you and holds it. Nothing is shown.
+//! squats over it with a deadpan, half-lidded stare at you and holds it, and leaves a small
+//! cartoon poop (1-3 nuggets, a couple of faint stink lines).
 //! Then it turns round and buries it in an absurd frenzy: rapid back-leg kicks that throw big
 //! arcs of sand far across the screen. A final sniff, and it stalks off with its tail straight
 //! up and a little prance. It moves sand around and eats nothing.
@@ -13,7 +14,7 @@
 //! The rig is defined in local pixels for a right-facing cat standing on y = 0 (y down),
 //! scaled by `scale`; `fx` is the displayed facing (squashes through 0 while turning).
 
-use super::{Creature, Env, Flyers, Particle, Rig, Spec, Suck, TRUNK_JOINTS, id_of};
+use super::{Creature, Env, Flyers, ObjectKind, Particle, Rig, Spec, Suck, TRUNK_JOINTS, WorldObject, id_of};
 use crate::config::{Config, Palette};
 use crate::grid::Rng;
 use std::f32::consts::PI;
@@ -178,6 +179,20 @@ pub struct Cat {
     recent: Vec<u32>,
     flyers: Flyers,
     hit: [f32; 4],
+    poop: Option<Poop>,
+}
+
+/// The poop it leaves: registered as a world object, then buried by the kicks.
+struct Poop {
+    id: u32,
+    x: f32,
+    /// Where it lies (bottom, px) and the sand surface over it now.
+    y: f32,
+    ground: f32,
+    n: u32,
+    born: f32,
+    registered: bool,
+    buried: bool,
 }
 
 const MELT: f32 = 2.4;
@@ -234,6 +249,7 @@ impl Cat {
             recent: Vec::new(),
             flyers: Flyers::default(),
             hit: [0.0; 4],
+            poop: None,
         };
         c.update_hit();
         c
@@ -489,16 +505,33 @@ impl Creature for Cat {
                     self.dig_t += dt;
                     if self.dig_t > 0.13 {
                         self.dig_t = 0.0;
-                        let p = self.world([self.hips()[3][0] + 26.0, 0.0]);
-                        let gy = env.ground(p[0]);
-                        suck = Some(Suck { x: p[0] / env.cell, y: (gy + 5.0 * s) / env.cell, r: 13.0 * s / env.cell, max: 36 });
-                        self.hole_x = p[0];
+                        // The hole is under the front paws: fixed where they first scrape, and
+                        // each scrape takes sand at the tip of the paw that's raking (on the
+                        // ground), kept to the hole.
+                        let (feet, _) = self.feet();
+                        let hips = self.hips();
+                        if self.state_t < 0.2 {
+                            self.hole_x = self.world([hips[3][0] + 16.0, 0.0])[0];
+                        }
+                        let paw = if feet[3][1] > feet[1][1] { feet[3] } else { feet[1] };
+                        let tip = self.world([paw[0] + 6.0, 0.0])[0];
+                        let x = self.hole_x + (tip - self.hole_x).clamp(-10.0 * s, 10.0 * s);
+                        let gy = env.ground(x);
+                        suck = Some(Suck { x: x / env.cell, y: (gy + 5.0 * s) / env.cell, r: 11.0 * s / env.cell, max: 36 });
                     }
                     if self.state_t > 2.3 {
                         self.set(State::Squat);
                     }
                 }
                 State::Squat => {
+                    // The deed (it keeps staring at you).
+                    if self.state_t > 3.1 && self.poop.is_none() && !self.hurry {
+                        let x = self.hole_x;
+                        let y = env.ground(x);
+                        let n = 1 + rng.next() % 3;
+                        self.poop = Some(Poop { id: rng.next() | 1, x, y, ground: y, n, born: self.t, registered: false, buried: false });
+                        eprintln!("sand-desktop: the cat left a poop ({n} nuggets) at x {x:.0}");
+                    }
                     if self.state_t > 3.6 {
                         self.set(State::TurnAway);
                     }
@@ -516,10 +549,13 @@ impl Creature for Cat {
                     if self.dig_t >= per {
                         self.dig_t -= per;
                         self.kicks += 1;
-                        let p = self.kick_point();
+                        // Sand is raked from just in front of the hind paws (beside the hole, not
+                        // out of it) and thrown back over it.
+                        let kp = self.kick_point();
+                        let p = [self.hole_x + self.fx.signum() * 90.0 * s, kp[1]];
                         let gy = env.ground(p[0]);
                         if self.kick_grains > 0 {
-                            suck = Some(Suck { x: p[0] / env.cell, y: (gy + 5.0 * s) / env.cell, r: 30.0 * s / env.cell, max: self.kick_grains });
+                            suck = Some(Suck { x: p[0] / env.cell, y: (gy + 5.0 * s) / env.cell, r: 24.0 * s / env.cell, max: self.kick_grains });
                         }
                         self.dust([p[0], gy], 5, 2.5, rng);
                     }
@@ -606,6 +642,16 @@ impl Creature for Cat {
 
         let g = 1500.0 * s;
         self.flyers.update(dt, env, [0.0, 0.0], 0.0, g);
+        // The poop: sand piling over it buries it; at the latest when the kicking ends.
+        let after_bury = matches!(self.state, State::TurnBack | State::FinalSniff | State::TurnOff | State::Exit | State::Gone);
+        if let Some(pp) = &mut self.poop {
+            pp.ground = env.ground(pp.x);
+            // It lies on the sand: if the sand under it goes, it goes down with it.
+            pp.y = pp.y.max(pp.ground);
+            if !pp.buried && (pp.y - pp.ground > 42.0 * s || after_bury || self.hurry) {
+                pp.buried = true;
+            }
+        }
         self.update_hit();
         suck
     }
@@ -626,16 +672,25 @@ impl Creature for Cat {
         let bury = self.state == State::Bury;
         for gr in grains {
             let pos = [(gr[0] as f32 + 0.5) * cell, (gr[1] as f32 + 0.5) * cell - 4.0 * s];
-            let (mut vx, vy) = if bury && rng.f() < 0.3 {
-                // Some of it actually lands on the hole.
-                (back * (90.0 + rng.f() * 160.0) * s, -(260.0 + rng.f() * 160.0) * s)
+            let aim = if self.poop.is_some() { 0.65 } else { 0.3 };
+            let (mut vx, vy) = if bury && rng.f() < aim {
+                // Some of it actually lands on the hole (on the poop, to bury it).
+                let vy = -(260.0 + rng.f() * 160.0) * s;
+                match &self.poop {
+                    Some(pp) => ((pp.x + (rng.f() - 0.5) * 24.0 * s - pos[0]) / (2.0 * -vy / g), vy),
+                    None => ((self.hole_x + (rng.f() - 0.5) * 30.0 * s - pos[0]) / (2.0 * -vy / g), vy),
+                }
             } else if bury {
                 // The rest in big arcs, far across the screen.
                 let sp = (650.0 + rng.f() * 900.0) * s;
                 let a = 0.55 + rng.f() * 0.6;
                 (back * a.cos() * sp, -a.sin() * sp)
             } else {
-                (back * (180.0 + rng.f() * 260.0) * s, -(200.0 + rng.f() * 240.0) * s)
+                // Dug sand: short low flicks back between its own legs, landing just behind
+                // the front paws (under the belly, never further than a stride).
+                let vy = -(150.0 + rng.f() * 80.0) * s;
+                let land = self.hole_x + back * (30.0 + rng.f() * 50.0) * s;
+                ((land - pos[0]) / (2.0 * -vy / g), vy)
             };
             // Keep it on the screen: land no further than the edge.
             let t_fly = 2.0 * -vy / g;
@@ -749,6 +804,18 @@ impl Creature for Cat {
         }
         grow(h0, 12.0 * s);
         grow(h1, 12.0 * s);
+        // The poop (behind the cat): xy and nuggets, the sand surface over it, stink lines.
+        if let Some(pp) = self.poop.as_ref().filter(|pp| !pp.buried) {
+            let age = self.t - pp.born;
+            let stink = smooth(age / 0.4) * (1.0 - smooth((age - 1.8) / 0.6));
+            // The kicked sand covers it from the bottom up (the clip line rises over the kicking).
+            let covering = if self.state == State::Bury { smooth((self.state_t - 0.3) / 2.4) } else { 0.0 };
+            let clip = pp.ground - 50.0 * s * covering;
+            rig._p = [pp.n, stink.to_bits(), clip.to_bits()];
+            rig.ear[3] = pp.x;
+            rig.tail[3] = pp.y;
+            grow([pp.x, pp.y - 30.0 * s], 34.0 * s);
+        }
         rig.bbox = [lo[0] - 4.0, lo[1] - 4.0, hi[0] + 4.0, hi[1] + 4.0];
         self.flyers.draw(particles);
     }
@@ -762,7 +829,8 @@ impl Creature for Cat {
     }
 
     fn status(&self) -> String {
-        format!("cat {:?}, moved {} grains, kicks {}, pets {}", self.state, self.moved, self.kicks, self.pets)
+        let poop = self.poop.as_ref().map(|pp| format!(", poop under {:.0} px of sand{}", pp.y - pp.ground, if pp.buried { " (buried)" } else { "" }));
+        format!("cat {:?}, moved {} grains, kicks {}, pets {}{}", self.state, self.moved, self.kicks, self.pets, poop.unwrap_or_default())
     }
 
     fn danger(&self) -> Option<(f32, f32, f32)> {
@@ -830,6 +898,19 @@ impl Creature for Cat {
 
     fn pets(&self) -> u32 {
         self.pets
+    }
+
+    fn objects(&mut self, objs: &mut Vec<WorldObject>) {
+        let Some(pp) = &mut self.poop else { return };
+        if !pp.registered {
+            pp.registered = true;
+            objs.push(WorldObject { kind: ObjectKind::Poop, id: pp.id, x: pp.x, y: pp.y, buried: false, size: pp.n });
+        }
+        if pp.buried {
+            if let Some(o) = objs.iter_mut().find(|o| o.id == pp.id) {
+                o.buried = true;
+            }
+        }
     }
 }
 

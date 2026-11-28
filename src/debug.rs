@@ -520,17 +520,21 @@ pub fn main(args: &[String]) -> i32 {
             rig.snapshot(&p("dug-out"));
         }
         v if v.starts_with("visit:") => {
-            // Any registered visitor: a heap, then `ctl visit <name>`; petted once at 4 s and
-            // three times at 9 s if it can be petted. A frame every SAND_SNAP_EVERY frames.
-            // A visitor that needs ants gets a grown colony in the heap first (ant ticks at
-            // the live rate during the visit, and for a while after it leaves).
-            let name = &v["visit:".len()..];
+            // Registered visitors one after another (`visit:cat,beetle`): a heap, then `ctl visit
+            // <name>` for each, the sand settling in between and world objects (the cat's poop)
+            // carried over. A lone visitor is petted once at 4 s and three times at 9 s if it can
+            // be petted. A frame every SAND_SNAP_EVERY frames. If any of them needs ants, a
+            // colony grows in the heap first and ants tick at the live rate during the visits
+            // (and for a while after, to show the repair).
+            let names: Vec<&str> = v["visit:".len()..].split(',').collect();
+            // SAND_HEAP_X: where the heap is poured (px; default 1900, a bit left of centre).
+            let heap_x: f32 = std::env::var("SAND_HEAP_X").ok().and_then(|v| v.parse().ok()).unwrap_or(1900.0);
             rig.run(600);
             rig.edit(|g| {
-                g.pour(1900.0 / c as f32, 1500.0 / c as f32, 25_000, &mut rng);
+                g.pour(heap_x / c as f32, 1500.0 / c as f32, 25_000, &mut rng);
             });
             // A colony needs settled sand (an avalanche would cave its tunnels in).
-            let need = crate::creatures::min_ants(name);
+            let need = names.iter().map(|n| crate::creatures::min_ants(n)).max().unwrap_or(0);
             rig.run(if need > 0 { 2500 } else { 500 });
             let pal = Palette::load();
             let mut zoo = Zoo::new(&rig.cfg);
@@ -548,57 +552,60 @@ pub fn main(args: &[String]) -> i32 {
                     rig.ant_tick(&mut col, &mut view, &mut rng, None);
                     t += 1;
                 }
-                // Like a colony that has seen visitors before: the sim runs (the fresh mound
-                // slumps into the entrance) and the ants dig out again, twice.
-                for _ in 0..2 {
-                    rig.run(600);
-                    for _ in 0..3000 {
-                        rig.ant_tick(&mut col, &mut view, &mut rng, None);
-                    }
-                }
-                eprintln!("colony grown in {t} ticks: {}", col.summary());
+                eprintln!("colony grown in {t} ticks: {} | {} tunnel cells open", col.summary(), col.tunnel_cells().count());
                 rig.snapshot(&p("colony"));
+                // The sim runs (as during any visit): the tunnels and the mound must hold.
+                rig.run(900);
+                rig.ant_tick(&mut col, &mut view, &mut rng, None);
+                eprintln!("after a sim run: {} tunnel cells open", col.tunnel_cells().count());
+                rig.snapshot(&p("colony-simrun"));
                 colony = Some(col);
             }
             let ant_every = (60.0 / rig.cfg.ants_fps).round().max(1.0) as u32;
-            let env = Env { heights: &rig.heights, colored: &rig.colored, cell: c as f32, w_px: W as f32, h_px: H as f32 };
-            if !zoo.visit(name, &env, &mut rng) {
-                eprintln!("debug-render: no creature {name}");
-                return 2;
-            }
-            let frames = if o.frames > 0 { o.frames } else { 60 * 40 };
             let every: u32 = std::env::var("SAND_SNAP_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
             let mut shot = 0;
-            let mut petted = [false; 4];
-            for f in 0..frames {
-                rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
-                if let Some(col) = colony.as_mut().filter(|_| f % ant_every == 0) {
-                    zoo.hunt_ants(col, c as f32);
-                    let flee = zoo.danger().map(|(x, y, r)| (x / c as f32, y / c as f32, r / c as f32));
-                    rig.ant_tick(col, &mut view, &mut rng, flee);
+            for (n, name) in names.iter().enumerate() {
+                if n > 0 {
+                    rig.run(300);
                 }
-                let t = f as f32 / 60.0;
-                for (k, at) in [4.0f32, 9.0, 9.3, 9.6].iter().enumerate() {
-                    if !petted[k] && t >= *at {
-                        petted[k] = true;
-                        if let Some(b) = zoo.hitbox() {
-                            zoo.pet((b[0] * 0.3 + b[2] * 0.7, b[1] * 0.7 + b[3] * 0.3), false);
+                rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+                let env = Env { heights: &rig.heights, colored: &rig.colored, cell: c as f32, w_px: W as f32, h_px: H as f32 };
+                if !zoo.visit(name, &env, &mut rng) {
+                    eprintln!("debug-render: no creature {name}");
+                    return 2;
+                }
+                let frames = if o.frames > 0 { o.frames } else { 60 * 40 };
+                let mut petted = [names.len() > 1; 4];
+                for f in 0..frames {
+                    rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+                    if let Some(col) = colony.as_mut().filter(|_| f % ant_every == 0) {
+                        zoo.hunt_ants(col, c as f32);
+                        let flee = zoo.danger().map(|(x, y, r)| (x / c as f32, y / c as f32, r / c as f32));
+                        rig.ant_tick(col, &mut view, &mut rng, flee);
+                    }
+                    let t = f as f32 / 60.0;
+                    for (k, at) in [4.0f32, 9.0, 9.3, 9.6].iter().enumerate() {
+                        if !petted[k] && t >= *at {
+                            petted[k] = true;
+                            if let Some(b) = zoo.hitbox() {
+                                zoo.pet((b[0] * 0.3 + b[2] * 0.7, b[1] * 0.7 + b[3] * 0.3), false);
+                            }
                         }
                     }
-                }
-                if f % 60 == 0 {
-                    eprintln!("t={t:.0}s {} hitbox {:?}", zoo.status().unwrap_or_default(), zoo.hitbox().map(|b| b.map(|v| v as i32)));
-                }
-                if f % every == 0 && zoo.active() {
-                    rig.snapshot(&p(&format!("{shot:03}")));
-                    shot += 1;
-                }
-                if !zoo.active() {
-                    eprintln!("{name} left after {t:.1} s, pets {}", zoo.pet_count());
-                    if let Some(col) = colony.as_ref() {
-                        eprintln!("colony after the visit: {}", col.summary());
+                    if f % 60 == 0 {
+                        eprintln!("t={t:.0}s {} hitbox {:?} objects {:?}", zoo.status().unwrap_or_default(), zoo.hitbox().map(|b| b.map(|v| v as i32)), zoo.objects);
                     }
-                    break;
+                    if f % every == 0 && zoo.active() {
+                        rig.snapshot(&p(&format!("{shot:03}")));
+                        shot += 1;
+                    }
+                    if !zoo.active() {
+                        eprintln!("{name} left after {t:.1} s, pets {}", zoo.pet_count());
+                        if let Some(col) = colony.as_ref() {
+                            eprintln!("colony after the visit: {} | {} tunnel cells open", col.summary(), col.tunnel_cells().count());
+                        }
+                        break;
+                    }
                 }
             }
             rig.run(200);
