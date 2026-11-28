@@ -775,7 +775,10 @@ impl Sim {
                     y0: s.y as i32 - r,
                 };
                 gpu.queue.write_buffer(&self.suck_params, 0, bytemuck::bytes_of(&p));
-                enc.clear_buffer(&self.suck_out, 0, Some(16));
+                // Clear the whole list, not just the count: once more grains are in reach than
+                // `max`, the count runs past `max` and the reader would otherwise pick up stale
+                // entries from earlier sucks (phantom grains flying in from old suck spots).
+                enc.clear_buffer(&self.suck_out, 0, None);
                 {
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("suck"), timestamp_writes: None });
                     pass.set_pipeline(&gpu.suck_pipeline);
