@@ -1,0 +1,124 @@
+use serde::Deserialize;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Logical pixels per sand cell.
+    pub cell_px: u32,
+    /// Initial sand coverage as a fraction of the screen (0..1).
+    pub density: f32,
+    /// Sand layer opacity (0..1).
+    pub opacity: f32,
+    /// Width of a carved groove in logical pixels.
+    pub stroke_width: f32,
+    /// Simulation steps per second (capped at 60).
+    pub steps_per_sec: u32,
+    /// How strongly the theme accent colour tints some grains (0..1).
+    pub accent_strength: f32,
+    /// Consecutive motionless steps before the simulation goes idle.
+    pub settle_steps: u32,
+    /// Angle of repose: 1 = 45 degree slopes, 2 = rough mix of 45 and 63 degree grains,
+    /// 3 = steep 2:1 (~63 degree) slopes.
+    pub repose: u32,
+    /// Optional substring of the GPU adapter name to use (empty = automatic).
+    pub adapter: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            cell_px: 4,
+            density: 0.07,
+            opacity: 0.92,
+            stroke_width: 32.0,
+            steps_per_sec: 60,
+            accent_strength: 0.15,
+            settle_steps: 90,
+            repose: 2,
+            adapter: String::new(),
+        }
+    }
+}
+
+pub fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let path = home().join(".config/sand-desktop/config.toml");
+        let mut cfg = match std::fs::read_to_string(&path) {
+            Ok(s) => toml::from_str(&s).unwrap_or_else(|e| {
+                eprintln!("sand-desktop: bad config {}: {e}; using defaults", path.display());
+                Config::default()
+            }),
+            Err(_) => Config::default(),
+        };
+        cfg.cell_px = cfg.cell_px.clamp(1, 64);
+        cfg.density = cfg.density.clamp(0.0, 0.6);
+        cfg.opacity = cfg.opacity.clamp(0.0, 1.0);
+        cfg.stroke_width = cfg.stroke_width.max(1.0);
+        cfg.steps_per_sec = cfg.steps_per_sec.clamp(1, 60);
+        cfg.settle_steps = cfg.settle_steps.max(4);
+        cfg.repose = cfg.repose.clamp(1, 3);
+        cfg
+    }
+}
+
+/// Sand colours from the Omarchy theme, linear 0..1 sRGB-encoded floats.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub brown: [f32; 4],
+    pub yellow: [f32; 4],
+    pub orange: [f32; 4],
+    pub accent: [f32; 4],
+}
+
+pub fn theme_dir() -> PathBuf {
+    home().join(".local/state/omarchy/current")
+}
+
+fn parse_hex(s: &str) -> Option<[f32; 4]> {
+    let s = s.trim().trim_start_matches('#');
+    if s.len() < 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(&s[..6], 16).ok()?;
+    Some([
+        ((v >> 16) & 255) as f32 / 255.0,
+        ((v >> 8) & 255) as f32 / 255.0,
+        (v & 255) as f32 / 255.0,
+        1.0,
+    ])
+}
+
+impl Palette {
+    pub fn load() -> Self {
+        let mut p = Palette {
+            brown: [0.55, 0.40, 0.25, 1.0],
+            yellow: [0.86, 0.74, 0.47, 1.0],
+            orange: [0.80, 0.55, 0.30, 1.0],
+            accent: [0.90, 0.56, 0.05, 1.0],
+        };
+        let path = theme_dir().join("theme/colors.toml");
+        if let Ok(s) = std::fs::read_to_string(&path) {
+            if let Ok(t) = s.parse::<toml::Table>() {
+                let get = |k: &str| t.get(k).and_then(|v| v.as_str()).and_then(parse_hex);
+                if let Some(c) = get("brown") {
+                    p.brown = c;
+                }
+                if let Some(c) = get("yellow") {
+                    p.yellow = c;
+                }
+                if let Some(c) = get("orange") {
+                    p.orange = c;
+                }
+                if let Some(c) = get("accent") {
+                    p.accent = c;
+                }
+            }
+        }
+        p
+    }
+}
