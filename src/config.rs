@@ -44,6 +44,17 @@ pub struct Config {
     pub elephant_speed: f32,
     /// Elephant size (1 = about 340 px tall on the 4K screen).
     pub elephant_scale: f32,
+    /// Ant colony on/off.
+    pub ants: bool,
+    /// Minutes of undisturbed sand before ants arrive on their own.
+    pub ants_after_mins: f32,
+    /// Most ants in a colony.
+    pub ants_max: usize,
+    /// Ant world ticks (and re-renders) per second while the ants are awake.
+    pub ants_fps: f32,
+    /// Ants work for this long, then sleep (no ticks at all) for ants_sleep_secs.
+    pub ants_awake_secs: f32,
+    pub ants_sleep_secs: f32,
     /// Optional substring of the GPU adapter name to use (empty = automatic).
     pub adapter: String,
 }
@@ -70,6 +81,12 @@ impl Default for Config {
             elephant_auto: true,
             elephant_speed: 320.0,
             elephant_scale: 1.0,
+            ants: true,
+            ants_after_mins: 10.0,
+            ants_max: 40,
+            ants_fps: 10.0,
+            ants_awake_secs: 60.0,
+            ants_sleep_secs: 240.0,
             adapter: String::new(),
         }
     }
@@ -105,6 +122,11 @@ impl Config {
         cfg.max_active_secs = cfg.max_active_secs.clamp(2.0, 600.0);
         cfg.elephant_speed = cfg.elephant_speed.clamp(30.0, 2000.0);
         cfg.elephant_scale = cfg.elephant_scale.clamp(0.3, 3.0);
+        cfg.ants_after_mins = cfg.ants_after_mins.max(0.0);
+        cfg.ants_max = cfg.ants_max.clamp(1, 120);
+        cfg.ants_fps = cfg.ants_fps.clamp(1.0, 30.0);
+        cfg.ants_awake_secs = cfg.ants_awake_secs.max(5.0);
+        cfg.ants_sleep_secs = cfg.ants_sleep_secs.max(0.0);
         cfg
     }
 }

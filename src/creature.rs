@@ -135,6 +135,8 @@ pub trait Creature {
     fn finished(&self) -> bool;
     /// One-line description for logs and `ctl status`.
     fn status(&self) -> String;
+    /// Where small things should run from: (x, y, radius) in pixels (e.g. the trunk tip).
+    fn danger(&self) -> Option<(f32, f32, f32)>;
 }
 
 /// Available creatures. Only the elephant so far.
@@ -157,6 +159,10 @@ pub struct Zoo {
 impl Zoo {
     pub fn new(kind: Kind, scale: f32, speed: f32) -> Zoo {
         Zoo { kind, current: None, wanted: 0, scale, speed, visits: 0 }
+    }
+
+    pub fn danger(&self) -> Option<(f32, f32, f32)> {
+        self.current.as_ref().and_then(|c| c.danger())
     }
 
     pub fn status(&self) -> Option<String> {

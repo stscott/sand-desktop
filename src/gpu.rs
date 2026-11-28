@@ -15,14 +15,17 @@ pub struct Gpu {
     prep_bgl: wgpu::BindGroupLayout,
     render_bgl: wgpu::BindGroupLayout,
     suck_bgl: wgpu::BindGroupLayout,
+    cells_bgl: wgpu::BindGroupLayout,
     sim_pipeline: wgpu::ComputePipeline,
     hop_pipeline: wgpu::ComputePipeline,
     heights_pipeline: wgpu::ComputePipeline,
     relax_pipeline: wgpu::ComputePipeline,
     prep_pipeline: wgpu::ComputePipeline,
     suck_pipeline: wgpu::ComputePipeline,
+    ops_pipeline: wgpu::ComputePipeline,
+    extract_pipeline: wgpu::ComputePipeline,
     /// Sand, creature and particle pipelines for the current surface format.
-    render_pipelines: Option<(wgpu::TextureFormat, [wgpu::RenderPipeline; 3])>,
+    render_pipelines: Option<(wgpu::TextureFormat, [wgpu::RenderPipeline; 4])>,
     render_layout: wgpu::PipelineLayout,
     render_module: wgpu::ShaderModule,
     sampler: wgpu::Sampler,
@@ -170,6 +173,13 @@ impl Gpu {
             entry(4, fr, storage(true)),
             entry(5, vf, uniform(false)),
             entry(6, wgpu::ShaderStages::VERTEX, storage(true)),
+            entry(7, vf, storage(true)),
+        ]);
+        let cells_bgl = bgl("cells", &[
+            entry(0, c, storage(false)),
+            entry(1, c, uniform(false)),
+            entry(2, c, storage(true)),
+            entry(3, c, storage(false)),
         ]);
         let suck_bgl = bgl("suck", &[
             entry(0, c, storage(false)),
@@ -187,6 +197,7 @@ impl Gpu {
         let prep_module = module("prep", include_str!("prep.wgsl"));
         let render_module = module("render", include_str!("render.wgsl"));
         let suck_module = module("suck", include_str!("suck.wgsl"));
+        let cells_module = module("cells", include_str!("cells.wgsl"));
         let layout = |label, l: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -211,6 +222,9 @@ impl Gpu {
         let relax_pipeline = compute("relax", &hop_layout, &hop_module, "relax");
         let prep_pipeline = compute("prep", &layout("prep", &prep_bgl), &prep_module, "prep");
         let suck_pipeline = compute("suck", &layout("suck", &suck_bgl), &suck_module, "suck");
+        let cells_layout = layout("cells", &cells_bgl);
+        let ops_pipeline = compute("ant ops", &cells_layout, &cells_module, "apply_ops");
+        let extract_pipeline = compute("ant view", &cells_layout, &cells_module, "extract");
         let render_layout = layout("render", &render_bgl);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shade"),
@@ -228,12 +242,15 @@ impl Gpu {
             prep_bgl,
             render_bgl,
             suck_bgl,
+            cells_bgl,
             sim_pipeline,
             hop_pipeline,
             heights_pipeline,
             relax_pipeline,
             prep_pipeline,
             suck_pipeline,
+            ops_pipeline,
+            extract_pipeline,
             render_pipelines: None,
             render_layout,
             render_module,
@@ -242,7 +259,7 @@ impl Gpu {
     }
 
     /// Sand (opaque write), creature and particle (premultiplied blend) pipelines.
-    fn render_pipelines(&mut self, format: wgpu::TextureFormat) -> [wgpu::RenderPipeline; 3] {
+    fn render_pipelines(&mut self, format: wgpu::TextureFormat) -> [wgpu::RenderPipeline; 4] {
         if self.render_pipelines.as_ref().map(|p| p.0) != Some(format) {
             let make = |vs: &str, fs: &str, blend: Option<wgpu::BlendState>| {
                 self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -276,6 +293,7 @@ impl Gpu {
                 make("vs", "fs", None),
                 make("vs_creature", "fs_creature", pre),
                 make("vs_particle", "fs_particle", pre),
+                make("vs_ant", "fs_ant", pre),
             ];
             self.render_pipelines = Some((format, p));
         }
@@ -356,6 +374,13 @@ pub struct Sim {
     suck_params: wgpu::Buffer,
     suck_out: wgpu::Buffer,
     suck_bg: wgpu::BindGroup,
+    ants: wgpu::Buffer,
+    ant_ops: wgpu::Buffer,
+    cells_params: wgpu::Buffer,
+    cells_out: wgpu::Buffer,
+    cells_bg: wgpu::BindGroup,
+    /// Ant operation results and the colony snapshot (see cells.wgsl).
+    pub ants_rb: Readback,
     pub counter_rb: Readback,
     pub grid_rb: Readback,
     /// Column heights and window-coloured grain counts (2 x gw u32).
@@ -392,6 +417,10 @@ pub struct CreatureFrame<'a> {
     pub particles: &'a [Particle],
     pub suck: Option<Suck>,
     pub want_heights: bool,
+    pub ants: &'a [AntSprite],
+    pub ant_ops: &'a [Op],
+    /// Colony rectangle to snapshot (x0, y0, w, h in cells).
+    pub ant_view: Option<[i32; 4]>,
 }
 
 /// Per-step simulation knobs.
@@ -424,6 +453,11 @@ impl Sim {
         let suck_params = buf("suck params", std::mem::size_of::<SuckParams>() as u64, B::UNIFORM | B::COPY_DST);
         let suck_size = 16 + MAX_SUCK as u64 * 16;
         let suck_out = buf("suck out", suck_size, B::STORAGE | B::COPY_DST | B::COPY_SRC);
+        let ants = buf("ants", (MAX_ANTS_DRAWN * std::mem::size_of::<AntSprite>()) as u64, B::STORAGE | B::COPY_DST);
+        let ant_ops = buf("ant ops", (MAX_OPS * 16) as u64, B::STORAGE | B::COPY_DST);
+        let cells_params = buf("cells params", 32, B::UNIFORM | B::COPY_DST);
+        let cells_size = ((256 + MAX_VIEW_CELLS) * 4) as u64;
+        let cells_out = buf("cells out", cells_size, B::STORAGE | B::COPY_SRC);
         let render_params = buf("render params", std::mem::size_of::<RenderParams>() as u64, B::UNIFORM | B::COPY_DST);
         let prep_params = buf("prep params", 16, B::UNIFORM | B::COPY_DST);
         gpu.queue.write_buffer(&prep_params, 0, bytemuck::cast_slice(&[gw, gh, 0u32, 0u32]));
@@ -474,11 +508,18 @@ impl Sim {
             e(4, wins.as_entire_binding()),
             e(5, rig.as_entire_binding()),
             e(6, particles.as_entire_binding()),
+            e(7, ants.as_entire_binding()),
         ]);
         let suck_bg = bg("suck", &gpu.suck_bgl, &[
             e(0, grid.as_entire_binding()),
             e(1, suck_params.as_entire_binding()),
             e(2, suck_out.as_entire_binding()),
+        ]);
+        let cells_bg = bg("cells", &gpu.cells_bgl, &[
+            e(0, grid.as_entire_binding()),
+            e(1, cells_params.as_entire_binding()),
+            e(2, ant_ops.as_entire_binding()),
+            e(3, cells_out.as_entire_binding()),
         ]);
         Sim {
             gw,
@@ -487,6 +528,7 @@ impl Sim {
             grid_rb: Readback::new(d, size, "grid rb"),
             heights_rb: Readback::new(d, (gw * 8) as u64, "heights rb"),
             suck_rb: Readback::new(d, suck_size, "suck rb"),
+            ants_rb: Readback::new(d, cells_size, "ants rb"),
             grid,
             counter,
             sim_params,
@@ -502,6 +544,11 @@ impl Sim {
             suck_params,
             suck_out,
             suck_bg,
+            ants,
+            ant_ops,
+            cells_params,
+            cells_out,
+            cells_bg,
             rb_steps: 0,
             steps_since_clear: 0,
             step: 0,
@@ -689,6 +736,33 @@ impl Sim {
                 start_heights = true;
             }
         }
+        // Ants: apply their cell operations, then snapshot the colony for their next tick.
+        let mut start_ants = false;
+        if let Some(cf) = creature {
+            if let Some(v) = cf.ant_view.filter(|v| !self.ants_rb.in_flight && (v[2] * v[3]) as usize <= MAX_VIEW_CELLS) {
+                let n = cf.ant_ops.len().min(MAX_OPS);
+                if n > 0 {
+                    gpu.queue.write_buffer(&self.ant_ops, 0, bytemuck::cast_slice(&cf.ant_ops[..n]));
+                }
+                let p: [u32; 8] = [n as u32, self.gw, self.gh, 0, v[0] as u32, v[1] as u32, v[2] as u32, v[3] as u32];
+                gpu.queue.write_buffer(&self.cells_params, 0, bytemuck::cast_slice(&p));
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ants"), timestamp_writes: None });
+                    pass.set_bind_group(0, &self.cells_bg, &[]);
+                    pass.set_pipeline(&gpu.ops_pipeline);
+                    pass.dispatch_workgroups(1, 1, 1);
+                    pass.set_pipeline(&gpu.extract_pipeline);
+                    pass.dispatch_workgroups((v[2] as u32).div_ceil(8), (v[3] as u32).div_ceil(8), 1);
+                }
+                let bytes = ((256 + v[2] * v[3]) * 4) as u64;
+                enc.copy_buffer_to_buffer(&self.cells_out, 0, &self.ants_rb.buf, 0, bytes);
+                start_ants = true;
+            }
+            if !cf.ants.is_empty() {
+                let n = cf.ants.len().min(MAX_ANTS_DRAWN);
+                gpu.queue.write_buffer(&self.ants, 0, bytemuck::cast_slice(&cf.ants[..n]));
+            }
+        }
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("prep"),
@@ -699,7 +773,7 @@ impl Sim {
             pass.dispatch_workgroups(self.gw.div_ceil(8), self.gh.div_ceil(8), 1);
         }
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let [sand, creature_pipe, particle_pipe] = gpu.render_pipelines(format);
+        let [sand, creature_pipe, particle_pipe, ant_pipe] = gpu.render_pipelines(format);
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("draw"),
@@ -729,6 +803,10 @@ impl Sim {
                     rp.set_pipeline(&particle_pipe);
                     rp.draw(0..6, 0..cf.particles.len() as u32);
                 }
+                if !cf.ants.is_empty() {
+                    rp.set_pipeline(&ant_pipe);
+                    rp.draw(0..6, 0..cf.ants.len().min(MAX_ANTS_DRAWN) as u32);
+                }
             }
         }
         gpu.queue.submit([enc.finish()]);
@@ -744,8 +822,15 @@ impl Sim {
         if start_heights {
             self.heights_rb.map();
         }
+        if start_ants {
+            self.ants_rb.map();
+        }
     }
 }
 
 use bytemuck::Zeroable;
+use crate::colony::{AntSprite, MAX_ANTS_DRAWN, MAX_OPS, Op};
+
+/// Largest colony snapshot (cells).
+pub const MAX_VIEW_CELLS: usize = 320 * 340;
 use crate::creature::{MAX_PARTICLES, Particle, Rig, Suck};

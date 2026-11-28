@@ -63,6 +63,18 @@ impl Grid {
         }
     }
 
+    /// Clear the packed (damp) flag in a rect (x0, y0, x1, y1 cells): tunnels there collapse.
+    pub fn unpack(&mut self, r: [i32; 4]) {
+        for y in r[1].max(0)..r[3].min(self.h) {
+            for x in r[0].max(0)..r[2].min(self.w) {
+                let k = (y * self.w + x) as usize;
+                if self.data[k] != EMPTY {
+                    self.data[k] &= !PACKED;
+                }
+            }
+        }
+    }
+
     pub fn grains(&self) -> usize {
         self.data.iter().filter(|&&v| v != EMPTY).count()
     }

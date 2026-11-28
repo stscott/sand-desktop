@@ -67,6 +67,27 @@ misbehaves only this process dies. It never runs inside omarchy-shell.
 - **Theme:** palette grains are tinted from `~/.local/state/omarchy/current/theme/colors.toml`
   (brown, orange, yellow, accent), watched with inotify; window-coloured grains keep their
   colours.
+- **The elephant:** when the total passes `max_grains` (or on `ctl feed`), a small SDF-drawn
+  elephant walks in from the nearer screen edge, lowers its trunk onto the biggest heap
+  (window-coloured sand first), vacuums it up in a visible stream (a GPU suck pass removes
+  the grains and turns them into particles flying into the trunk tip), curls the trunk, shoots
+  the load into its mouth, chews, and walks off. A visit lasts about 20-35 s; `feed all` takes
+  several visits.
+- **Ants:** after `ants_after_mins` of undisturbed sand (or `ctl ants spawn`), a few ants walk
+  in, found a colony in the deepest sand and dig: a slanted shaft, branches and chambers,
+  carrying one grain at a time up to a cone-shaped mound beside the entrance; more ants arrive
+  as it grows, up to `ants_max`. Tunnel walls are packed (they hold until disturbed). The ant
+  world is CPU-side; each ant tick applies its take/put operations on the GPU and reads back
+  only the colony's region, so no simulation steps run while they dig, and only those frames
+  are re-rendered (`ants_fps`, default 10). They work `ants_awake_secs`, then sleep
+  `ants_sleep_secs` with no ticks at all. A pour, an elephant visit or a window over the
+  colony collapses the tunnels; the ants burrow out and re-dig from the new surface. Ants run
+  from the trunk (and can be sucked up). They stop in fullscreen, while the screen is locked
+  or off (no frame callbacks), and while a window covers the colony.
+- **Persistence:** on exit (SIGTERM/SIGINT/`ctl quit`) and every 5 minutes while something
+  changed, the grid and colony are saved to `~/.local/state/sand-desktop/`
+  (`OUTPUT-WxH.grid`, `OUTPUT-WxH.colony.json`, atomic writes). They are restored only when
+  the output name and grid size match; otherwise fresh dunes are generated.
 
 ## Control
 
@@ -75,9 +96,11 @@ sand-desktop ctl draw on|off|toggle    # mouse carving; off by default
 sand-desktop ctl carve X1 Y1 X2 Y2     # carve a groove (logical px, first output)
 sand-desktop ctl pour X Y AMOUNT       # drop a heap of AMOUNT grains centred on X,Y
 sand-desktop ctl dissolve ADDRESS|active  # crumble a window into sand, then close it (target required)
-sand-desktop ctl status                # grid, state (active/idle/hidden), grains, steps
+sand-desktop ctl feed [AMOUNT|all]     # call the elephant to eat AMOUNT grains (default all)
+sand-desktop ctl ants on|off|spawn     # enable/pause the ants; spawn founds a colony now or adds 3 ants
+sand-desktop ctl status                # grid, state (active/idle/hidden), grains, steps, elephant, ants
 sand-desktop ctl quit
-sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike [--frames N] [--out PREFIX]
+sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike|elephant|ants [--frames N] [--out PREFIX]
 ```
 
 The control socket is `$XDG_RUNTIME_DIR/sand-desktop.sock`. The binary is also linked as
@@ -85,7 +108,9 @@ The control socket is `$XDG_RUNTIME_DIR/sand-desktop.sock`. The binary is also l
 
 `debug-render` runs the same compute and render shaders offscreen at 3840x2160 (on the RTX
 3080 Ti when present) with synthetic windows and writes PNG frames composited over a fake
-desktop, for checking the look without touching the live screen.
+desktop, for checking the look without touching the live screen. `ants` runs a colony at
+accelerated time (`--frames` ant ticks, default 9000 = 15 min) and then collapses it with a
+pour and lets the ants dig out.
 
 While draw mode is on, the layer takes pointer input over the whole screen (it is on top of
 the windows): left-drag carves a groove, and nothing else gets clicks until you switch draw
@@ -132,6 +157,15 @@ o.bind("SUPER + ALT + D", "Toggle sand drawing", "sand-desktop ctl draw toggle")
 | `max_grains` | 600000 | cap on the total number of grains |
 | `dissolve_density` | 0.4 | fraction of a dissolving window's cells that become grains (1 = one per cell) |
 | `adapter` | "" | GPU name substring to force an adapter; empty = first one that can present |
+| `elephant_auto` | true | call the elephant automatically when grains exceed `max_grains` |
+| `elephant_speed` | 320 | elephant walking speed, px/s |
+| `elephant_scale` | 1.0 | elephant size |
+| `ants` | true | ants arrive on their own |
+| `ants_after_mins` | 10 | minutes of undisturbed sand before they arrive |
+| `ants_max` | 40 | most ants in a colony |
+| `ants_fps` | 10 | ant ticks (and re-renders) per second while awake |
+| `ants_awake_secs` | 60 | ants work this long... |
+| `ants_sleep_secs` | 240 | ...then sleep this long (0 = never sleep) |
 
 Restart after editing: `systemctl --user restart sand-desktop`.
 
@@ -155,4 +189,6 @@ Build: `cargo build --release` (binary at `target/release/sand-desktop`).
   follows the window at ~30 Hz; dragging an already-focused window is picked up only after
   that next event. Reading the mouse button directly would need `/dev/input` access.
 - Overlapping windows: the topmost floating window decides the glass tilt.
-- A resize of the output regenerates the sand.
+- A resize of the output regenerates the sand (saved state is only restored at the same size).
+- Ants work on a snapshot of their region; while grains are actively falling there they may
+  act on a slightly stale view for a frame (ops that no longer apply are rejected on the GPU).

@@ -624,6 +624,13 @@ impl Creature for Elephant {
         self.eaten
     }
 
+    fn danger(&self) -> Option<(f32, f32, f32)> {
+        matches!(self.state, State::Lower | State::Vacuum).then(|| {
+            let t = self.tip();
+            (t[0], t[1], 56.0 * self.s)
+        })
+    }
+
     fn status(&self) -> String {
         format!("elephant {:?}, eaten {} of {}, visit {:.0} s", self.state, self.eaten, self.wanted, self.visit)
     }

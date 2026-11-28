@@ -421,3 +421,102 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
     let a = (1.0 - smoothstep(0.55, 1.0, length(in.uv))) * u.opacity;
     return vec4<f32>(in.col * a, a);
 }
+
+// ---------------------------------------------------------------------------------------
+// Ants: tiny side-view ants drawn as signed-distance shapes in a rotated sprite quad.
+
+struct Ant {
+    x: f32,
+    y: f32,
+    angle: f32,
+    phase: f32,
+    carry: u32,
+    size: f32,
+    _p0: f32,
+    _p1: f32,
+};
+
+@group(0) @binding(7) var<storage, read> ants: array<Ant>;
+
+struct AntOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) local: vec2<f32>,
+    @location(1) @interpolate(flat) idx: u32,
+};
+
+@vertex
+fn vs_ant(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> AntOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0),
+        vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
+    );
+    let a = ants[n];
+    let c = corners[i] * 1.25;
+    // Keep the ant upright when it walks left: mirror instead of rotating upside down.
+    var ang = a.angle;
+    var flip = 1.0;
+    if cos(ang) < -0.01 {
+        ang = ang - 3.14159265;
+        flip = -1.0;
+    }
+    let world = vec2<f32>(a.x, a.y) + rot(vec2<f32>(c.x * flip, c.y), ang) * a.size;
+    var o: AntOut;
+    o.pos = to_ndc(world);
+    o.local = c;
+    o.idx = n;
+    return o;
+}
+
+fn seg_d(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let ab = b - a;
+    let t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-5), 0.0, 1.0);
+    return length(p - a - ab * t);
+}
+
+@fragment
+fn fs_ant(in: AntOut) -> @location(0) vec4<f32> {
+    let a = ants[in.idx];
+    let p = in.local; // ant faces +x, y down; units of `size`
+    let px = 1.0 / a.size; // one pixel in local units
+    let ph = a.phase * 6.2831853;
+    // Body: abdomen, petiole, thorax, head.
+    var d = sd_ellipse(p, vec2<f32>(-0.52, -0.02), vec2<f32>(0.36, 0.25));
+    d = min(d, sd_ellipse(p, vec2<f32>(-0.13, 0.0), vec2<f32>(0.11, 0.07)));
+    d = min(d, sd_ellipse(p, vec2<f32>(0.08, -0.04), vec2<f32>(0.19, 0.13)));
+    d = min(d, sd_ellipse(p, vec2<f32>(0.42, -0.08), vec2<f32>(0.16, 0.14)));
+    // Six legs (three visible pairs, near and far), alternating tripod gait.
+    var dl = 1e9;
+    for (var k = 0; k < 3; k++) {
+        let hip = vec2<f32>(-0.02 + f32(k) * 0.1, 0.04);
+        for (var s = 0; s < 2; s++) {
+            let g = select(0.0, 3.14159, ((k + s) % 2) == 1);
+            let swing = sin(ph + g) * 0.16;
+            let lift = max(0.0, cos(ph + g)) * 0.08;
+            let knee = hip + vec2<f32>((f32(k) - 1.0) * 0.22 + swing * 0.5, 0.2 - lift * 0.5);
+            let foot = vec2<f32>(hip.x + (f32(k) - 1.0) * 0.36 + swing, 0.42 - lift);
+            dl = min(dl, min(seg_d(p, hip, knee), seg_d(p, knee, foot)) - 0.025 - 0.4 * px);
+        }
+    }
+    // Antennae, bent forward and up.
+    let ab = vec2<f32>(0.52, -0.18);
+    let ae = vec2<f32>(0.66, -0.4 + 0.04 * sin(ph * 2.0));
+    let at = vec2<f32>(0.84, -0.3);
+    dl = min(dl, min(seg_d(p, ab, ae), seg_d(p, ae, at)) - 0.015 - 0.35 * px);
+    let body = mix(vec3<f32>(0.06, 0.045, 0.04), u.brown.rgb * 0.35, 0.35);
+    var col = vec4<f32>(0.0);
+    // A faint light outline so dark ants read on dark backgrounds and in tunnels.
+    let rim = clamp(0.5 - (min(d, dl) - 1.1 * px) / px, 0.0, 1.0);
+    col = over(col, vec3<f32>(0.62, 0.58, 0.52), rim * 0.55);
+    let cl = clamp(0.5 - dl / px, 0.0, 1.0);
+    col = over(col, body * 0.85, cl);
+    let cb = clamp(0.5 - d / px, 0.0, 1.0);
+    // A glint on the back.
+    let gl = 1.0 - smoothstep(0.0, 0.12, length(p - vec2<f32>(-0.55, -0.15)));
+    col = over(col, body + vec3<f32>(0.25) * gl, cb);
+    // A grain in the mandibles when hauling.
+    if a.carry != 0u {
+        let dg = length(p - vec2<f32>(0.66, 0.02)) - 0.17;
+        col = over(col, grain_colour(a.carry), clamp(0.5 - dg / px, 0.0, 1.0));
+    }
+    return col * u.opacity;
+}

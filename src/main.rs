@@ -7,6 +7,8 @@ mod grid;
 mod hypr;
 mod creature;
 mod elephant;
+mod colony;
+mod persist;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ptr::NonNull;
@@ -42,6 +44,7 @@ use capture::{CaptureHandler, Capturer, Image, Pending, Purpose};
 use config::{Config, Palette};
 use gpu::{CreatureFrame, Gpu, Sim, StepParams};
 use creature::{Env, Kind, Particle, Rig, Zoo};
+use colony::{AntSprite, Colony, Op, View};
 use grid::{Grid, Rng};
 use hypr::MonState;
 
@@ -61,6 +64,20 @@ enum Edit {
     Pour(f32, f32, usize),
     /// Dissolved window grains (cell coords, value) and the burst centre.
     Insert(Vec<(i32, i32, u32)>, (f32, f32)),
+    /// Disturbance: unpack the damp tunnel walls in a rect (cells) so they collapse.
+    Unpack([i32; 4]),
+    /// Write the grid (and colony) to disk.
+    Save,
+}
+
+/// Saves at most this often while something changed (plus one on exit).
+const SAVE_EVERY: Duration = Duration::from_secs(300);
+
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// SIGTERM/SIGINT: interrupt poll() and leave the loop, saving on the way out.
+extern "C" fn on_term(_: libc::c_int) {
+    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 struct Out {
@@ -97,6 +114,24 @@ struct Out {
     colored: Vec<u32>,
     rig: Rig,
     parts: Vec<Particle>,
+    /// Ant colony and its tick plumbing.
+    colony: Option<Colony>,
+    ant_view: Vec<u32>,
+    ant_rect: [i32; 4],
+    ant_ops: Vec<Op>,
+    ant_sprites: Vec<AntSprite>,
+    /// Ops queued for the next frame / submitted and awaiting results.
+    ant_req: bool,
+    ant_wait: bool,
+    ant_next: Instant,
+    ant_awake_until: Instant,
+    ant_sleep_until: Option<Instant>,
+    /// Waiting for column heights to found a colony.
+    ant_found: bool,
+    /// The elephant's trunk already shook the colony this visit.
+    colony_shaken: bool,
+    save_dirty: bool,
+    last_save: Instant,
     pressed: bool,
     last_ptr: (f64, f64),
 }
@@ -128,6 +163,8 @@ struct App {
     poll_due: Option<Instant>,
     track_until: Option<Instant>,
     theme_due: Option<Instant>,
+    /// Ants on (config `ants`, toggled by `ctl ants on|off`).
+    ants_on: bool,
     capturer: Capturer,
     /// Focus-out snapshots for windows closed some other way than `ctl dissolve`.
     cache: HashMap<u64, (Instant, Image)>,
@@ -248,9 +285,27 @@ impl App {
         let gw = o.width.div_ceil(cell);
         let gh = o.height.div_ceil(cell);
         if o.sim.as_ref().map(|s| (s.gw, s.gh)) != Some((gw, gh)) {
-            let g = Grid::initial(gw as i32, gh as i32, self.cfg.density, self.cfg.wind, &mut self.rng);
-            o.grains = g.grains();
-            let sim = Sim::new(gpu, gw, gh, &g.data);
+            let restored = persist::load(&o.name, gw, gh);
+            let cells = match restored {
+                Some((cells, colony)) => {
+                    eprintln!("sand-desktop: restored the sand{} from disk", if colony.is_some() { " and the ant colony" } else { "" });
+                    o.colony = colony;
+                    if let Some(c) = &o.colony {
+                        o.ant_rect = [c.x0, c.y0, c.w, c.h];
+                    }
+                    cells
+                }
+                None => {
+                    o.colony = None;
+                    Grid::initial(gw as i32, gh as i32, self.cfg.density, self.cfg.wind, &mut self.rng).data
+                }
+            };
+            o.grains = cells.iter().filter(|&&v| v != 0).count();
+            let sim = Sim::new(gpu, gw, gh, &cells);
+            o.ant_view.clear();
+            o.ant_wait = false;
+            o.ant_req = false;
+            o.ant_awake_until = Instant::now() + Duration::from_secs_f32(self.cfg.ants_awake_secs);
             if let Some(m) = self.mons.get(&o.name) {
                 o.wins = to_cells(&m.rects, cell, &self.dissolving);
                 o.fullscreen = m.fullscreen;
@@ -380,11 +435,33 @@ impl App {
         let wind = wind_cfg * o.wind_left as f32 / wind_steps as f32;
         o.wind_left = o.wind_left.saturating_sub(steps);
         let gpu = self.gpu.as_mut().unwrap();
-        let cf = CreatureFrame { rig: &o.rig, particles: &o.parts, suck, want_heights: o.zoo.active() };
+        let cell_phys = cell_px * o.scale as f32;
+        o.ant_sprites.clear();
+        if self.ants_on {
+            if let Some(c) = &o.colony {
+                o.ant_sprites = c.sprites(cell_phys);
+            }
+        }
+        let ant_view = o.ant_req.then_some(o.ant_rect);
+        let cf = CreatureFrame {
+            rig: &o.rig,
+            particles: &o.parts,
+            suck,
+            want_heights: o.zoo.active() || o.ant_found,
+            ants: &o.ant_sprites,
+            ant_ops: if o.ant_req { &o.ant_ops } else { &[] },
+            ant_view,
+        };
+        if o.ant_req {
+            o.ant_req = false;
+            o.ant_wait = true;
+        }
         sim.frame(gpu, &tex.texture, o.format, steps, &StepParams { wind, loose, slip, friction, slope }, want_rb, Some(&cf));
         o.dirty = false;
         // Frame callbacks only while something is moving; settled or fullscreen = no callbacks.
-        if keep_going {
+        // An ant frame asks for one too, as a probe: if it never comes back, the compositor is
+        // not showing us (locked, display off) and the ants stop.
+        if keep_going || ant_view.is_some() {
             let s = o.layer.wl_surface();
             s.frame(&qh, FrameCallbackData(s.clone()));
             o.frame_pending = true;
@@ -432,6 +509,21 @@ impl App {
                 o.grains = o.grains.saturating_sub(items.len());
                 o.zoo.sucked(&items, cell_px * sc, &mut self.rng);
             }
+            if let Some((res, view)) = sim.ants_rb.take(|b| {
+                let v: &[u32] = bytemuck::cast_slice(b);
+                let n = (o.ant_rect[2] * o.ant_rect[3]) as usize;
+                (v[..256].to_vec(), v[256..256 + n].to_vec())
+            }) {
+                o.ant_wait = false;
+                if let Some(c) = o.colony.as_mut() {
+                    c.results(&o.ant_ops, &res);
+                }
+                if !o.ant_ops.is_empty() {
+                    o.save_dirty = true;
+                }
+                o.ant_ops.clear();
+                o.ant_view = view;
+            }
             if let Some(h) = sim.heights_rb.take(|b| bytemuck::cast_slice::<u8, u32>(b).to_vec()) {
                 let gw = sim.gw as usize;
                 o.heights = h[..gw].to_vec();
@@ -442,14 +534,29 @@ impl App {
                 let mut g = Grid { w: sim.gw as i32, h: sim.gh as i32, data: cells };
                 let mut count = g.grains();
                 let r = self.cfg.stroke_width / 2.0 / self.cfg.cell_px as f32;
+                let mut changed = false;
+                let mut save = false;
+                let crect = o.colony.as_ref().map(|c| [c.x0, c.y0, c.x0 + c.w, c.y0 + c.h]);
+                let near = |x: f32, y: f32| crect.is_some_and(|r| x >= (r[0] - 40) as f32 && x < (r[2] + 40) as f32 && y >= (r[1] - 80) as f32 && y < r[3] as f32);
+                let mut shake = false;
                 for e in o.edits.drain(..) {
+                    if !matches!(e, Edit::Save) {
+                        changed = true;
+                    }
                     match e {
-                        Edit::Carve(a, b) => g.carve(a, b, r, &mut self.rng),
+                        Edit::Carve(a, b) => {
+                            shake |= near(a.0, a.1) || near(b.0, b.1);
+                            g.carve(a, b, r, &mut self.rng)
+                        }
+                        Edit::Unpack(rc) => g.unpack(rc),
+                        Edit::Save => save = true,
                         Edit::Pour(x, y, n) => {
+                            shake |= near(x, y);
                             let n = n.min(hard_cap.saturating_sub(count));
                             count += g.pour(x, y, n, &mut self.rng);
                         }
                         Edit::Insert(mut grains, centre) => {
+                            shake |= near(centre.0, centre.1);
                             // Budget: a sparser sample when near the cap (at least a quarter of
                             // the window). Without the elephant, old palette grains make room.
                             let budget = hard_cap.saturating_sub(count);
@@ -478,12 +585,27 @@ impl App {
                     eprintln!("sand-desktop: {} grains over the cap; the elephant comes for {excess}", count - max_grains);
                     o.zoo.feed(excess, &env, &mut self.rng);
                 }
-                sim.upload(gpu, &g.data);
-                o.running = true;
-                o.idle_steps = 0;
-                wake.push(i);
+                if shake {
+                    if let Some(rc) = crect {
+                        g.unpack(rc);
+                    }
+                }
+                if save {
+                    let colony = o.colony.as_ref();
+                    match persist::save(&o.name, sim.gw, sim.gh, &g.data, colony) {
+                        Ok(()) => eprintln!("sand-desktop: saved the sand to disk"),
+                        Err(e) => eprintln!("sand-desktop: save failed: {e}"),
+                    }
+                }
+                if changed {
+                    sim.upload(gpu, &g.data);
+                    o.running = true;
+                    o.idle_steps = 0;
+                    o.save_dirty = true;
+                    wake.push(i);
+                }
             }
-            any_in_flight |= sim.counter_rb.in_flight || sim.grid_rb.in_flight || sim.suck_rb.in_flight || sim.heights_rb.in_flight;
+            any_in_flight |= sim.counter_rb.in_flight || sim.grid_rb.in_flight || sim.suck_rb.in_flight || sim.heights_rb.in_flight || sim.ants_rb.in_flight;
         }
         for i in wake {
             self.wake(i);
@@ -514,6 +636,14 @@ impl App {
                 here = true;
             }
             if wins != o.wins {
+                // A window moving onto the colony disturbs it: the tunnels collapse.
+                if let Some(c) = &o.colony {
+                    let rc = [c.x0, c.y0, c.x0 + c.w, c.y0 + c.h];
+                    let hits = |r: &[i32; 4]| r[0] < rc[2] && r[2] > rc[0] && r[1] < rc[3] && r[3] > rc[1];
+                    if wins.iter().filter(|r| hits(r)).count() != o.wins.iter().filter(|r| hits(r)).count() || wins.iter().any(|r| hits(r) && !o.wins.contains(r)) {
+                        o.edits.push(Edit::Unpack(rc));
+                    }
+                }
                 o.wins = wins;
                 if let (Some(gpu), Some(sim)) = (&self.gpu, &o.sim) {
                     sim.set_windows(gpu, &o.wins);
@@ -690,6 +820,16 @@ impl App {
                     if let Some(z) = o.zoo.status() {
                         s += &format!("{}: {z}\n", o.name);
                     }
+                    if let Some(c) = &o.colony {
+                        let phase = if !self.ants_on {
+                            "off"
+                        } else if o.ant_sleep_until.is_some() {
+                            "asleep"
+                        } else {
+                            "awake"
+                        };
+                        s += &format!("{}: ants {phase}: {}\n", o.name, c.summary());
+                    }
                 }
                 for o in &self.outs {
                     let (gw, gh, step) = o.sim.as_ref().map_or((0, 0, 0), |s| (s.gw, s.gh, s.step));
@@ -714,6 +854,31 @@ impl App {
                     );
                 }
                 s
+            }
+            ["ants", mode] => {
+                match *mode {
+                    "on" => self.ants_on = true,
+                    "off" => self.ants_on = false,
+                    "spawn" => {
+                        self.ants_on = true;
+                        if self.outs.is_empty() {
+                            return "error: no outputs\n".into();
+                        }
+                        let o = &mut self.outs[0];
+                        match o.colony.as_mut() {
+                            Some(c) => c.spawn_more(3, &mut self.rng),
+                            None => o.ant_found = true,
+                        }
+                        o.ant_sleep_until = None;
+                        o.ant_awake_until = Instant::now() + Duration::from_secs_f32(self.cfg.ants_awake_secs);
+                    }
+                    _ => return "error: ants on|off|spawn\n".into(),
+                }
+                for i in 0..self.outs.len() {
+                    self.outs[i].dirty = true;
+                    self.wake(i);
+                }
+                format!("ants {}\n", if self.ants_on { "on" } else { "off" })
             }
             ["quit"] => {
                 self.exit = true;
@@ -762,7 +927,120 @@ impl App {
         }
     }
 
+    /// Found a colony at the deepest sand away from windows and screen edges.
+    fn found_colony(&mut self, i: usize) {
+        let o = &mut self.outs[i];
+        o.ant_found = false;
+        let Some(sim) = &o.sim else { return };
+        let (gw, gh) = (sim.gw as i32, sim.gh as i32);
+        if o.heights.len() != gw as usize {
+            return;
+        }
+        let mut best = (0i32, 0f32);
+        for x in 160..gw - 160 {
+            if o.wins.iter().any(|r| x >= r[0] - 20 && x < r[2] + 20 && r[3] > gh - o.heights[x as usize] as i32 - 60) {
+                continue;
+            }
+            let a = (x - 20).max(0) as usize;
+            let b = (x + 20).min(gw - 1) as usize;
+            let h = o.heights[a..=b].iter().map(|&v| v as f32).sum::<f32>() / (b - a + 1) as f32;
+            if h > best.1 {
+                best = (x, h);
+            }
+        }
+        if best.1 < 30.0 {
+            eprintln!("sand-desktop: not enough sand for an ant colony");
+            return;
+        }
+        let ex = best.0;
+        let depth = o.heights[ex as usize] as i32;
+        let c = Colony::found(ex, gh - depth, depth, gw, gh, self.cfg.ants_max, &mut self.rng);
+        o.ant_rect = [c.x0, c.y0, c.w, c.h];
+        eprintln!("sand-desktop: ants founded a colony at column {ex} ({} cells of sand)", depth);
+        o.colony = Some(c);
+        o.ant_view.clear();
+        o.ant_next = Instant::now();
+        o.ant_awake_until = Instant::now() + Duration::from_secs_f32(self.cfg.ants_awake_secs);
+        o.save_dirty = true;
+    }
+
+    /// Ant scheduling: arrivals, awake/asleep, ticks at ants_fps, periodic saves.
+    fn ant_timers(&mut self, now: Instant) {
+        let after = Duration::from_secs_f32(self.cfg.ants_after_mins * 60.0);
+        let tick = Duration::from_secs_f32(1.0 / self.cfg.ants_fps);
+        let awake = Duration::from_secs_f32(self.cfg.ants_awake_secs);
+        let sleep = Duration::from_secs_f32(self.cfg.ants_sleep_secs);
+        for i in 0..self.outs.len() {
+            // Periodic save while something changed (at most every 5 minutes).
+            let o = &mut self.outs[i];
+            if o.save_dirty && o.last_save.elapsed() > SAVE_EVERY && o.sim.is_some() {
+                o.save_dirty = false;
+                o.last_save = now;
+                o.edits.push(Edit::Save);
+                self.wake(i);
+            }
+            let o = &mut self.outs[i];
+            if !self.ants_on || o.fullscreen || o.sim.is_none() {
+                continue;
+            }
+            if o.colony.is_none() {
+                if self.cfg.ants && !o.ant_found && o.last_event.elapsed() > after && !o.running {
+                    o.ant_found = true;
+                    o.dirty = true;
+                    self.wake(i);
+                }
+                continue;
+            }
+            if let Some(t) = o.ant_sleep_until {
+                if now < t {
+                    continue;
+                }
+                o.ant_sleep_until = None;
+                o.ant_awake_until = now + awake;
+            }
+            if now >= o.ant_awake_until && !sleep.is_zero() {
+                o.ant_sleep_until = Some(now + sleep);
+                continue;
+            }
+            let presenting = !(o.frame_pending && o.last_tick.elapsed() > Duration::from_secs(1));
+            let covered = o.colony.as_ref().is_some_and(|c| o.wins.iter().any(|r| c.covered_by(r)));
+            if !presenting || covered || o.ant_wait || o.ant_req || now < o.ant_next || !o.edits.is_empty() {
+                continue;
+            }
+            let cell = self.cfg.cell_px as f32 * o.scale as f32;
+            let flee = o.zoo.danger().map(|(x, y, r)| (x / cell, y / cell, r / cell));
+            let c = o.colony.as_mut().unwrap();
+            o.ant_rect = [c.x0, c.y0, c.w, c.h];
+            o.ant_ops = if o.ant_view.len() == (c.w * c.h) as usize {
+                let view = View { cells: &o.ant_view, x0: c.x0, y0: c.y0, w: c.w, h: c.h };
+                c.tick(&view, &mut self.rng, flee)
+            } else {
+                Vec::new()
+            };
+            // The trunk shakes the colony once per visit.
+            if let Some((fx, fy, _)) = flee {
+                if !o.colony_shaken && fx >= c.x0 as f32 && fx < (c.x0 + c.w) as f32 && fy >= c.y0 as f32 - 40.0 {
+                    o.colony_shaken = true;
+                    o.edits.push(Edit::Unpack([c.x0, c.y0, c.x0 + c.w, c.y0 + c.h]));
+                }
+            } else if !o.zoo.active() {
+                o.colony_shaken = false;
+            }
+            o.ant_req = true;
+            o.ant_next = now + tick;
+            o.dirty = true;
+            self.wake(i);
+        }
+    }
+
     fn timers(&mut self) {
+        let now = Instant::now();
+        self.ant_timers(now);
+        for i in 0..self.outs.len() {
+            if self.outs[i].ant_found && self.outs[i].heights.len() == self.outs[i].sim.as_ref().map_or(0, |s| s.gw as usize) {
+                self.found_colony(i);
+            }
+        }
         let now = Instant::now();
         if self.poll_due.is_some_and(|t| t <= now) {
             if self.refresh_hypr() {
@@ -805,10 +1083,33 @@ impl App {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
+        let mut ants = Vec::new();
+        for o in &self.outs {
+            if o.save_dirty {
+                ants.push(o.last_save + SAVE_EVERY);
+            }
+            if !self.ants_on || o.fullscreen {
+                continue;
+            }
+            match &o.colony {
+                None if self.cfg.ants && !o.running => {
+                    ants.push(o.last_event + Duration::from_secs_f32(self.cfg.ants_after_mins * 60.0));
+                }
+                None => {}
+                Some(_) => {
+                    if let Some(t) = o.ant_sleep_until {
+                        ants.push(t);
+                    } else if !(o.frame_pending && o.last_tick.elapsed() > Duration::from_secs(1)) && !o.ant_wait {
+                        ants.push(o.ant_next.min(o.ant_awake_until));
+                    }
+                }
+            }
+        }
         [self.poll_due, self.theme_due]
             .into_iter()
             .flatten()
             .chain(self.dissolves.iter().map(|d| d.next_at))
+            .chain(ants)
             .min()
     }
 }
@@ -934,6 +1235,20 @@ impl OutputHandler for App {
             colored: Vec::new(),
             rig: bytemuck::Zeroable::zeroed(),
             parts: Vec::new(),
+            colony: None,
+            ant_view: Vec::new(),
+            ant_rect: [0; 4],
+            ant_ops: Vec::new(),
+            ant_sprites: Vec::new(),
+            ant_req: false,
+            ant_wait: false,
+            ant_next: Instant::now(),
+            ant_awake_until: Instant::now(),
+            ant_sleep_until: None,
+            ant_found: false,
+            colony_shaken: false,
+            save_dirty: false,
+            last_save: Instant::now(),
             pressed: false,
             last_ptr: (0.0, 0.0),
         });
@@ -1078,6 +1393,7 @@ fn run() -> i32 {
         poll_due: None,
         track_until: None,
         theme_due: None,
+        ants_on: true,
         capturer: Capturer::new(export),
         cache: HashMap::new(),
         dissolving: HashSet::new(),
@@ -1094,7 +1410,14 @@ fn run() -> i32 {
         use std::os::fd::AsRawFd;
         conn.backend().poll_fd().as_raw_fd()
     };
-    while !app.exit {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_term as *const () as usize;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+    app.ants_on = app.cfg.ants;
+    while !app.exit && !STOP.load(std::sync::atomic::Ordering::Relaxed) {
         if queue.dispatch_pending(&mut app).is_err() {
             break;
         }
@@ -1132,6 +1455,18 @@ fn run() -> i32 {
         app.timers();
     }
     let _ = std::fs::remove_file(bus::ctl_path());
+    // Save the sand (and the colony) so a restart picks up where it left off.
+    if let Some(gpu) = &app.gpu {
+        for o in &mut app.outs {
+            if let Some(sim) = o.sim.as_mut() {
+                let cells = sim.read_grid_blocking(gpu);
+                match persist::save(&o.name, sim.gw, sim.gh, &cells, o.colony.as_ref()) {
+                    Ok(()) => eprintln!("sand-desktop: saved the sand to disk"),
+                    Err(e) => eprintln!("sand-desktop: save failed: {e}"),
+                }
+            }
+        }
+    }
     for o in &mut app.outs {
         o.sim = None;
         o.surface = None;
@@ -1147,7 +1482,7 @@ fn main() {
         None | Some("run") => run(),
         _ => {
             eprintln!(
-                "usage: sand-desktop [run]\n       sand-desktop ctl draw on|off|toggle | carve X1 Y1 X2 Y2 | pour X Y AMOUNT | dissolve [ADDRESS|active] | status | quit"
+                "usage: sand-desktop [run]\n       sand-desktop ctl draw on|off|toggle | carve X1 Y1 X2 Y2 | pour X Y AMOUNT | dissolve ADDRESS|active | feed [AMOUNT|all] | ants on|off|spawn | status | quit"
             );
             2
         }

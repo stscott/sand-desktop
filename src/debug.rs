@@ -43,6 +43,7 @@ struct Rig {
     colored: Vec<u32>,
     rigu: RigU,
     parts: Vec<Particle>,
+    ant_sprites: Vec<crate::colony::AntSprite>,
 }
 
 impl Rig {
@@ -85,6 +86,7 @@ impl Rig {
             colored: Vec::new(),
             rigu: bytemuck::Zeroable::zeroed(),
             parts: Vec::new(),
+            ant_sprites: Vec::new(),
         }
     }
 
@@ -126,6 +128,32 @@ impl Rig {
         self.sim.upload(&self.gpu, &g.data);
     }
 
+    /// One ant tick: queue the colony's ops, apply them and snapshot the colony (blocking),
+    /// feed the results back.
+    fn ant_tick(&mut self, colony: &mut crate::colony::Colony, view: &mut Vec<u32>, rng: &mut Rng) {
+        let (x0, y0, w, h) = (colony.x0, colony.y0, colony.w, colony.h);
+        let ops = if view.len() == (w * h) as usize {
+            let v = crate::colony::View { cells: view, x0, y0, w, h };
+            colony.tick(&v, rng, None)
+        } else {
+            Vec::new()
+        };
+        self.ant_sprites = colony.sprites(self.cfg.cell_px as f32);
+        let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
+        let cf = CreatureFrame { rig: &self.rigu, particles: &[], suck: None, want_heights: false, ants: &self.ant_sprites, ant_ops: &ops, ant_view: Some([x0, y0, w, h]) };
+        self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, 0, &sp, false, Some(&cf));
+        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let n = (w * h) as usize;
+        if let Some((res, v)) = self.sim.ants_rb.take(|b| {
+            let v: &[u32] = bytemuck::cast_slice(b);
+            (v[..256].to_vec(), v[256..256 + n].to_vec())
+        }) {
+            colony.results(&ops, &res);
+            *view = v;
+        }
+        self.ant_sprites = colony.sprites(self.cfg.cell_px as f32);
+    }
+
     /// One live-like frame with a creature: a sim step, the creature update, its suck and
     /// heights readbacks (blocking here), like the main loop does asynchronously.
     fn creature_frame(&mut self, zoo: &mut Zoo, rng: &mut Rng, pal: &Palette, dt: f32) {
@@ -134,7 +162,7 @@ impl Rig {
         let suck = zoo.update(dt, &env, rng);
         zoo.draw(&mut self.rigu, &mut self.parts, pal);
         let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
-        let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck, want_heights: true };
+        let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck, want_heights: true, ants: &[], ant_ops: &[], ant_view: None };
         self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, 1, &sp, false, Some(&cf));
         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
         let _ = self.sim.counter_rb.take(|_| ());
@@ -155,7 +183,7 @@ impl Rig {
     /// Render the current state and write it composited over a fake desktop.
     fn snapshot(&mut self, path: &str) {
         let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
-        let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck: None, want_heights: false };
+        let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck: None, want_heights: false, ants: &self.ant_sprites, ant_ops: &[], ant_view: None };
         self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, 0, &sp, false, Some(&cf));
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
@@ -252,7 +280,7 @@ pub fn main(args: &[String]) -> i32 {
     let o = match parse(args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("debug-render: {e}\nusage: sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike [--frames N] [--out PREFIX]");
+            eprintln!("debug-render: {e}\nusage: sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike|elephant|ants [--frames N] [--out PREFIX]");
             return 2;
         }
     };
@@ -417,6 +445,51 @@ pub fn main(args: &[String]) -> i32 {
             let after = rig.sim.read_grid_blocking(&rig.gpu).iter().filter(|&&v| v != 0).count();
             eprintln!("grains before {before}, after {after}");
             rig.snapshot(&p("after"));
+        }
+        "ants" => {
+            // A colony at accelerated time: 10 ticks = 1 s of ant life.
+            rig.run(900);
+            let pal = Palette::load();
+            let mut z = Zoo::new(Kind::Elephant, 1.0, 1.0);
+            rig.creature_frame(&mut z, &mut rng, &pal, 1.0 / 60.0);
+            let gw = rig.sim.gw as i32;
+            let gh = rig.sim.gh as i32;
+            let (mut ex, mut best) = (gw / 2, 0u32);
+            for x in gw / 4..gw * 3 / 4 {
+                if rig.heights[x as usize] > best {
+                    best = rig.heights[x as usize];
+                    ex = x;
+                }
+            }
+            let depth = rig.heights[ex as usize] as i32;
+            let mut colony = crate::colony::Colony::found(ex, gh - depth, depth, gw, gh, rig.cfg.ants_max, &mut rng);
+            eprintln!("colony at column {ex}, {depth} cells deep, rect {}x{}", colony.w, colony.h);
+            let mut view = Vec::new();
+            let total = if o.frames > 0 { o.frames } else { 9000 };
+            let marks = [60, 600, 1800, 4500, total];
+            for t in 1..=total {
+                rig.ant_tick(&mut colony, &mut view, &mut rng);
+                if marks.contains(&t) {
+                    eprintln!("tick {t} ({:.0} min): {} | entrance {:?}", t as f32 / 600.0, colony.summary(), colony.entrance);
+                    rig.snapshot(&p(&format!("t{t:05}")));
+                }
+            }
+            // Disturb: a pour onto the colony; the tunnels collapse and the sim settles.
+            let (cx, cy) = (colony.entrance.0 as f32, colony.entrance.1 as f32);
+            rig.edit(|g| {
+                g.unpack([colony.x0, colony.y0, colony.x0 + colony.w, colony.y0 + colony.h]);
+                g.pour(cx, cy - 40.0, 3000, &mut rng);
+            });
+            rig.run(400);
+            rig.snapshot(&p("collapsed"));
+            for t in 0..3000 {
+                if t % 600 == 0 {
+                    eprintln!("dig-out tick {t}: {}", colony.summary());
+                }
+                rig.ant_tick(&mut colony, &mut view, &mut rng);
+            }
+            eprintln!("after digging out: {}", colony.summary());
+            rig.snapshot(&p("dug-out"));
         }
         "spike" => {
             // A tall 20-cell-wide column of sand on the floor must avalanche out to the
