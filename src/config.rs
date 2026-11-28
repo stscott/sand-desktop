@@ -38,6 +38,12 @@ pub struct Config {
     /// Hard settle guarantee: after this many seconds of activity since the last event,
     /// friction ramps up (over 5 s) until everything is at rest.
     pub max_active_secs: f32,
+    /// Summon the elephant automatically when grains exceed max_grains.
+    pub elephant_auto: bool,
+    /// Elephant walking speed in pixels per second (at scale 1).
+    pub elephant_speed: f32,
+    /// Elephant size (1 = about 340 px tall on the 4K screen).
+    pub elephant_scale: f32,
     /// Optional substring of the GPU adapter name to use (empty = automatic).
     pub adapter: String,
 }
@@ -61,6 +67,9 @@ impl Default for Config {
             dissolve_density: 0.4,
             repose_deg: 32.0,
             max_active_secs: 15.0,
+            elephant_auto: true,
+            elephant_speed: 320.0,
+            elephant_scale: 1.0,
             adapter: String::new(),
         }
     }
@@ -94,6 +103,8 @@ impl Config {
         cfg.dissolve_density = cfg.dissolve_density.clamp(0.02, 1.0);
         cfg.repose_deg = cfg.repose_deg.clamp(15.0, 60.0);
         cfg.max_active_secs = cfg.max_active_secs.clamp(2.0, 600.0);
+        cfg.elephant_speed = cfg.elephant_speed.clamp(30.0, 2000.0);
+        cfg.elephant_scale = cfg.elephant_scale.clamp(0.3, 3.0);
         cfg
     }
 }

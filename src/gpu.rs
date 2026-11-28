@@ -14,12 +14,15 @@ pub struct Gpu {
     hop_bgl: wgpu::BindGroupLayout,
     prep_bgl: wgpu::BindGroupLayout,
     render_bgl: wgpu::BindGroupLayout,
+    suck_bgl: wgpu::BindGroupLayout,
     sim_pipeline: wgpu::ComputePipeline,
     hop_pipeline: wgpu::ComputePipeline,
     heights_pipeline: wgpu::ComputePipeline,
     relax_pipeline: wgpu::ComputePipeline,
     prep_pipeline: wgpu::ComputePipeline,
-    render_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    suck_pipeline: wgpu::ComputePipeline,
+    /// Sand, creature and particle pipelines for the current surface format.
+    render_pipelines: Option<(wgpu::TextureFormat, [wgpu::RenderPipeline; 3])>,
     render_layout: wgpu::PipelineLayout,
     render_module: wgpu::ShaderModule,
     sampler: wgpu::Sampler,
@@ -154,9 +157,10 @@ impl Gpu {
             }),
             entry(2, c, uniform(false)),
         ]);
+        let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let render_bgl = bgl("render", &[
             entry(0, fr, storage(true)),
-            entry(1, fr, uniform(false)),
+            entry(1, vf, uniform(false)),
             entry(2, fr, wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable: true },
                 view_dimension: wgpu::TextureViewDimension::D2,
@@ -164,6 +168,13 @@ impl Gpu {
             }),
             entry(3, fr, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
             entry(4, fr, storage(true)),
+            entry(5, vf, uniform(false)),
+            entry(6, wgpu::ShaderStages::VERTEX, storage(true)),
+        ]);
+        let suck_bgl = bgl("suck", &[
+            entry(0, c, storage(false)),
+            entry(1, c, uniform(false)),
+            entry(2, c, storage(false)),
         ]);
         let module = |label, src: &'static str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -175,6 +186,7 @@ impl Gpu {
         let hop_module = module("hop", include_str!("hop.wgsl"));
         let prep_module = module("prep", include_str!("prep.wgsl"));
         let render_module = module("render", include_str!("render.wgsl"));
+        let suck_module = module("suck", include_str!("suck.wgsl"));
         let layout = |label, l: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -198,6 +210,7 @@ impl Gpu {
         let heights_pipeline = compute("heights", &hop_layout, &hop_module, "heights_pass");
         let relax_pipeline = compute("relax", &hop_layout, &hop_module, "relax");
         let prep_pipeline = compute("prep", &layout("prep", &prep_bgl), &prep_module, "prep");
+        let suck_pipeline = compute("suck", &layout("suck", &suck_bgl), &suck_module, "suck");
         let render_layout = layout("render", &render_bgl);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shade"),
@@ -214,48 +227,59 @@ impl Gpu {
             hop_bgl,
             prep_bgl,
             render_bgl,
+            suck_bgl,
             sim_pipeline,
             hop_pipeline,
             heights_pipeline,
             relax_pipeline,
             prep_pipeline,
-            render_pipeline: None,
+            suck_pipeline,
+            render_pipelines: None,
             render_layout,
             render_module,
             sampler,
         }
     }
 
-    fn render_pipeline(&mut self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
-        if self.render_pipeline.as_ref().map(|p| p.0) != Some(format) {
-            let p = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("render"),
-                layout: Some(&self.render_layout),
-                vertex: wgpu::VertexState {
-                    module: &self.render_module,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.render_module,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-            self.render_pipeline = Some((format, p));
+    /// Sand (opaque write), creature and particle (premultiplied blend) pipelines.
+    fn render_pipelines(&mut self, format: wgpu::TextureFormat) -> [wgpu::RenderPipeline; 3] {
+        if self.render_pipelines.as_ref().map(|p| p.0) != Some(format) {
+            let make = |vs: &str, fs: &str, blend: Option<wgpu::BlendState>| {
+                self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(fs),
+                    layout: Some(&self.render_layout),
+                    vertex: wgpu::VertexState {
+                        module: &self.render_module,
+                        entry_point: Some(vs),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.render_module,
+                        entry_point: Some(fs),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            };
+            let pre = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+            let p = [
+                make("vs", "fs", None),
+                make("vs_creature", "fs_creature", pre),
+                make("vs_particle", "fs_particle", pre),
+            ];
+            self.render_pipelines = Some((format, p));
         }
-        &self.render_pipeline.as_ref().unwrap().1
+        self.render_pipelines.as_ref().unwrap().1.clone()
     }
 }
 
@@ -327,14 +351,47 @@ pub struct Sim {
     hop_bg: wgpu::BindGroup,
     prep_bg: wgpu::BindGroup,
     render_bg: wgpu::BindGroup,
+    rig: wgpu::Buffer,
+    particles: wgpu::Buffer,
+    suck_params: wgpu::Buffer,
+    suck_out: wgpu::Buffer,
+    suck_bg: wgpu::BindGroup,
     pub counter_rb: Readback,
     pub grid_rb: Readback,
+    /// Column heights and window-coloured grain counts (2 x gw u32).
+    pub heights_rb: Readback,
+    /// Grains taken by the last suck: count + up to MAX_SUCK (x, y, value, ok).
+    pub suck_rb: Readback,
     /// Steps covered by the counter readback in flight.
     pub rb_steps: u32,
     /// Steps since the counter was last cleared.
     pub steps_since_clear: u32,
     pub step: u64,
     pass: u64,
+}
+
+/// Most grains one suck dispatch can take.
+pub const MAX_SUCK: u32 = 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SuckParams {
+    x: f32,
+    y: f32,
+    r: f32,
+    max: u32,
+    w: u32,
+    h: u32,
+    x0: i32,
+    y0: i32,
+}
+
+/// Per-frame creature input to [`Sim::frame`].
+pub struct CreatureFrame<'a> {
+    pub rig: &'a Rig,
+    pub particles: &'a [Particle],
+    pub suck: Option<Suck>,
+    pub want_heights: bool,
 }
 
 /// Per-step simulation knobs.
@@ -360,7 +417,13 @@ impl Sim {
         gpu.queue.write_buffer(&grid, 0, bytemuck::cast_slice(cells));
         let counter = buf("moved", 4, B::STORAGE | B::COPY_DST | B::COPY_SRC);
         let sim_params = buf("sim params", SLOT * (MAX_STEPS_PER_FRAME * SLOTS_PER_STEP) as u64, B::UNIFORM | B::COPY_DST);
-        let heights = buf("heights", (gw * 4) as u64, B::STORAGE | B::COPY_SRC);
+        let heights = buf("heights", (gw * 8) as u64, B::STORAGE | B::COPY_SRC);
+        let rig = buf("rig", std::mem::size_of::<Rig>() as u64, B::UNIFORM | B::COPY_DST);
+        gpu.queue.write_buffer(&rig, 0, bytemuck::bytes_of(&Rig::zeroed()));
+        let particles = buf("particles", (MAX_PARTICLES * std::mem::size_of::<Particle>()) as u64, B::STORAGE | B::COPY_DST);
+        let suck_params = buf("suck params", std::mem::size_of::<SuckParams>() as u64, B::UNIFORM | B::COPY_DST);
+        let suck_size = 16 + MAX_SUCK as u64 * 16;
+        let suck_out = buf("suck out", suck_size, B::STORAGE | B::COPY_DST | B::COPY_SRC);
         let render_params = buf("render params", std::mem::size_of::<RenderParams>() as u64, B::UNIFORM | B::COPY_DST);
         let prep_params = buf("prep params", 16, B::UNIFORM | B::COPY_DST);
         gpu.queue.write_buffer(&prep_params, 0, bytemuck::cast_slice(&[gw, gh, 0u32, 0u32]));
@@ -409,12 +472,21 @@ impl Sim {
             e(2, wgpu::BindingResource::TextureView(&shade_view)),
             e(3, wgpu::BindingResource::Sampler(&gpu.sampler)),
             e(4, wins.as_entire_binding()),
+            e(5, rig.as_entire_binding()),
+            e(6, particles.as_entire_binding()),
+        ]);
+        let suck_bg = bg("suck", &gpu.suck_bgl, &[
+            e(0, grid.as_entire_binding()),
+            e(1, suck_params.as_entire_binding()),
+            e(2, suck_out.as_entire_binding()),
         ]);
         Sim {
             gw,
             gh,
             counter_rb: Readback::new(d, 4, "moved rb"),
             grid_rb: Readback::new(d, size, "grid rb"),
+            heights_rb: Readback::new(d, (gw * 8) as u64, "heights rb"),
+            suck_rb: Readback::new(d, suck_size, "suck rb"),
             grid,
             counter,
             sim_params,
@@ -425,6 +497,11 @@ impl Sim {
             hop_bg,
             prep_bg,
             render_bg,
+            rig,
+            particles,
+            suck_params,
+            suck_out,
+            suck_bg,
             rb_steps: 0,
             steps_since_clear: 0,
             step: 0,
@@ -501,7 +578,14 @@ impl Sim {
         steps: u32,
         sp: &StepParams,
         want_grid_rb: bool,
+        creature: Option<&CreatureFrame>,
     ) {
+        if let Some(cf) = creature {
+            gpu.queue.write_buffer(&self.rig, 0, bytemuck::bytes_of(cf.rig));
+            if !cf.particles.is_empty() {
+                gpu.queue.write_buffer(&self.particles, 0, bytemuck::cast_slice(cf.particles));
+            }
+        }
         let steps = steps.min(MAX_STEPS_PER_FRAME);
         const OFFS: [(u32, u32); 4] = [(0, 0), (1, 1), (1, 0), (0, 1)];
         self.step += steps as u64;
@@ -571,6 +655,40 @@ impl Sim {
         if start_grid {
             enc.copy_buffer_to_buffer(&self.grid, 0, &self.grid_rb.buf, 0, (self.gw * self.gh * 4) as u64);
         }
+        // Creature: suck grains near the trunk tip (only when the previous batch has been
+        // collected), and read back the column heights it walks on.
+        let mut start_suck = false;
+        let mut start_heights = false;
+        if let Some(cf) = creature {
+            if let Some(s) = cf.suck.filter(|_| !self.suck_rb.in_flight) {
+                let r = s.r.ceil() as i32 + 1;
+                let p = SuckParams {
+                    x: s.x,
+                    y: s.y,
+                    r: s.r,
+                    max: s.max.min(MAX_SUCK),
+                    w: self.gw,
+                    h: self.gh,
+                    x0: s.x as i32 - r,
+                    y0: s.y as i32 - r,
+                };
+                gpu.queue.write_buffer(&self.suck_params, 0, bytemuck::bytes_of(&p));
+                enc.clear_buffer(&self.suck_out, 0, Some(16));
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("suck"), timestamp_writes: None });
+                    pass.set_pipeline(&gpu.suck_pipeline);
+                    pass.set_bind_group(0, &self.suck_bg, &[]);
+                    let n = (2 * r + 1) as u32;
+                    pass.dispatch_workgroups(n.div_ceil(8), n.div_ceil(8), 1);
+                }
+                enc.copy_buffer_to_buffer(&self.suck_out, 0, &self.suck_rb.buf, 0, self.suck_rb.buf.size());
+                start_suck = true;
+            }
+            if cf.want_heights && !self.heights_rb.in_flight {
+                enc.copy_buffer_to_buffer(&self.heights, 0, &self.heights_rb.buf, 0, (self.gw * 8) as u64);
+                start_heights = true;
+            }
+        }
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("prep"),
@@ -581,7 +699,7 @@ impl Sim {
             pass.dispatch_workgroups(self.gw.div_ceil(8), self.gh.div_ceil(8), 1);
         }
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let pipeline = gpu.render_pipeline(format).clone();
+        let [sand, creature_pipe, particle_pipe] = gpu.render_pipelines(format);
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("draw"),
@@ -599,9 +717,19 @@ impl Sim {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            rp.set_pipeline(&pipeline);
+            rp.set_pipeline(&sand);
             rp.set_bind_group(0, &self.render_bg, &[]);
             rp.draw(0..3, 0..1);
+            if let Some(cf) = creature {
+                if cf.rig.on != 0 {
+                    rp.set_pipeline(&creature_pipe);
+                    rp.draw(0..6, 0..1);
+                }
+                if !cf.particles.is_empty() {
+                    rp.set_pipeline(&particle_pipe);
+                    rp.draw(0..6, 0..cf.particles.len() as u32);
+                }
+            }
         }
         gpu.queue.submit([enc.finish()]);
         if start_counter {
@@ -610,7 +738,14 @@ impl Sim {
         if start_grid {
             self.grid_rb.map();
         }
+        if start_suck {
+            self.suck_rb.map();
+        }
+        if start_heights {
+            self.heights_rb.map();
+        }
     }
 }
 
 use bytemuck::Zeroable;
+use crate::creature::{MAX_PARTICLES, Particle, Rig, Suck};

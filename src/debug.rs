@@ -3,7 +3,8 @@
 //! look without touching the live screen.
 
 use crate::config::{Config, Palette};
-use crate::gpu::{Gpu, Sim, StepParams};
+use crate::creature::{Env, Kind, Particle, Rig as RigU, Zoo};
+use crate::gpu::{CreatureFrame, Gpu, Sim, StepParams};
 use crate::grid::{Grid, Rng};
 
 const W: u32 = 3840;
@@ -38,6 +39,10 @@ struct Rig {
     readback: wgpu::Buffer,
     wind_left: u32,
     wins_px: Vec<[i32; 4]>,
+    heights: Vec<u32>,
+    colored: Vec<u32>,
+    rigu: RigU,
+    parts: Vec<Particle>,
 }
 
 impl Rig {
@@ -68,7 +73,19 @@ impl Rig {
             mapped_at_creation: false,
         });
         let wind_left = cfg.wind_steps;
-        Rig { gpu, sim, cfg, target, readback, wind_left, wins_px: Vec::new() }
+        Rig {
+            gpu,
+            sim,
+            cfg,
+            target,
+            readback,
+            wind_left,
+            wins_px: Vec::new(),
+            heights: Vec::new(),
+            colored: Vec::new(),
+            rigu: bytemuck::Zeroable::zeroed(),
+            parts: Vec::new(),
+        }
     }
 
     fn set_windows(&mut self, px: &[[i32; 4]]) {
@@ -89,7 +106,7 @@ impl Rig {
             let wind = self.cfg.wind * self.wind_left as f32 / self.cfg.wind_steps.max(1) as f32;
             self.wind_left = self.wind_left.saturating_sub(n);
             let sp = StepParams { wind, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
-            self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, n, &sp, false);
+            self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, n, &sp, false, None);
             let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
             if let Some(m) = self.sim.counter_rb.take(|b| u32::from_ne_bytes(b[..4].try_into().unwrap())) {
                 moved += m as u64;
@@ -109,11 +126,37 @@ impl Rig {
         self.sim.upload(&self.gpu, &g.data);
     }
 
+    /// One live-like frame with a creature: a sim step, the creature update, its suck and
+    /// heights readbacks (blocking here), like the main loop does asynchronously.
+    fn creature_frame(&mut self, zoo: &mut Zoo, rng: &mut Rng, pal: &Palette, dt: f32) {
+        let cell = self.cfg.cell_px as f32;
+        let env = Env { heights: &self.heights, colored: &self.colored, cell, w_px: W as f32, h_px: H as f32 };
+        let suck = zoo.update(dt, &env, rng);
+        zoo.draw(&mut self.rigu, &mut self.parts, pal);
+        let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
+        let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck, want_heights: true };
+        self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, 1, &sp, false, Some(&cf));
+        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = self.sim.counter_rb.take(|_| ());
+        if let Some(items) = self.sim.suck_rb.take(|b| {
+            let n = u32::from_ne_bytes(b[..4].try_into().unwrap()).min(crate::gpu::MAX_SUCK) as usize;
+            let v: &[u32] = bytemuck::cast_slice(&b[16..16 + n * 16]);
+            v.chunks_exact(4).filter(|c| c[3] == 1).map(|c| [c[0], c[1], c[2], c[3]]).collect::<Vec<_>>()
+        }) {
+            zoo.sucked(&items, cell, rng);
+        }
+        if let Some(h) = self.sim.heights_rb.take(|b| bytemuck::cast_slice::<u8, u32>(b).to_vec()) {
+            let gw = self.sim.gw as usize;
+            self.heights = h[..gw].to_vec();
+            self.colored = h[gw..].to_vec();
+        }
+    }
+
     /// Render the current state and write it composited over a fake desktop.
     fn snapshot(&mut self, path: &str) {
-        self.run(0);
         let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
-        self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, 0, &sp, false);
+        let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck: None, want_heights: false };
+        self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, 0, &sp, false, Some(&cf));
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
             self.target.as_image_copy(),
@@ -327,6 +370,53 @@ pub fn main(args: &[String]) -> i32 {
             eprintln!("came to rest within {} s after the last pour (60 steps/s)", active);
             rig.snapshot(&p("settled"));
             eprintln!("{}", slope_report(&mut rig));
+        }
+        "elephant" => {
+            // Dunes plus a couple of heaps (one window-coloured), then `feed all`: the elephant
+            // walks in, vacuums, eats, moves on, and leaves. A frame every 1.5 s of sim time.
+            rig.run(600);
+            rig.edit(|g| {
+                g.pour(2600.0 / c as f32, 900.0 / c as f32, 40_000, &mut rng);
+                let grains: Vec<(i32, i32, u32)> = (0..30_000)
+                    .map(|k| {
+                        let x = 500 + (k % 150) as i32;
+                        let y = 300 + (k / 150) as i32;
+                        (x, y, crate::grid::OCC | [0x3060e0u32, 0xe0c040, 0x40c070][(k / 50) % 3])
+                    })
+                    .collect();
+                g.insert(&grains, (575.0, 400.0), 4.0, &mut rng);
+            });
+            rig.run(400);
+            let pal = Palette::load();
+            let mut zoo = Zoo::new(Kind::Elephant, rig.cfg.elephant_scale, rig.cfg.elephant_speed);
+            let before = rig.sim.read_grid_blocking(&rig.gpu).iter().filter(|&&v| v != 0).count();
+            // Heights for targeting.
+            let mut z = Zoo::new(Kind::Elephant, 1.0, 1.0);
+            rig.creature_frame(&mut z, &mut rng, &pal, 1.0 / 60.0);
+            let env = Env { heights: &rig.heights, colored: &rig.colored, cell: c as f32, w_px: W as f32, h_px: H as f32 };
+            zoo.feed(before as u64, &env, &mut rng);
+            let frames = if o.frames > 0 { o.frames } else { 60 * 90 };
+            let mut shot = 0;
+            for f in 0..frames {
+                rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+                if f % 60 == 0 {
+                    eprintln!("t={:.0}s {}", f as f32 / 60.0, zoo.status().unwrap_or_default());
+                }
+                let every: u32 = std::env::var("SAND_SNAP_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(90);
+                let from: u32 = std::env::var("SAND_SNAP_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                if f >= from && (f - from) % every == 0 && zoo.active() {
+                    rig.snapshot(&p(&format!("{shot:02}")));
+                    shot += 1;
+                }
+                if !zoo.active() {
+                    eprintln!("elephant left after {:.1} s", f as f32 / 60.0);
+                    break;
+                }
+            }
+            rig.run(300);
+            let after = rig.sim.read_grid_blocking(&rig.gpu).iter().filter(|&&v| v != 0).count();
+            eprintln!("grains before {before}, after {after}");
+            rig.snapshot(&p("after"));
         }
         "spike" => {
             // A tall 20-cell-wide column of sand on the floor must avalanche out to the

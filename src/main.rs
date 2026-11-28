@@ -5,6 +5,8 @@ mod config;
 mod gpu;
 mod grid;
 mod hypr;
+mod creature;
+mod elephant;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ptr::NonNull;
@@ -38,7 +40,8 @@ use wayland_client::{
 use bus::{Bus, BusRx, Msg};
 use capture::{CaptureHandler, Capturer, Image, Pending, Purpose};
 use config::{Config, Palette};
-use gpu::{Gpu, Sim, StepParams};
+use gpu::{CreatureFrame, Gpu, Sim, StepParams};
+use creature::{Env, Kind, Particle, Rig, Zoo};
 use grid::{Grid, Rng};
 use hypr::MonState;
 
@@ -88,6 +91,12 @@ struct Out {
     last_tick: Instant,
     acc: f32,
     grains: usize,
+    /// Visiting creature (the elephant) and what it needs per frame.
+    zoo: Zoo,
+    heights: Vec<u32>,
+    colored: Vec<u32>,
+    rig: Rig,
+    parts: Vec<Particle>,
     pressed: bool,
     last_ptr: (f64, f64),
 }
@@ -298,6 +307,7 @@ impl App {
         let (loose, slip) = (self.cfg.loose, self.cfg.window_slip);
         let slope = self.cfg.repose_deg.to_radians().tan();
         let max_active = self.cfg.max_active_secs;
+        let cell_px = self.cfg.cell_px as f32;
         let o = &mut self.outs[i];
         o.frame_pending = false;
         let Some(sim) = o.sim.as_mut() else { return };
@@ -314,6 +324,30 @@ impl App {
             o.wind_left = 0;
             eprintln!("sand-desktop: {} forced to rest after {:.0} s of activity", o.name, max_active + 5.0);
         }
+        // A visiting creature: it vanishes in fullscreen; otherwise it keeps the sim awake.
+        if o.fullscreen && o.zoo.active() {
+            o.zoo.vanish();
+        }
+        let mut suck = None;
+        let had_creature = o.zoo.active() || o.rig.on != 0;
+        if o.zoo.active() {
+            let sc = o.scale as f32;
+            let env = Env {
+                heights: &o.heights,
+                colored: &o.colored,
+                cell: cell_px * sc,
+                w_px: o.width as f32 * sc,
+                h_px: o.height as f32 * sc,
+            };
+            suck = o.zoo.update(dt, &env, &mut self.rng);
+            o.running = true;
+            o.last_event = now;
+            o.dirty = true;
+        }
+        if had_creature {
+            o.zoo.draw(&mut o.rig, &mut o.parts, &self.pal);
+            o.dirty = true;
+        }
         let mut steps = 0;
         if o.fullscreen {
             o.acc = 0.0;
@@ -323,7 +357,7 @@ impl App {
             o.acc -= steps as f32;
         }
         let want_rb = !o.edits.is_empty() && !sim.grid_rb.in_flight && !o.fullscreen;
-        let keep_going = !o.fullscreen && (o.running || editing || o.wind_left > 0);
+        let keep_going = !o.fullscreen && (o.running || editing || o.wind_left > 0 || o.zoo.active());
         if steps == 0 && !want_rb && !o.dirty {
             // Nothing changed this vsync (sim rate < refresh rate): no redraw, just keep the
             // frame-callback clock running.
@@ -346,7 +380,8 @@ impl App {
         let wind = wind_cfg * o.wind_left as f32 / wind_steps as f32;
         o.wind_left = o.wind_left.saturating_sub(steps);
         let gpu = self.gpu.as_mut().unwrap();
-        sim.frame(gpu, &tex.texture, o.format, steps, &StepParams { wind, loose, slip, friction, slope }, want_rb);
+        let cf = CreatureFrame { rig: &o.rig, particles: &o.parts, suck, want_heights: o.zoo.active() };
+        sim.frame(gpu, &tex.texture, o.format, steps, &StepParams { wind, loose, slip, friction, slope }, want_rb, Some(&cf));
         o.dirty = false;
         // Frame callbacks only while something is moving; settled or fullscreen = no callbacks.
         if keep_going {
@@ -368,6 +403,10 @@ impl App {
         let _ = gpu.device.poll(wgpu::PollType::Poll);
         let settle = self.cfg.settle_steps;
         let max_grains = self.cfg.max_grains;
+        let auto = self.cfg.elephant_auto;
+        // With the elephant on duty the total may overshoot the cap a little; it eats the excess.
+        let hard_cap = if auto { max_grains + max_grains * 3 / 10 } else { max_grains };
+        let cell_px = self.cfg.cell_px as f32;
         let mut any_in_flight = false;
         let mut wake = Vec::new();
         for (i, o) in self.outs.iter_mut().enumerate() {
@@ -384,6 +423,20 @@ impl App {
                     o.idle_steps = 0;
                 }
             }
+            let sc = o.scale as f32;
+            if let Some(items) = sim.suck_rb.take(|b| {
+                let n = u32::from_ne_bytes(b[..4].try_into().unwrap()).min(gpu::MAX_SUCK) as usize;
+                let v: &[u32] = bytemuck::cast_slice(&b[16..16 + n * 16]);
+                v.chunks_exact(4).filter(|c| c[3] == 1).map(|c| [c[0], c[1], c[2], c[3]]).collect::<Vec<_>>()
+            }) {
+                o.grains = o.grains.saturating_sub(items.len());
+                o.zoo.sucked(&items, cell_px * sc, &mut self.rng);
+            }
+            if let Some(h) = sim.heights_rb.take(|b| bytemuck::cast_slice::<u8, u32>(b).to_vec()) {
+                let gw = sim.gw as usize;
+                o.heights = h[..gw].to_vec();
+                o.colored = h[gw..].to_vec();
+            }
             let cells = sim.grid_rb.take(|b| bytemuck::cast_slice::<u8, u32>(b).to_vec());
             if let Some(cells) = cells {
                 let mut g = Grid { w: sim.gw as i32, h: sim.gh as i32, data: cells };
@@ -393,18 +446,18 @@ impl App {
                     match e {
                         Edit::Carve(a, b) => g.carve(a, b, r, &mut self.rng),
                         Edit::Pour(x, y, n) => {
-                            let n = n.min(max_grains.saturating_sub(count));
+                            let n = n.min(hard_cap.saturating_sub(count));
                             count += g.pour(x, y, n, &mut self.rng);
                         }
                         Edit::Insert(mut grains, centre) => {
                             // Budget: a sparser sample when near the cap (at least a quarter of
-                            // the window), and old palette grains make room for the rest.
-                            let budget = max_grains.saturating_sub(count);
+                            // the window). Without the elephant, old palette grains make room.
+                            let budget = hard_cap.saturating_sub(count);
                             if grains.len() > budget {
                                 let keep = (budget as f32 / grains.len() as f32).max(0.25);
                                 grains.retain(|_| self.rng.f() < keep);
                             }
-                            let over = (count + grains.len()).saturating_sub(max_grains);
+                            let over = (count + grains.len()).saturating_sub(hard_cap);
                             if over > 0 {
                                 count -= g.cull_palette(over, &mut self.rng);
                             }
@@ -413,12 +466,24 @@ impl App {
                     }
                 }
                 o.grains = count;
+                if auto && count > max_grains && !o.zoo.active() {
+                    let env = Env {
+                        heights: &o.heights,
+                        colored: &o.colored,
+                        cell: cell_px * sc,
+                        w_px: o.width as f32 * sc,
+                        h_px: o.height as f32 * sc,
+                    };
+                    let excess = (count - max_grains * 85 / 100) as u64;
+                    eprintln!("sand-desktop: {} grains over the cap; the elephant comes for {excess}", count - max_grains);
+                    o.zoo.feed(excess, &env, &mut self.rng);
+                }
                 sim.upload(gpu, &g.data);
                 o.running = true;
                 o.idle_steps = 0;
                 wake.push(i);
             }
-            any_in_flight |= sim.counter_rb.in_flight || sim.grid_rb.in_flight;
+            any_in_flight |= sim.counter_rb.in_flight || sim.grid_rb.in_flight || sim.suck_rb.in_flight || sim.heights_rb.in_flight;
         }
         for i in wake {
             self.wake(i);
@@ -547,6 +612,34 @@ impl App {
                 self.gust(0);
                 "ok\n".into()
             }
+            ["feed", rest @ ..] => {
+                if self.outs.is_empty() {
+                    return "error: no outputs\n".into();
+                }
+                let amount = match rest.first().copied() {
+                    None | Some("all") => self.outs[0].grains as u64,
+                    Some(n) => match n.parse::<u64>() {
+                        Ok(n) => n,
+                        Err(_) => return "error: feed [amount|all]\n".into(),
+                    },
+                };
+                let cell_px = self.cfg.cell_px as f32;
+                let o = &mut self.outs[0];
+                if o.fullscreen {
+                    return "error: not while a window is fullscreen\n".into();
+                }
+                let sc = o.scale as f32;
+                let env = Env {
+                    heights: &o.heights,
+                    colored: &o.colored,
+                    cell: cell_px * sc,
+                    w_px: o.width as f32 * sc,
+                    h_px: o.height as f32 * sc,
+                };
+                o.zoo.feed(amount, &env, &mut self.rng);
+                self.gust(0);
+                format!("the elephant is coming for {amount} grains\n")
+            }
             ["pour", x, y, n] => {
                 let (Ok(x), Ok(y), Ok(n)) = (x.parse::<f32>(), y.parse::<f32>(), n.parse::<usize>()) else {
                     return "error: pour x y amount\n".into();
@@ -594,6 +687,11 @@ impl App {
                     if self.capturer.available() { "toplevel-export" } else { "unavailable" }
                 );
                 for o in &self.outs {
+                    if let Some(z) = o.zoo.status() {
+                        s += &format!("{}: {z}\n", o.name);
+                    }
+                }
+                for o in &self.outs {
                     let (gw, gh, step) = o.sim.as_ref().map_or((0, 0, 0), |s| (s.gw, s.gh, s.step));
                     s += &format!(
                         "{}: {}x{} grid {}x{} cell {}px state {} windows {} grains {} steps {}\n",
@@ -605,7 +703,7 @@ impl App {
                         self.cfg.cell_px,
                         if o.fullscreen {
                             "hidden(fullscreen)"
-                        } else if o.running || o.wind_left > 0 || !o.edits.is_empty() {
+                        } else if o.running || o.wind_left > 0 || !o.edits.is_empty() || o.zoo.active() {
                             "active"
                         } else {
                             "idle"
@@ -621,7 +719,7 @@ impl App {
                 self.exit = true;
                 "bye\n".into()
             }
-            _ => "error: commands: draw on|off|toggle, carve x1 y1 x2 y2, pour x y amount, dissolve <address|active>, status, quit\n".into(),
+            _ => "error: commands: draw on|off|toggle, carve x1 y1 x2 y2, pour x y amount, feed [amount|all], dissolve <address|active>, status, quit\n".into(),
         }
     }
 
@@ -831,6 +929,11 @@ impl OutputHandler for App {
             last_tick: Instant::now(),
             acc: 0.0,
             grains: 0,
+            zoo: Zoo::new(Kind::Elephant, self.cfg.elephant_scale, self.cfg.elephant_speed),
+            heights: Vec::new(),
+            colored: Vec::new(),
+            rig: bytemuck::Zeroable::zeroed(),
+            parts: Vec::new(),
             pressed: false,
             last_ptr: (0.0, 0.0),
         });

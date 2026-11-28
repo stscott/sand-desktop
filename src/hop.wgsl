@@ -114,6 +114,15 @@ fn heights_pass(@builtin(global_invocation_id) id: vec3<u32>) {
         y -= 1;
     }
     heights[id.x] = n;
+    // Window-coloured grains in the column (palette flag clear): what creatures eat first.
+    var colored = 0u;
+    for (var yy = i32(p.h) - 1; yy > y - 64 && yy >= 0; yy--) {
+        let v = atomicLoad(&grid[yy * i32(p.w) + i32(id.x)]);
+        if v != 0u && (v & 0x40000000u) == 0u {
+            colored += 1u;
+        }
+    }
+    heights[p.w + id.x] = colored;
 }
 
 fn col_h(x: i32) -> f32 {
@@ -124,6 +133,8 @@ fn col_h(x: i32) -> f32 {
 }
 
 const REACH: i32 = 12;
+const ROUND: i32 = 40;
+const SAG: f32 = 3.5;
 
 // Fixed per-column variation of the angle of repose (smooth undulation plus a little grain
 // noise), so slopes settle rough and uneven instead of as straight-sided cones. It depends on
@@ -154,8 +165,14 @@ fn relax(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     // Excess over the angle of repose, looking up to REACH columns each way along ground that
     // keeps falling away (no tunnelling through a ridge). The grain avalanches to the column
-    // where the excess is largest.
-    let slope = column_slope(x);
+    // where the excess is largest. Close to the local floor the allowed angle eases off, so a
+    // dune's foot settles slightly concave instead of meeting the ground at a kink.
+    var hmin = h;
+    for (var k = -2 * REACH; k <= 2 * REACH; k += 3) {
+        hmin = min(hmin, col_h(x + k));
+    }
+    let foot = 0.55 + 0.45 * clamp((h - hmin) / 40.0, 0.0, 1.0);
+    let slope = column_slope(x) * foot;
     var best = 0.0;
     var dir = 0;
     var reach = 0;
@@ -174,7 +191,25 @@ fn relax(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if dir == 0 || best <= 1.0 {
-        return;
+        // Within the angle of repose. Round off sharp crests and shoulders: where the column
+        // stands more than SAG above the mean of the ground ROUND columns away (a crest tighter
+        // than a ~30-column radius), shed one grain a few columns down the lower side.
+        let m = 0.25 * (col_h(x - ROUND) + col_h(x + ROUND) + col_h(x - ROUND / 2) + col_h(x + ROUND / 2));
+        if m > 1e8 || h - m <= SAG {
+            return;
+        }
+        dir = select(1, -1, col_h(x - 1) < col_h(x + 1));
+        reach = 0;
+        for (var k = 1; k <= 6; k++) {
+            if col_h(x + dir * k) > h - 1.0 {
+                break;
+            }
+            reach = k;
+        }
+        if reach == 0 {
+            return;
+        }
+        best = 2.0; // one grain
     }
     // Slump: move the top n grains of this column onto that column's pile (the first free
     // cell above its resting surface, always below the grain's own row, so every move goes
