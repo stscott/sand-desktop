@@ -136,17 +136,20 @@ const REACH: i32 = 12;
 const ROUND: i32 = 40;
 const SAG: f32 = 3.5;
 
-// Fixed per-column variation of the angle of repose (smooth undulation plus a little grain
-// noise), so slopes settle rough and uneven instead of as straight-sided cones. It depends on
-// the column only, so the field still comes to rest.
-fn column_slope(x: i32) -> f32 {
-    let fx = f32(x) / 37.0;
+// Fixed per-column variation of the angle of repose: two octaves of smooth value noise (no
+// per-column white noise, which let single columns stand steeper than their neighbours and
+// poke out as needles), so slopes settle gently uneven instead of as straight-sided cones.
+// It depends on the column only, so the field still comes to rest.
+fn smooth_noise(x: i32, period: f32, salt: u32) -> f32 {
+    let fx = f32(x) / period;
     let i = u32(floor(fx));
     let t = fract(fx);
     let s = t * t * (3.0 - 2.0 * t);
-    let wave = mix(unit(hash(i * 0x9e3779b9u)), unit(hash((i + 1u) * 0x9e3779b9u)), s);
-    let grain = unit(hash(u32(x) * 0x85ebca6bu ^ 0xc2b2ae35u));
-    return p.slope * (0.8 + 0.3 * wave + 0.08 * grain);
+    return mix(unit(hash(i * 0x9e3779b9u ^ salt)), unit(hash((i + 1u) * 0x9e3779b9u ^ salt)), s);
+}
+
+fn column_slope(x: i32) -> f32 {
+    return p.slope * (0.8 + 0.3 * smooth_noise(x, 37.0, 0u) + 0.08 * smooth_noise(x, 9.0, 0x5bd1e995u));
 }
 
 @compute @workgroup_size(64)
@@ -191,35 +194,50 @@ fn relax(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if dir == 0 || best <= 1.0 {
-        // Within the angle of repose. Round off sharp crests and shoulders: where the column
-        // stands more than SAG above the mean of the ground ROUND columns away (a crest tighter
-        // than a ~30-column radius), shed one grain a few columns down the lower side.
-        let m = 0.25 * (col_h(x - ROUND) + col_h(x + ROUND) + col_h(x - ROUND / 2) + col_h(x + ROUND / 2));
-        if m > 1e8 || h - m <= SAG {
-            return;
-        }
-        dir = select(1, -1, col_h(x - 1) < col_h(x + 1));
-        reach = 0;
-        for (var k = 1; k <= 6; k++) {
-            if col_h(x + dir * k) > h - 1.0 {
-                break;
+        // Within the angle of repose. A column more than 2 cells above both neighbours is a
+        // needle: shed half the excess toward the lower side.
+        let hl = col_h(x - 1);
+        let hr = col_h(x + 1);
+        let hi = max(hl, hr);
+        if hi < 1e8 && h - hi > 2.0 {
+            dir = select(1, -1, hl < hr);
+            reach = 0;
+            for (var k = 1; k <= 4; k++) {
+                if col_h(x + dir * k) > h - 1.0 {
+                    break;
+                }
+                reach = k;
             }
-            reach = k;
+            best = h - hi; // n = half of it
+        } else {
+            // Round off sharp crests and shoulders: where the column stands more than SAG
+            // above the mean of the ground ROUND columns away (a crest tighter than a
+            // ~30-column radius), shed one grain a few columns down the lower side.
+            let m = 0.25 * (col_h(x - ROUND) + col_h(x + ROUND) + col_h(x - ROUND / 2) + col_h(x + ROUND / 2));
+            if m > 1e8 || h - m <= SAG {
+                return;
+            }
+            dir = select(1, -1, hl < hr);
+            reach = 0;
+            for (var k = 1; k <= 6; k++) {
+                if col_h(x + dir * k) > h - 1.0 {
+                    break;
+                }
+                reach = k;
+            }
+            best = 2.0; // one grain
         }
         if reach == 0 {
             return;
         }
-        best = 2.0; // one grain
     }
-    // Slump: move the top n grains of this column onto that column's pile (the first free
-    // cell above its resting surface, always below the grain's own row, so every move goes
-    // downhill). A slab rather than one grain, travelling several columns, lets a tall spike
-    // collapse in a few steps instead of eroding grain by grain; landing on the pile rather
-    // than in the air keeps falling grains on a busy flank from blocking it.
-    let xl = x + dir * reach;
+    // Slump: move the top n grains of this column down the slope, spread over the downhill run
+    // (grain t to the column `reach - t % reach` away, farthest first) instead of dumped on one
+    // column, which used to leave needles until the next pass. Each lands on that column's
+    // pile (the first free cell above its resting surface, always below the grain's own row,
+    // so every move goes downhill). A slab still lets a tall spike collapse in a few steps.
     let n = i32(clamp(best * 0.5, 1.0, 24.0));
     let top = i32(p.h) - i32(h);
-    var land = i32(p.h) - i32(col_h(xl)) - 1;
     for (var t = 0; t < n; t++) {
         let y = top + t;
         let i = idx(x, y);
@@ -227,8 +245,14 @@ fn relax(@builtin(global_invocation_id) id: vec3<u32>) {
         if v < 2u || v >= 0x80000000u {
             break; // empty (already moved) or a packed groove wall
         }
+        let k = reach - t % reach;
+        let xl = x + dir * k;
+        // Don't raise a column above the slope line from this one (keeps both at or below
+        // the angle of repose): it may hold at most h - k * slope - 1.
+        let cap = h - f32(k) * slope - 1.0;
+        var land = i32(p.h) - i32(col_h(xl)) - 1;
         var placed = false;
-        while land > y {
+        while land > y && f32(i32(p.h) - land) <= cap + 1.0 {
             let j = idx(xl, land);
             land -= 1;
             if j >= 0 && try_move(i, j, v) {

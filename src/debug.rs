@@ -381,6 +381,26 @@ pub fn main(args: &[String]) -> i32 {
             rig.snapshot(&p("settled"));
             eprintln!("{}", slope_report(&mut rig));
         }
+        "resettle" => {
+            // Heaps poured onto the dunes slump back to the angle of repose: frames while
+            // resettling, to check the flanks for needles.
+            rig.run(600);
+            rig.edit(|g| {
+                for x in [900.0f32, 1900.0, 2900.0] {
+                    g.pour(x / c as f32, 1300.0 / c as f32, 40_000, &mut rng);
+                }
+            });
+            for (k, n) in [30u32, 30, 60, 120, 240].iter().enumerate() {
+                rig.run(*n);
+                rig.snapshot(&p(&format!("{k}")));
+            }
+            let mut steps = 480;
+            while rig.run(60) > 0 && steps < 6000 {
+                steps += 60;
+            }
+            eprintln!("settled after about {steps} steps");
+            rig.snapshot(&p("settled"));
+        }
         "stream" => {
             // A sustained pour onto a window: streams pour off both side edges onto the dune.
             rig.run(if o.frames > 0 { o.frames } else { 600 });
