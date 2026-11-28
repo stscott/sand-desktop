@@ -24,9 +24,41 @@ pub mod elephant;
 pub mod beetle;
 pub mod ostrich;
 pub mod pug;
+pub mod anteater;
 
 /// Every creature. Ids (the `rig.on` value its shader is selected by) are the index + 1.
-pub const REGISTRY: &[Spec] = &[elephant::SPEC, pug::SPEC, cat::SPEC, ostrich::SPEC, beetle::SPEC];
+pub const REGISTRY: &[Spec] = &[elephant::SPEC, pug::SPEC, cat::SPEC, ostrich::SPEC, beetle::SPEC, anteater::SPEC];
+
+/// Visitors that only come to an ant colony with at least this many ants.
+const NEEDS_ANTS: &[(&str, usize)] = &[("anteater", anteater::MIN_ANTS)];
+
+/// Ants a colony needs before `name` visits (0 = it comes anyway).
+pub fn min_ants(name: &str) -> usize {
+    NEEDS_ANTS.iter().find(|n| n.0 == name).map_or(0, |n| n.1)
+}
+
+/// What a creature sees of the ant colony each ant tick ([`Creature::ants`]).
+pub struct AntSight {
+    /// Pixels per cell.
+    pub cell: f32,
+    /// Entrance (cells: the column and its surface row).
+    pub entrance: (i32, i32),
+    /// Ants (cells).
+    pub ants: Vec<(i32, i32)>,
+    /// Open tunnel cells.
+    pub tunnels: Vec<(i32, i32)>,
+    /// Ants eaten by the previous [`AntHunt::eat`].
+    pub eaten: u32,
+}
+
+/// A creature's answer to [`AntSight`], applied on the next ant tick.
+#[derive(Default)]
+pub struct AntHunt {
+    /// Eat the ant nearest (x, y) if it is within r cells (cells; one ant per tick).
+    pub eat: Option<(f32, f32, f32)>,
+    /// The ants flee up out of the colony and scatter away from this point (cells).
+    pub scare: Option<(f32, f32)>,
+}
 
 pub const TRUNK_JOINTS: usize = 12;
 pub const MAX_PARTICLES: usize = 8192;
@@ -225,6 +257,14 @@ pub trait Creature {
     fn pets(&self) -> u32 {
         0
     }
+    /// Hunt the ant colony: called before every ant tick while [`Creature::hunts_ants`].
+    fn ants(&mut self, _seen: &AntSight) -> AntHunt {
+        AntHunt::default()
+    }
+    /// It hunts the colony: it gets [`Creature::ants`] calls and wakes a sleeping colony.
+    fn hunts_ants(&self) -> bool {
+        false
+    }
 }
 
 /// Shared particle helper: grains flying into a mouth/nozzle, grains thrown through the air
@@ -362,6 +402,29 @@ pub struct Zoo {
 impl Zoo {
     pub fn new(cfg: &Config) -> Zoo {
         Zoo { cfg: cfg.clone(), current: None, wanted: 0, visits: 0, pets: 0 }
+    }
+
+    /// Before an ant tick: show a hunting visitor the colony and apply its hunt.
+    pub fn hunt_ants(&mut self, colony: &mut crate::colony::Colony, cell: f32) {
+        let Some(c) = self.current.as_mut().filter(|c| c.hunts_ants()) else {
+            colony.scare = None;
+            colony.bite = None;
+            return;
+        };
+        let seen = AntSight {
+            cell,
+            entrance: colony.entrance,
+            ants: colony.ant_cells().collect(),
+            tunnels: colony.tunnel_cells().collect(),
+            eaten: colony.take_eaten(),
+        };
+        let hunt = c.ants(&seen);
+        colony.bite = hunt.eat;
+        colony.scare = hunt.scare;
+    }
+
+    pub fn hunts_ants(&self) -> bool {
+        self.current.as_ref().is_some_and(|c| c.hunts_ants())
     }
 
     pub fn danger(&self) -> Option<(f32, f32, f32)> {

@@ -131,11 +131,11 @@ impl Rig {
 
     /// One ant tick: queue the colony's ops, apply them and snapshot the colony (blocking),
     /// feed the results back.
-    fn ant_tick(&mut self, colony: &mut crate::colony::Colony, view: &mut Vec<u32>, rng: &mut Rng) {
+    fn ant_tick(&mut self, colony: &mut crate::colony::Colony, view: &mut Vec<u32>, rng: &mut Rng, flee: Option<(f32, f32, f32)>) {
         let (x0, y0, w, h) = (colony.x0, colony.y0, colony.w, colony.h);
         let ops = if view.len() == (w * h) as usize {
             let v = crate::colony::View { cells: view, x0, y0, w, h };
-            colony.tick(&v, rng, None)
+            colony.tick(&v, rng, flee)
         } else {
             Vec::new()
         };
@@ -496,7 +496,7 @@ pub fn main(args: &[String]) -> i32 {
             let total = if o.frames > 0 { o.frames } else { 9000 };
             let marks = [60, 600, 1800, 4500, total];
             for t in 1..=total {
-                rig.ant_tick(&mut colony, &mut view, &mut rng);
+                rig.ant_tick(&mut colony, &mut view, &mut rng, None);
                 if marks.contains(&t) {
                     eprintln!("tick {t} ({:.0} min): {} | entrance {:?}", t as f32 / 600.0, colony.summary(), colony.entrance);
                     rig.snapshot(&p(&format!("t{t:05}")));
@@ -514,7 +514,7 @@ pub fn main(args: &[String]) -> i32 {
                 if t % 600 == 0 {
                     eprintln!("dig-out tick {t}: {}", colony.summary());
                 }
-                rig.ant_tick(&mut colony, &mut view, &mut rng);
+                rig.ant_tick(&mut colony, &mut view, &mut rng, None);
             }
             eprintln!("after digging out: {}", colony.summary());
             rig.snapshot(&p("dug-out"));
@@ -522,15 +522,45 @@ pub fn main(args: &[String]) -> i32 {
         v if v.starts_with("visit:") => {
             // Any registered visitor: a heap, then `ctl visit <name>`; petted once at 4 s and
             // three times at 9 s if it can be petted. A frame every SAND_SNAP_EVERY frames.
+            // A visitor that needs ants gets a grown colony in the heap first (ant ticks at
+            // the live rate during the visit, and for a while after it leaves).
             let name = &v["visit:".len()..];
             rig.run(600);
             rig.edit(|g| {
                 g.pour(1900.0 / c as f32, 1500.0 / c as f32, 25_000, &mut rng);
             });
-            rig.run(500);
+            // A colony needs settled sand (an avalanche would cave its tunnels in).
+            let need = crate::creatures::min_ants(name);
+            rig.run(if need > 0 { 2500 } else { 500 });
             let pal = Palette::load();
             let mut zoo = Zoo::new(&rig.cfg);
             rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+            let mut colony = None;
+            let mut view = Vec::new();
+            if need > 0 {
+                let (gw, gh) = (rig.sim.gw as i32, rig.sim.gh as i32);
+                let ex = (gw / 4..gw * 3 / 4).max_by_key(|&x| rig.heights[x as usize]).unwrap_or(gw / 2);
+                let depth = rig.heights[ex as usize] as i32;
+                let mut col = crate::colony::Colony::found(ex, gh - depth, depth, gw, gh, rig.cfg.ants_max, &mut rng);
+                let want = need.max(16);
+                let mut t = 0;
+                while col.ants.len() < want && t < 30_000 {
+                    rig.ant_tick(&mut col, &mut view, &mut rng, None);
+                    t += 1;
+                }
+                // Like a colony that has seen visitors before: the sim runs (the fresh mound
+                // slumps into the entrance) and the ants dig out again, twice.
+                for _ in 0..2 {
+                    rig.run(600);
+                    for _ in 0..3000 {
+                        rig.ant_tick(&mut col, &mut view, &mut rng, None);
+                    }
+                }
+                eprintln!("colony grown in {t} ticks: {}", col.summary());
+                rig.snapshot(&p("colony"));
+                colony = Some(col);
+            }
+            let ant_every = (60.0 / rig.cfg.ants_fps).round().max(1.0) as u32;
             let env = Env { heights: &rig.heights, colored: &rig.colored, cell: c as f32, w_px: W as f32, h_px: H as f32 };
             if !zoo.visit(name, &env, &mut rng) {
                 eprintln!("debug-render: no creature {name}");
@@ -542,6 +572,11 @@ pub fn main(args: &[String]) -> i32 {
             let mut petted = [false; 4];
             for f in 0..frames {
                 rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+                if let Some(col) = colony.as_mut().filter(|_| f % ant_every == 0) {
+                    zoo.hunt_ants(col, c as f32);
+                    let flee = zoo.danger().map(|(x, y, r)| (x / c as f32, y / c as f32, r / c as f32));
+                    rig.ant_tick(col, &mut view, &mut rng, flee);
+                }
                 let t = f as f32 / 60.0;
                 for (k, at) in [4.0f32, 9.0, 9.3, 9.6].iter().enumerate() {
                     if !petted[k] && t >= *at {
@@ -560,11 +595,25 @@ pub fn main(args: &[String]) -> i32 {
                 }
                 if !zoo.active() {
                     eprintln!("{name} left after {t:.1} s, pets {}", zoo.pet_count());
+                    if let Some(col) = colony.as_ref() {
+                        eprintln!("colony after the visit: {}", col.summary());
+                    }
                     break;
                 }
             }
             rig.run(200);
             rig.snapshot(&p("after"));
+            if let Some(col) = colony.as_mut() {
+                // The survivors come back and repair (accelerated: 10 ticks = 1 s).
+                for k in 1..=3000 {
+                    zoo.hunt_ants(col, c as f32);
+                    rig.ant_tick(col, &mut view, &mut rng, None);
+                    if k % 1000 == 0 {
+                        eprintln!("repair tick {k}: {}", col.summary());
+                        rig.snapshot(&p(&format!("repair{k:04}")));
+                    }
+                }
+            }
         }
         "spike" => {
             // A tall 20-cell-wide column of sand on the floor must avalanche out to the

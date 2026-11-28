@@ -1248,7 +1248,8 @@ impl App {
                 continue;
             }
             if let Some(t) = o.ant_sleep_until {
-                if now < t {
+                // A hunter (the anteater) wakes them up.
+                if now < t && !o.zoo.hunts_ants() {
                     continue;
                 }
                 // Wake only when no game or busy GPU (checked fresh).
@@ -1267,7 +1268,7 @@ impl App {
                 self.last_quiet_req = now;
                 self.quiet.request(true);
             }
-            if now >= o.ant_awake_until && !sleep.is_zero() {
+            if now >= o.ant_awake_until && !sleep.is_zero() && !o.zoo.hunts_ants() {
                 o.ant_sleep_until = Some(now + sleep);
                 continue;
             }
@@ -1282,6 +1283,7 @@ impl App {
             let cell = self.cfg.cell_px as f32 * o.scale as f32;
             let flee = o.zoo.danger().map(|(x, y, r)| (x / cell, y / cell, r / cell));
             let c = o.colony.as_mut().unwrap();
+            o.zoo.hunt_ants(c, cell);
             o.ant_rect = [c.x0, c.y0, c.w, c.h];
             o.ant_ops = if o.ant_view.len() == (c.w * c.h) as usize {
                 let view = View { cells: &o.ant_view, x0: c.x0, y0: c.y0, w: c.w, h: c.h };
@@ -1374,6 +1376,10 @@ impl App {
         }
         if let Some(v) = o.zoo.visitor() {
             return format!("skipped: the {v} is already visiting\n");
+        }
+        let need = creatures::min_ants(name);
+        if need > 0 && o.colony.as_ref().is_none_or(|c| c.ants.len() < need) {
+            return format!("skipped: the {name} needs a colony of {need} ants\n");
         }
         if !manual {
             if self.draw {

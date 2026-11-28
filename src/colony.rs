@@ -65,6 +65,9 @@ pub struct Ant {
     target: Option<(i32, i32)>,
     phase: f32,
     stuck: u32,
+    /// Running from a hunter (its path leads up and out, away from the scare point).
+    #[serde(skip)]
+    scared: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -85,6 +88,20 @@ pub struct Colony {
     mound_flip: bool,
     #[serde(skip)]
     pending: Vec<(usize, Op)>,
+    /// A hunter's request for the next tick: the ant nearest (x, y), if within r cells, is
+    /// eaten.
+    #[serde(skip)]
+    pub bite: Option<(f32, f32, f32)>,
+    /// While set, the ants flee up out of the colony and scatter on the surface away from
+    /// this point (cells).
+    #[serde(skip)]
+    pub scare: Option<(f32, f32)>,
+    /// Ants eaten since the hunter last asked ([`Colony::take_eaten`]).
+    #[serde(skip)]
+    eaten: u32,
+    /// Ants lost to hunters, not yet replaced (one comes back per 60 grains dug).
+    #[serde(default)]
+    lost: u32,
 }
 
 /// Snapshot of the colony rectangle (cells, row-major) as last read back.
@@ -169,6 +186,10 @@ impl Colony {
             max_ants,
             mound_flip: false,
             pending: Vec::new(),
+            bite: None,
+            scare: None,
+            eaten: 0,
+            lost: 0,
         };
         // Shaft: from the entrance down at a steep slant, to most of the way to the floor.
         let deep = (depth as f32 * 0.7).clamp(14.0, 120.0);
@@ -272,6 +293,7 @@ impl Colony {
             target: None,
             phase: rng.f(),
             stuck: 0,
+            scared: false,
         });
     }
 
@@ -348,6 +370,15 @@ impl Colony {
         if let Some((fx, fy, r)) = flee {
             self.ants.retain(|a| ((a.x as f32 - fx).powi(2) + (a.y as f32 - fy).powi(2)).sqrt() > r);
         }
+        // Eaten by a hunter: one ant per bite.
+        if let Some((bx, by, r)) = self.bite.take() {
+            let d = |a: &Ant| (a.x as f32 - bx).powi(2) + (a.y as f32 - by).powi(2);
+            if let Some(k) = (0..self.ants.len()).filter(|&k| d(&self.ants[k]) <= r * r).min_by(|&a, &b| d(&self.ants[a]).total_cmp(&d(&self.ants[b]))) {
+                self.ants.remove(k);
+                self.eaten += 1;
+                self.lost += 1;
+            }
+        }
         let frontier: Vec<(i32, i32)> = self
             .plan
             .iter()
@@ -397,6 +428,48 @@ impl Colony {
                 }
                 self.ants[i] = ant;
                 continue;
+            }
+            // Scared: up and out of the colony, then scatter along the surface.
+            if let Some((sx, _)) = self.scare {
+                let far = 60.0 + (i % 6) as f32 * 15.0;
+                let goal = |x: i32, y: i32| y < view.surface(x) && (x as f32 - sx).abs() > far;
+                if !goal(ant.x, ant.y) {
+                    if !ant.scared || ant.path.is_empty() {
+                        ant.scared = true;
+                        ant.path = Self::path(view, (ant.x, ant.y), goal, 25_000).unwrap_or_default();
+                    }
+                    if ant.path.is_empty() {
+                        // No way out: scurry away from it along the tunnel.
+                        let away = if (ant.x as f32) < sx { -1 } else { 1 };
+                        if let Some((x, y)) = [(away, 0), (away, -1), (0, -1), (away, 1)].iter().map(|&(dx, dy)| (ant.x + dx, ant.y + dy)).find(|&(x, y)| view.walkable(x, y)) {
+                            ant.dx = x - ant.x;
+                            ant.dy = y - ant.y;
+                            ant.x = x;
+                            ant.y = y;
+                        }
+                    }
+                    for _ in 0..3 {
+                        let Some(next) = ant.path.pop() else { break };
+                        if !view.walkable(next.0, next.1) {
+                            ant.path.clear();
+                            break;
+                        }
+                        ant.dx = next.0 - ant.x;
+                        ant.dy = next.1 - ant.y;
+                        ant.x = next.0;
+                        ant.y = next.1;
+                    }
+                } else {
+                    ant.scared = true;
+                    ant.path.clear();
+                }
+                self.ants[i] = ant;
+                continue;
+            } else if ant.scared {
+                // The danger passed: back to work.
+                ant.scared = false;
+                ant.path.clear();
+                ant.target = None;
             }
             // Run from the trunk.
             if let Some((fx, fy, r)) = flee {
@@ -566,6 +639,9 @@ impl Colony {
                         ant.path.clear();
                         self.dug.insert(c);
                         self.dug_total += 1;
+                        if self.lost > 0 && self.dug_total % 60 == 0 {
+                            self.lost -= 1;
+                        }
                     } else {
                         // Already empty: count it as dug.
                         if self.plan.contains(&c) {
@@ -584,8 +660,9 @@ impl Colony {
                 _ => {}
             }
         }
-        // The colony grows: a new ant for every 120 grains dug, up to the cap.
-        let want = (3 + (self.dug_total / 120) as usize).min(self.max_ants);
+        // The colony grows: a new ant for every 120 grains dug, up to the cap (ants lost to a
+        // hunter come back slowly).
+        let want = (3 + (self.dug_total / 120) as usize).saturating_sub(self.lost as usize).min(self.max_ants);
         if self.ants.len() < want {
             let mut rng = Rng::new(self.dug_total ^ 0x9e37_79b9);
             self.add_ant(&mut rng);
@@ -621,6 +698,21 @@ impl Colony {
                 }
             })
             .collect()
+    }
+
+    /// Ant positions (cells).
+    pub fn ant_cells(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.ants.iter().map(|a| (a.x, a.y))
+    }
+
+    /// Dug tunnel cells (open, as of the last tick).
+    pub fn tunnel_cells(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.dug.iter().copied()
+    }
+
+    /// Ants eaten by a hunter since the last call.
+    pub fn take_eaten(&mut self) -> u32 {
+        std::mem::take(&mut self.eaten)
     }
 
     /// The colony's rect in cells (x0, y0, x1, y1).
