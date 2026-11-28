@@ -24,10 +24,11 @@ pub mod elephant;
 pub mod beetle;
 pub mod ostrich;
 pub mod pug;
+pub mod sandworm;
 pub mod anteater;
 
 /// Every creature. Ids (the `rig.on` value its shader is selected by) are the index + 1.
-pub const REGISTRY: &[Spec] = &[elephant::SPEC, pug::SPEC, cat::SPEC, ostrich::SPEC, beetle::SPEC, anteater::SPEC];
+pub const REGISTRY: &[Spec] = &[elephant::SPEC, pug::SPEC, cat::SPEC, ostrich::SPEC, beetle::SPEC, anteater::SPEC, sandworm::SPEC];
 
 /// Visitors that only come to an ant colony with at least this many ants.
 const NEEDS_ANTS: &[(&str, usize)] = &[("anteater", anteater::MIN_ANTS)];
