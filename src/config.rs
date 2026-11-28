@@ -33,6 +33,11 @@ pub struct Config {
     pub max_grains: usize,
     /// Fraction of a dissolved window's cells that become grains (1 = one per cell).
     pub dissolve_density: f32,
+    /// Angle of repose (degrees) enforced by the avalanche relaxation.
+    pub repose_deg: f32,
+    /// Hard settle guarantee: after this many seconds of activity since the last event,
+    /// friction ramps up (over 5 s) until everything is at rest.
+    pub max_active_secs: f32,
     /// Optional substring of the GPU adapter name to use (empty = automatic).
     pub adapter: String,
 }
@@ -54,6 +59,8 @@ impl Default for Config {
             window_opacity: 0.85,
             max_grains: 600_000,
             dissolve_density: 0.4,
+            repose_deg: 32.0,
+            max_active_secs: 15.0,
             adapter: String::new(),
         }
     }
@@ -85,6 +92,8 @@ impl Config {
         cfg.window_opacity = cfg.window_opacity.clamp(0.0, 1.0);
         cfg.max_grains = cfg.max_grains.max(10_000);
         cfg.dissolve_density = cfg.dissolve_density.clamp(0.02, 1.0);
+        cfg.repose_deg = cfg.repose_deg.clamp(15.0, 60.0);
+        cfg.max_active_secs = cfg.max_active_secs.clamp(2.0, 600.0);
         cfg
     }
 }

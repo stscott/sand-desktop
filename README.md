@@ -18,14 +18,21 @@ misbehaves only this process dies. It never runs inside omarchy-shell.
   windows underneath.
 - The simulation runs on the GPU in WGSL compute shaders on a grid of `cell_px`-sized cells,
   using the Margolus neighbourhood (2x2 blocks, offsets cycling every pass): every block only
-  writes its own cells, so grains are never lost or duplicated. Each step is 6 passes plus a
-  wind pass; at most 60 steps/s.
-- **Desktop sand:** grains slide diagonally (probabilistically) off 2-cell drops, and loose
-  grains creep sideways over 1-cell steps, for an angle of repose around 30-34 degrees.
-  Falling streams fan out a little. Wind (saltation): exposed surface grains on the windward
-  side occasionally hop a few cells downwind (claimed with an atomic compare-exchange, so
-  still conservative), which builds asymmetric dunes: long gentle windward slopes and steeper
-  lee faces. Wind only blows for `wind_steps` steps after an event and decays to zero.
+  writes its own cells, so grains are never lost or duplicated. Each step is 6 passes, a
+  wind pass and 3 avalanche-relaxation passes; at most 60 steps/s.
+- **Desktop sand:** grains slide diagonally (probabilistically) off 2-cell drops, loose
+  grains creep sideways over 1-cell steps, and falling streams fan out a little.
+  **Avalanches:** each relaxation pass measures every column's resting pile (the contiguous
+  run from the floor up) and, where the pile is steeper than the angle of repose
+  (`repose_deg`, default 32 degrees, varied slightly per column so slopes settle rough rather
+  than as straight cones) over the next 12 columns, moves a slab of up to 24 top grains
+  down-slope onto the lower pile. That is what keeps piles fed by a pouring stream, or a
+  dissolved window, from growing into spikes: a 20-cell-wide, 700-cell-tall test column
+  collapses to about 35 degrees in 3 s and stops. Wind (saltation): exposed surface grains on
+  the windward side occasionally hop a few cells downwind, which builds asymmetric dunes. These
+  passes move grains beyond a 2x2 block and claim the landing cell with an atomic
+  compare-exchange, so they are still conservative. Wind only blows for `wind_steps` steps
+  after an event and decays to zero.
 - **Windows:** cells inside a window rect are glass tilted toward the window's nearer side
   edge (and slightly down). Grains on glass never rest: they slide sideways, slip down when
   blocked, pour off the side edges with some outward momentum, and fall onto the desktop, a
@@ -36,8 +43,9 @@ misbehaves only this process dies. It never runs inside omarchy-shell.
 - **Dissolving windows:** `sand-desktop ctl dissolve` captures the window alone with
   Hyprland's `hyprland_toplevel_export_v1` protocol (our own layer is not in the capture),
   downsamples it to grid resolution, closes the window, and releases its area as grains in
-  the window's colours, crumbling from the edges inward over ~0.45 s with a small outward
-  burst and a gust of wind. A grain's colour is part of its cell value, so it travels with the
+  the window's colours, crumbling from the edges inward over ~0.45 s, blown outward in a
+  widening cloud (up to ~35% wider than the window) with a gust of wind. A grain's colour is
+  part of its cell value, so it travels with the
   grain through every move. Windows closed any other way (app quit, the X button, a crash)
   crumble from a snapshot taken when they last lost focus (at most one per window per 2.5 s,
   only on focus-change events, never on a timer), or in the theme's background colour if there
@@ -50,7 +58,10 @@ misbehaves only this process dies. It never runs inside omarchy-shell.
 - **Idle is idle:** a movement counter (atomic in the compute pass) is read back
   asynchronously; once nothing has moved for `settle_steps` steps and the wind has died down,
   it stops dispatching and stops requesting frame callbacks, and sleeps in `poll()` until a
-  window event, ctl command, draw input or theme change.
+  window event, ctl command, draw input or theme change. **Settle guarantee:** if motion goes
+  on for more than `max_active_secs` (default 15) after the last event, friction ramps up over
+  5 s, damping every sideways move, and the field is then declared at rest, so idle is always
+  reached.
 - **Fullscreen:** when the active workspace has a fullscreen (or maximised) window the layer
   renders one transparent frame and stops completely until it ends.
 - **Theme:** palette grains are tinted from `~/.local/state/omarchy/current/theme/colors.toml`
@@ -63,7 +74,7 @@ misbehaves only this process dies. It never runs inside omarchy-shell.
 sand-desktop ctl draw on|off|toggle    # mouse carving; off by default
 sand-desktop ctl carve X1 Y1 X2 Y2     # carve a groove (logical px, first output)
 sand-desktop ctl pour X Y AMOUNT       # drop a heap of AMOUNT grains centred on X,Y
-sand-desktop ctl dissolve [ADDRESS|active]  # crumble a window into sand, then close it
+sand-desktop ctl dissolve ADDRESS|active  # crumble a window into sand, then close it (target required)
 sand-desktop ctl status                # grid, state (active/idle/hidden), grains, steps
 sand-desktop ctl quit
 sand-desktop debug-render --scenario dune|window-slide|dissolve [--frames N] [--out PREFIX]
@@ -113,7 +124,9 @@ o.bind("SUPER + ALT + D", "Toggle sand drawing", "sand-desktop ctl draw toggle")
 | `steps_per_sec` | 60 | simulation steps per second (capped at 60) |
 | `accent_strength` | 0.15 | how strongly the theme accent tints some grains |
 | `settle_steps` | 90 | motionless steps before going idle |
-| `loose` | 0.55 | fraction of grains that creep over 1-cell steps (sets the angle of repose) |
+| `loose` | 0.55 | fraction of grains that creep over 1-cell steps |
+| `repose_deg` | 32 | angle of repose enforced by the avalanche passes |
+| `max_active_secs` | 15 | after this long without a new event, friction ramps up until everything rests |
 | `wind` | 0.8 | wind strength during active phases; sign is the direction (+ blows right); 0 = off |
 | `wind_steps` | 300 | steps the wind takes to die down after the last event |
 | `max_grains` | 600000 | cap on the total number of grains |

@@ -17,6 +17,12 @@ struct Params {
     wind: f32,
     loose: f32,
     slip: f32,
+    // 0 normally; ramps to 1 when activity has gone on too long, damping every sideways move
+    // so the field is guaranteed to come to rest.
+    friction: f32,
+    slope: f32,
+    _p0: u32,
+    _p1: u32,
 };
 
 struct Win {
@@ -157,7 +163,8 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let sa = slip_dir(lx, by);
     let sb = slip_dir(rx, by);
-    let go = unit(hash(r ^ 0x27d4eb2fu)) < p.slip;
+    let ease = 1.0 - p.friction;
+    let go = unit(hash(r ^ 0x27d4eb2fu)) < p.slip * ease;
     let tilt_down = unit(hash(r ^ 0x165667b1u)) < 0.4;
     let fall = unit(hash(r ^ 0x85ebca6bu)) < 0.6;
 
@@ -214,7 +221,7 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
     // Free fall, fanning out a little so pouring streams spread into curtains instead of
     // queueing in one column.
     let roll = unit(hash(r ^ 0x4cf5ad43u));
-    var fan_a = roll < 0.25;
+    var fan_a = roll < 0.25 * ease;
     var fan_b = fan_a;
     if (da || db) && wins.n > 0u {
         let ea = edge_drift(lx, by);
@@ -246,7 +253,7 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
         b_moved = true;
     }
     // Diagonal slide off a 2-cell drop (45 deg), probabilistic so slopes come out rough.
-    let slide = unit(hash(r ^ 0x68e31da4u)) < 0.85;
+    let slide = unit(hash(r ^ 0x68e31da4u)) < 0.85 * ease;
     if da && !a_moved && slide && !packed(a) && c != 0u && d == 0u {
         d = a;
         a = 0u;
@@ -257,7 +264,7 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
         // Surface creep: step sideways onto the neighbour when the ground keeps falling away
         // one column further (a 1-cell step over 2 columns is steeper than ~27 deg).
         if cell_at(rx + dir, by + 1) == 0u && cell_at(rx + dir, by) == 0u
-            && unit(hash(r ^ 0x1b873593u)) < 0.9 {
+            && unit(hash(r ^ 0x1b873593u)) < 0.9 * ease {
             b = a;
             a = 0u;
         }

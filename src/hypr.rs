@@ -55,6 +55,15 @@ pub fn active_window() -> Option<u64> {
     v["address"].as_str().and_then(parse_addr)
 }
 
+/// Whether a window with this address still exists anywhere (any workspace).
+/// On query failure, assume it exists so we never dissolve a live window.
+pub fn window_exists(addr: u64) -> bool {
+    let Some(v) = request("j/clients").ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
+        return true;
+    };
+    v.as_array().is_none_or(|a| a.iter().any(|c| c["address"].as_str().and_then(parse_addr) == Some(addr)))
+}
+
 /// Visible window rects (relative to the monitor's non-reserved area, i.e. our layer surface,
 /// logical px) and fullscreen state per monitor name.
 pub fn query() -> std::io::Result<HashMap<String, MonState>> {

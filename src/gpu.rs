@@ -16,6 +16,8 @@ pub struct Gpu {
     render_bgl: wgpu::BindGroupLayout,
     sim_pipeline: wgpu::ComputePipeline,
     hop_pipeline: wgpu::ComputePipeline,
+    heights_pipeline: wgpu::ComputePipeline,
+    relax_pipeline: wgpu::ComputePipeline,
     prep_pipeline: wgpu::ComputePipeline,
     render_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     render_layout: wgpu::PipelineLayout,
@@ -26,6 +28,10 @@ pub struct Gpu {
 /// Each simulation step runs this many Margolus passes (offset cycle (0,0) (1,1) (1,0) (0,1))
 /// plus one wind pass (the offset cycle repeats), so a falling grain moves up to 6 cells per step.
 pub const PASSES_PER_STEP: u32 = 6;
+/// Avalanche relaxation iterations (column heights + relax) per step.
+const RELAX_ITERS: u32 = 3;
+/// Uniform slots per step: Margolus passes, the wind pass, the relax iterations.
+const SLOTS_PER_STEP: u32 = PASSES_PER_STEP + 1 + RELAX_ITERS;
 const MAX_STEPS_PER_FRAME: u32 = 2;
 const SLOT: u64 = 256;
 pub const MAX_WINS: usize = 64;
@@ -41,6 +47,9 @@ struct SimParams {
     wind: f32,
     loose: f32,
     slip: f32,
+    friction: f32,
+    slope: f32,
+    _p: [u32; 2],
 }
 
 #[repr(C)]
@@ -134,6 +143,7 @@ impl Gpu {
             entry(0, c, storage(false)),
             entry(1, c, storage(false)),
             entry(2, c, uniform(true)),
+            entry(3, c, storage(false)),
         ]);
         let prep_bgl = bgl("prep", &[
             entry(0, c, storage(true)),
@@ -183,7 +193,10 @@ impl Gpu {
             })
         };
         let sim_pipeline = compute("sim", &layout("sim", &sim_bgl), &sim_module, "step");
-        let hop_pipeline = compute("hop", &layout("hop", &hop_bgl), &hop_module, "hop");
+        let hop_layout = layout("hop", &hop_bgl);
+        let hop_pipeline = compute("hop", &hop_layout, &hop_module, "hop");
+        let heights_pipeline = compute("heights", &hop_layout, &hop_module, "heights_pass");
+        let relax_pipeline = compute("relax", &hop_layout, &hop_module, "relax");
         let prep_pipeline = compute("prep", &layout("prep", &prep_bgl), &prep_module, "prep");
         let render_layout = layout("render", &render_bgl);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -203,6 +216,8 @@ impl Gpu {
             render_bgl,
             sim_pipeline,
             hop_pipeline,
+            heights_pipeline,
+            relax_pipeline,
             prep_pipeline,
             render_pipeline: None,
             render_layout,
@@ -307,6 +322,7 @@ pub struct Sim {
     sim_params: wgpu::Buffer,
     render_params: wgpu::Buffer,
     wins: wgpu::Buffer,
+    heights: wgpu::Buffer,
     sim_bg: wgpu::BindGroup,
     hop_bg: wgpu::BindGroup,
     prep_bg: wgpu::BindGroup,
@@ -326,6 +342,10 @@ pub struct StepParams {
     pub wind: f32,
     pub loose: f32,
     pub slip: f32,
+    /// 0..1; damps all sideways motion (settle guarantee).
+    pub friction: f32,
+    /// tan(angle of repose) for the avalanche relaxation.
+    pub slope: f32,
 }
 
 impl Sim {
@@ -339,7 +359,8 @@ impl Sim {
         let grid = buf("grid", size, B::STORAGE | B::COPY_DST | B::COPY_SRC);
         gpu.queue.write_buffer(&grid, 0, bytemuck::cast_slice(cells));
         let counter = buf("moved", 4, B::STORAGE | B::COPY_DST | B::COPY_SRC);
-        let sim_params = buf("sim params", SLOT * (MAX_STEPS_PER_FRAME * (PASSES_PER_STEP + 1)) as u64, B::UNIFORM | B::COPY_DST);
+        let sim_params = buf("sim params", SLOT * (MAX_STEPS_PER_FRAME * SLOTS_PER_STEP) as u64, B::UNIFORM | B::COPY_DST);
+        let heights = buf("heights", (gw * 4) as u64, B::STORAGE | B::COPY_SRC);
         let render_params = buf("render params", std::mem::size_of::<RenderParams>() as u64, B::UNIFORM | B::COPY_DST);
         let prep_params = buf("prep params", 16, B::UNIFORM | B::COPY_DST);
         gpu.queue.write_buffer(&prep_params, 0, bytemuck::cast_slice(&[gw, gh, 0u32, 0u32]));
@@ -375,6 +396,7 @@ impl Sim {
             e(0, grid.as_entire_binding()),
             e(1, counter.as_entire_binding()),
             e(2, step_binding),
+            e(3, heights.as_entire_binding()),
         ]);
         let prep_bg = bg("prep", &gpu.prep_bgl, &[
             e(0, grid.as_entire_binding()),
@@ -398,6 +420,7 @@ impl Sim {
             sim_params,
             render_params,
             wins,
+            heights,
             sim_bg,
             hop_bg,
             prep_bg,
@@ -450,6 +473,24 @@ impl Sim {
         self.grid_rb.take(|b| bytemuck::cast_slice::<u8, u32>(b).to_vec()).expect("grid readback")
     }
 
+    /// Blocking readback of the per-column pile heights (headless debug rendering only).
+    pub fn read_heights_blocking(&self, gpu: &Gpu) -> Vec<u32> {
+        let size = (self.gw * 4) as u64;
+        let rb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("heights rb"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&self.heights, 0, &rb, 0, size);
+        gpu.queue.submit([enc.finish()]);
+        rb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let v = bytemuck::cast_slice::<u8, u32>(&rb.slice(..).get_mapped_range().unwrap()).to_vec();
+        v
+    }
+
     /// Encode `steps` sim steps, the movement-counter readback copy, an optional grid
     /// readback copy, the shading prep and the render pass, and submit. The caller presents.
     pub fn frame(
@@ -464,7 +505,7 @@ impl Sim {
         let steps = steps.min(MAX_STEPS_PER_FRAME);
         const OFFS: [(u32, u32); 4] = [(0, 0), (1, 1), (1, 0), (0, 1)];
         self.step += steps as u64;
-        let slots = steps * (PASSES_PER_STEP + 1);
+        let slots = steps * SLOTS_PER_STEP;
         for i in 0..slots {
             self.pass += 1;
             let s = self.pass;
@@ -478,6 +519,9 @@ impl Sim {
                 wind: sp.wind,
                 loose: sp.loose,
                 slip: sp.slip,
+                friction: sp.friction,
+                slope: sp.slope,
+                _p: [0; 2],
             };
             gpu.queue.write_buffer(&self.sim_params, i as u64 * SLOT, bytemuck::bytes_of(&p));
         }
@@ -494,15 +538,23 @@ impl Sim {
             for st in 0..steps {
                 pass.set_pipeline(&gpu.sim_pipeline);
                 for k in 0..PASSES_PER_STEP {
-                    let slot = st * (PASSES_PER_STEP + 1) + k;
+                    let slot = st * SLOTS_PER_STEP + k;
                     pass.set_bind_group(0, &self.sim_bg, &[(slot as u64 * SLOT) as u32]);
                     pass.dispatch_workgroups(bw, bh, 1);
                 }
                 if sp.wind != 0.0 {
-                    let slot = st * (PASSES_PER_STEP + 1) + PASSES_PER_STEP;
+                    let slot = st * SLOTS_PER_STEP + PASSES_PER_STEP;
                     pass.set_pipeline(&gpu.hop_pipeline);
                     pass.set_bind_group(0, &self.hop_bg, &[(slot as u64 * SLOT) as u32]);
                     pass.dispatch_workgroups(self.gw.div_ceil(8), self.gh.div_ceil(8), 1);
+                }
+                for k in 0..RELAX_ITERS {
+                    let off = ((st * SLOTS_PER_STEP + PASSES_PER_STEP + 1 + k) as u64 * SLOT) as u32;
+                    pass.set_bind_group(0, &self.hop_bg, &[off]);
+                    pass.set_pipeline(&gpu.heights_pipeline);
+                    pass.dispatch_workgroups(self.gw.div_ceil(64), 1, 1);
+                    pass.set_pipeline(&gpu.relax_pipeline);
+                    pass.dispatch_workgroups(self.gw.div_ceil(64), 1, 1);
                 }
             }
             drop(pass);

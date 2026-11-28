@@ -88,7 +88,7 @@ impl Rig {
             left -= n;
             let wind = self.cfg.wind * self.wind_left as f32 / self.cfg.wind_steps.max(1) as f32;
             self.wind_left = self.wind_left.saturating_sub(n);
-            let sp = StepParams { wind, loose: self.cfg.loose, slip: self.cfg.window_slip };
+            let sp = StepParams { wind, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
             self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, n, &sp, false);
             let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
             if let Some(m) = self.sim.counter_rb.take(|b| u32::from_ne_bytes(b[..4].try_into().unwrap())) {
@@ -112,7 +112,7 @@ impl Rig {
     /// Render the current state and write it composited over a fake desktop.
     fn snapshot(&mut self, path: &str) {
         self.run(0);
-        let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip };
+        let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
         self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, 0, &sp, false);
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         enc.copy_texture_to_buffer(
@@ -160,6 +160,31 @@ impl Rig {
     }
 }
 
+/// Steepest resting slope (degrees) measured over 8..24 columns, plus the 99th percentile,
+/// from the contiguous-from-the-floor column heights.
+fn slope_report(rig: &mut Rig) -> String {
+    let data = rig.sim.read_grid_blocking(&rig.gpu);
+    let (w, h) = (rig.sim.gw as usize, rig.sim.gh as usize);
+    let heights: Vec<f32> = (0..w)
+        .map(|x| (0..h).rev().take_while(|&y| data[y * w + x] != 0).count() as f32)
+        .collect();
+    let mut angles = Vec::new();
+    for x in 0..w {
+        let mut a: f32 = 0.0;
+        for k in 8..=24 {
+            for xx in [x.checked_sub(k), (x + k < w).then_some(x + k)].into_iter().flatten() {
+                a = a.max(((heights[x] - heights[xx]) / k as f32).atan().to_degrees());
+            }
+        }
+        angles.push(a);
+    }
+    let (xmax, max) = angles.iter().cloned().enumerate().fold((0, 0.0), |m, (i, a)| if a > m.1 { (i, a) } else { m });
+    let around: Vec<f32> = heights[xmax.saturating_sub(12)..(xmax + 13).min(w)].to_vec();
+    angles.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p99 = angles[angles.len() * 99 / 100];
+    format!("slope: max {max:.1} deg at column {xmax} (heights around: {around:?}), p99 {p99:.1} deg")
+}
+
 /// A colourful synthetic window image (colour bars over a gradient) at cell resolution.
 fn test_image(cw: i32, ch: i32) -> Vec<u32> {
     let bars = [0xE04040u32, 0xE0A030, 0xE0E040, 0x40C060, 0x4090E0, 0x8050D0, 0xF0F0F0];
@@ -205,6 +230,7 @@ pub fn main(args: &[String]) -> i32 {
             let tail = rig.run(90);
             eprintln!("last 90 steps moved {tail} (0 = settled)");
             rig.snapshot(&p("settled"));
+            eprintln!("{}", slope_report(&mut rig));
         }
         "window-slide" => {
             rig.run(if o.frames > 0 { o.frames } else { 900 });
@@ -226,6 +252,7 @@ pub fn main(args: &[String]) -> i32 {
             let tail = rig.run(90);
             eprintln!("last 90 steps moved {tail} (0 = settled)");
             rig.snapshot(&p("settled"));
+            eprintln!("{}", slope_report(&mut rig));
             let before = rig.sim.read_grid_blocking(&rig.gpu);
             rig.run(10);
             let after = rig.sim.read_grid_blocking(&rig.gpu);
@@ -272,6 +299,56 @@ pub fn main(args: &[String]) -> i32 {
             rig.run(1500);
             let tail = rig.run(90);
             eprintln!("last 90 steps moved {tail} (0 = settled)");
+            rig.snapshot(&p("settled"));
+            eprintln!("{}", slope_report(&mut rig));
+        }
+        "stream" => {
+            // A sustained pour onto a window: streams pour off both side edges onto the dune.
+            rig.run(if o.frames > 0 { o.frames } else { 600 });
+            rig.set_windows(&[[1200, 500, 2600, 1400]]);
+            for round in 0..8 {
+                rig.edit(|g| {
+                    g.pour(1900.0 / c as f32, 350.0 / c as f32, 15_000, &mut rng);
+                });
+                rig.gust();
+                rig.run(40);
+                if round == 4 {
+                    rig.snapshot(&p("pouring"));
+                }
+            }
+            let mut active = 0;
+            for k in 0..20 {
+                let m = rig.run(60);
+                if m == 0 {
+                    break;
+                }
+                active = k + 1;
+            }
+            eprintln!("came to rest within {} s after the last pour (60 steps/s)", active);
+            rig.snapshot(&p("settled"));
+            eprintln!("{}", slope_report(&mut rig));
+        }
+        "spike" => {
+            // A tall 20-cell-wide column of sand on the floor must avalanche out to the
+            // angle of repose.
+            rig.edit(|g| {
+                let x0 = g.w / 2 - 10;
+                for y in g.h / 3..g.h {
+                    for x in x0..x0 + 20 {
+                        let i = (y * g.w + x) as usize;
+                        if g.data[i] == 0 {
+                            g.data[i] = rng.grain();
+                        }
+                    }
+                }
+            });
+            rig.wind_left = 0;
+            for k in 0..10 {
+                let m = rig.run(60);
+                eprintln!("second {k}: moved {m}; {}", slope_report(&mut rig));
+                let hs = rig.sim.read_heights_blocking(&rig.gpu);
+                eprintln!("  gpu heights 950..970: {:?}", &hs[950..970]);
+            }
             rig.snapshot(&p("settled"));
         }
         s => {

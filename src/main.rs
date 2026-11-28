@@ -79,6 +79,8 @@ struct Out {
     idle_steps: u32,
     /// Steps of wind left; decays to zero so the field can settle.
     wind_left: u32,
+    /// Last event that set things in motion (for the settle guarantee).
+    last_event: Instant,
     edits: Vec<Edit>,
     frame_pending: bool,
     /// Something changed that needs a redraw even without a sim step.
@@ -282,6 +284,7 @@ impl App {
     fn gust(&mut self, i: usize) {
         let o = &mut self.outs[i];
         o.wind_left = self.cfg.wind_steps;
+        o.last_event = Instant::now();
         o.running = true;
         o.idle_steps = 0;
         self.wake(i);
@@ -293,6 +296,8 @@ impl App {
         let sps = self.cfg.steps_per_sec as f32;
         let (wind_cfg, wind_steps) = (self.cfg.wind, self.cfg.wind_steps.max(1));
         let (loose, slip) = (self.cfg.loose, self.cfg.window_slip);
+        let slope = self.cfg.repose_deg.to_radians().tan();
+        let max_active = self.cfg.max_active_secs;
         let o = &mut self.outs[i];
         o.frame_pending = false;
         let Some(sim) = o.sim.as_mut() else { return };
@@ -300,6 +305,15 @@ impl App {
         let dt = now.duration_since(o.last_tick).as_secs_f32().min(0.1);
         o.last_tick = now;
         let editing = !o.edits.is_empty() || sim.grid_rb.in_flight;
+        // Settle guarantee: once activity has outlasted max_active_secs since the last event,
+        // friction ramps from 0 to 1 over 5 s, damping all sideways motion; at 1 the field is
+        // declared at rest.
+        let friction = ((o.last_event.elapsed().as_secs_f32() - max_active) / 5.0).clamp(0.0, 1.0);
+        if friction >= 1.0 && !editing && (o.running || o.wind_left > 0) {
+            o.running = false;
+            o.wind_left = 0;
+            eprintln!("sand-desktop: {} forced to rest after {:.0} s of activity", o.name, max_active + 5.0);
+        }
         let mut steps = 0;
         if o.fullscreen {
             o.acc = 0.0;
@@ -332,7 +346,7 @@ impl App {
         let wind = wind_cfg * o.wind_left as f32 / wind_steps as f32;
         o.wind_left = o.wind_left.saturating_sub(steps);
         let gpu = self.gpu.as_mut().unwrap();
-        sim.frame(gpu, &tex.texture, o.format, steps, &StepParams { wind, loose, slip }, want_rb);
+        sim.frame(gpu, &tex.texture, o.format, steps, &StepParams { wind, loose, slip, friction, slope }, want_rb);
         o.dirty = false;
         // Frame callbacks only while something is moving; settled or fullscreen = no callbacks.
         if keep_going {
@@ -545,8 +559,11 @@ impl App {
                 "ok\n".into()
             }
             ["dissolve", rest @ ..] => {
+                // The target must be explicit: an empty argument (e.g. an unset shell
+                // variable) must never fall back to closing whatever window has focus.
                 let addr = match rest.first().copied() {
-                    None | Some("active") => hypr::active_window(),
+                    None => return "error: dissolve needs a window address or 'active'\n".into(),
+                    Some("active") => hypr::active_window(),
                     Some(a) => hypr::parse_addr(a),
                 };
                 let Some(addr) = addr else { return "error: no such window\n".into() };
@@ -604,7 +621,7 @@ impl App {
                 self.exit = true;
                 "bye\n".into()
             }
-            _ => "error: commands: draw on|off|toggle, carve x1 y1 x2 y2, pour x y amount, dissolve [address|active], status, quit\n".into(),
+            _ => "error: commands: draw on|off|toggle, carve x1 y1 x2 y2, pour x y amount, dissolve <address|active>, status, quit\n".into(),
         }
     }
 
@@ -615,9 +632,10 @@ impl App {
                 match ev.as_str() {
                     "closewindow" => {
                         if let Some(a) = addr {
-                            if !self.dissolving.remove(&a) {
+                            if !self.dissolving.remove(&a) && !hypr::window_exists(a) {
                                 // Closed some other way: crumble from the focus-out snapshot,
-                                // or flat theme colour without one.
+                                // or flat theme colour without one. Hyprland also emits
+                                // closewindow for live windows (seen with Herdr), hence the check.
                                 let img = self.cache.remove(&a).map(|(_, im)| im);
                                 self.start_dissolve(a, img);
                             }
@@ -806,6 +824,7 @@ impl OutputHandler for App {
             running: true,
             idle_steps: 0,
             wind_left: 0,
+            last_event: Instant::now(),
             edits: Vec::new(),
             frame_pending: false,
             dirty: true,

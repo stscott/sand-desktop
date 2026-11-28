@@ -1,7 +1,14 @@
-// Wind saltation: exposed surface grains on the windward side occasionally hop a few cells
-// downwind and land as airborne grains. One invocation per cell; a hop claims its landing
-// cell with compare-exchange (only an empty cell can be claimed) and only then clears its own
-// cell, which no other invocation writes while it holds a grain. Grains are conserved.
+// Surface passes that move grains beyond a 2x2 block, made conservative with atomics: a move
+// claims its landing cell with compare-exchange (only an empty cell can be claimed) and only
+// then clears its own cell, which no other invocation writes while it holds a grain.
+//
+// - hop: wind saltation. Exposed surface grains on the windward side occasionally hop a few
+//   cells downwind and land as airborne grains.
+// - heights + relax: avalanche relaxation. `heights` measures each column's resting pile
+//   (the contiguous run of grains from the floor up; airborne grains don't count). `relax`
+//   moves a column's top grain onto its lower neighbour when the pile is steeper than the
+//   angle of repose over the next few columns, so a pile fed by a stream spreads out to
+//   ~30-34 degrees instead of growing into a spike.
 
 struct Params {
     w: u32,
@@ -11,12 +18,17 @@ struct Params {
     seed: u32,
     wind: f32,
     loose: f32,
-    _p: u32,
+    slip: f32,
+    friction: f32,
+    slope: f32,
+    _p0: u32,
+    _p1: u32,
 };
 
 @group(0) @binding(0) var<storage, read_write> grid: array<atomic<u32>>;
 @group(0) @binding(1) var<storage, read_write> moved: atomic<u32>;
 @group(0) @binding(2) var<uniform> p: Params;
+@group(0) @binding(3) var<storage, read_write> heights: array<u32>;
 
 fn hash(x: u32) -> u32 {
     var v = x;
@@ -47,6 +59,15 @@ fn load(x: i32, y: i32) -> u32 {
     return atomicLoad(&grid[i]);
 }
 
+fn try_move(i: i32, j: i32, v: u32) -> bool {
+    if atomicCompareExchangeWeak(&grid[j], 0u, v).exchanged {
+        atomicStore(&grid[i], 0u);
+        atomicAdd(&moved, 1u);
+        return true;
+    }
+    return false;
+}
+
 @compute @workgroup_size(8, 8)
 fn hop(@builtin(global_invocation_id) id: vec3<u32>) {
     let x = i32(id.x);
@@ -57,7 +78,7 @@ fn hop(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let r = hash(id.x * 2654435761u ^ id.y * 40503u ^ p.seed ^ 0x9e3779b9u);
     // Cheap rejection first: only a small fraction of cells even try.
-    if unit(r) >= abs(p.wind) * 0.03 {
+    if unit(r) >= abs(p.wind) * 0.03 * (1.0 - p.friction) {
         return;
     }
     let v = atomicLoad(&grid[i]);
@@ -70,18 +91,118 @@ fn hop(@builtin(global_invocation_id) id: vec3<u32>) {
     if load(x, y - 1) != 0u || load(x, y + 1) == 0u || load(x - dir, y) != 0u {
         return;
     }
-    // Sheltered if the ground a few cells upwind stands higher (in the lee of a crest).
     if load(x - 3 * dir, y - 1) != 0u || load(x - 5 * dir, y - 2) != 0u {
         return;
     }
     let len = 2 + i32((r >> 4u) % 4u);
     let lift = 1 + i32((r >> 9u) % 2u);
     let j = idx(x + dir * len, y - lift);
-    if j < 0 {
+    if j >= 0 {
+        try_move(i, j, v);
+    }
+}
+
+@compute @workgroup_size(64)
+fn heights_pass(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= p.w {
         return;
     }
-    if atomicCompareExchangeWeak(&grid[j], 0u, v).exchanged {
-        atomicStore(&grid[i], 0u);
-        atomicAdd(&moved, 1u);
+    var n = 0u;
+    var y = i32(p.h) - 1;
+    while y >= 0 && atomicLoad(&grid[y * i32(p.w) + i32(id.x)]) != 0u {
+        n += 1u;
+        y -= 1;
+    }
+    heights[id.x] = n;
+}
+
+fn col_h(x: i32) -> f32 {
+    if x < 0 || x >= i32(p.w) {
+        return 1e9; // screen edges act as walls
+    }
+    return f32(heights[x]);
+}
+
+const REACH: i32 = 12;
+
+// Fixed per-column variation of the angle of repose (smooth undulation plus a little grain
+// noise), so slopes settle rough and uneven instead of as straight-sided cones. It depends on
+// the column only, so the field still comes to rest.
+fn column_slope(x: i32) -> f32 {
+    let fx = f32(x) / 37.0;
+    let i = u32(floor(fx));
+    let t = fract(fx);
+    let s = t * t * (3.0 - 2.0 * t);
+    let wave = mix(unit(hash(i * 0x9e3779b9u)), unit(hash((i + 1u) * 0x9e3779b9u)), s);
+    let grain = unit(hash(u32(x) * 0x85ebca6bu ^ 0xc2b2ae35u));
+    return p.slope * (0.8 + 0.3 * wave + 0.08 * grain);
+}
+
+@compute @workgroup_size(64)
+fn relax(@builtin(global_invocation_id) id: vec3<u32>) {
+    let x = i32(id.x);
+    if x >= i32(p.w) {
+        return;
+    }
+    let h = f32(heights[x]);
+    if h < 1.0 {
+        return;
+    }
+    let r = hash(id.x * 0x27d4eb2fu ^ p.seed ^ 0x51ed270bu);
+    if unit(r) >= 0.7 * (1.0 - p.friction) {
+        return;
+    }
+    // Excess over the angle of repose, looking up to REACH columns each way along ground that
+    // keeps falling away (no tunnelling through a ridge). The grain avalanches to the column
+    // where the excess is largest.
+    let slope = column_slope(x);
+    var best = 0.0;
+    var dir = 0;
+    var reach = 0;
+    for (var s = -1; s <= 1; s += 2) {
+        for (var k = 1; k <= REACH; k++) {
+            let hk = col_h(x + s * k);
+            if hk > h - 1.0 {
+                break; // ground at our level or higher: stop looking this way
+            }
+            let excess = h - hk - f32(k) * slope;
+            if excess > best + select(0.0, 0.01, dir != 0) {
+                best = excess;
+                dir = s;
+                reach = k;
+            }
+        }
+    }
+    if dir == 0 || best <= 1.0 {
+        return;
+    }
+    // Slump: move the top n grains of this column onto that column's pile (the first free
+    // cell above its resting surface, always below the grain's own row, so every move goes
+    // downhill). A slab rather than one grain, travelling several columns, lets a tall spike
+    // collapse in a few steps instead of eroding grain by grain; landing on the pile rather
+    // than in the air keeps falling grains on a busy flank from blocking it.
+    let xl = x + dir * reach;
+    let n = i32(clamp(best * 0.5, 1.0, 24.0));
+    let top = i32(p.h) - i32(h);
+    var land = i32(p.h) - i32(col_h(xl)) - 1;
+    for (var t = 0; t < n; t++) {
+        let y = top + t;
+        let i = idx(x, y);
+        let v = atomicLoad(&grid[i]);
+        if v < 2u || v >= 0x80000000u {
+            break; // empty (already moved) or a packed groove wall
+        }
+        var placed = false;
+        while land > y {
+            let j = idx(xl, land);
+            land -= 1;
+            if j >= 0 && try_move(i, j, v) {
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            break;
+        }
     }
 }

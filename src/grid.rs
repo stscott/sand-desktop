@@ -170,16 +170,19 @@ impl Grid {
         placed
     }
 
-    /// Insert dissolved window grains (cell coords, value), each nudged outward from `centre`
-    /// by up to `burst` cells. Occupied targets take the nearest free cell close by.
+    /// Insert dissolved window grains (cell coords, value), blown outward from `centre`: each
+    /// moves away by up to `burst` cells plus a share of its distance from the centre (so the
+    /// cloud widens by up to ~35%), with some lift and sideways scatter. Occupied targets take
+    /// the nearest free cell close by.
     pub fn insert(&mut self, grains: &[(i32, i32, u32)], centre: (f32, f32), burst: f32, rng: &mut Rng) -> usize {
         let mut placed = 0;
         for &(x, y, v) in grains {
             let (dx, dy) = (x as f32 - centre.0, y as f32 - centre.1);
             let len = (dx * dx + dy * dy).sqrt().max(1.0);
-            let push = burst * rng.f();
-            let tx = (x as f32 + dx / len * push).round() as i32;
-            let ty = (y as f32 + dy / len * push - rng.f() * burst * 0.5).round() as i32;
+            let push = (burst + 0.35 * len) * (0.2 + 0.8 * rng.f());
+            let scatter = (rng.f() - 0.5) * burst * 2.0;
+            let tx = (x as f32 + dx / len * push + scatter).round() as i32;
+            let ty = (y as f32 + dy / len * push * 0.6 - rng.f() * (burst + 0.1 * len)).round() as i32;
             if self.place_near(tx, ty, v, 3) {
                 placed += 1;
             }
