@@ -86,6 +86,8 @@ const GATHER_R: f32 = 20.0;
 const NCOL: usize = 48;
 /// Radius of a poop rolled into the core of a ball (px at scale 1).
 const POOP_R: f32 = 24.0;
+/// Most grains it digs to get a buried poop out (a few scoops, not a quarry).
+const DIG_MAX: u32 = 360;
 
 /// The poop it came for (a copy of the world object).
 struct Target {
@@ -202,6 +204,12 @@ pub struct Beetle {
     /// it away (remove it), or dropped it (leave it where it lies).
     target: Option<Target>,
     seen: bool,
+    /// Suck budget (grains/s rates accumulate here, so the take doesn't depend on the frame
+    /// rate) and grains dug out so far.
+    suck_acc: f32,
+    dug: u32,
+    /// Sand surface just behind it (where dug sand lands), px.
+    spoil_y: f32,
     spotted: bool,
     poop_gone: Option<u32>,
     poop_left: Option<(u32, f32)>,
@@ -291,6 +299,9 @@ impl Beetle {
             hit: [0.0; 4],
             target: None,
             seen: false,
+            suck_acc: 0.0,
+            dug: 0,
+            spoil_y: 0.0,
             spotted: false,
             poop_gone: None,
             poop_left: None,
@@ -567,6 +578,14 @@ impl Beetle {
         Some(Suck { x: x / env.cell, y: (gy + 2.0 * env.cell) / env.cell, r: (b.r * 0.35).max(7.0 * self.s) / env.cell, max })
     }
 
+    /// Grains it may take this frame at `rate` grains/s (independent of the frame rate).
+    fn budget(&mut self, rate: f32, dt: f32) -> u32 {
+        self.suck_acc = (self.suck_acc + rate * dt).min(rate * 0.1 + 1.0);
+        let n = self.suck_acc.floor();
+        self.suck_acc -= n;
+        n as u32
+    }
+
     fn new_ball(&mut self, env: &Env) {
         let s = self.s;
         // Round the poop it came for, or a plain clump in front.
@@ -639,9 +658,21 @@ impl Creature for Beetle {
                 self.phase += dt * 3.0;
                 let t = self.target.as_ref().map_or([self.c[0], 0.0], |t| [t.x, t.y]);
                 let g = Self::ground(env, t[0]);
-                if (t[1] - g > 3.0 * s || self.state_t < 1.4) && self.state_t < 4.0 {
-                    let x = t[0] + (rng.f() - 0.5) * 16.0 * s;
-                    suck = Some(Suck { x: x / env.cell, y: (g + 2.0 * env.cell) / env.cell, r: 9.0 * s / env.cell, max: 7 });
+                let exposed = t[1] - g <= 3.0 * s && self.state_t > 1.2;
+                self.spoil_y = Self::ground(env, self.c[0] - self.f * 60.0 * s);
+                if !exposed && self.dug < DIG_MAX && self.state_t < 3.0 {
+                    // One scoop per rake: when a front foot sweeps back down (the leg animation
+                    // in `legs`: sin(t * 17 + i * 1.5) crossing zero downward), at its tip,
+                    // kept to the hole over the poop.
+                    for i in [0usize, 3] {
+                        let ph = i as f32 * 1.5;
+                        let (k0, k1) = (((self.t - dt) * 17.0 + ph).sin(), (self.t * 17.0 + ph).sin());
+                        if k0 > 0.0 && k1 <= 0.0 {
+                            let x = t[0] + (self.feet[i][0] - t[0]).clamp(-10.0 * s, 10.0 * s);
+                            let gy = Self::ground(env, x);
+                            suck = Some(Suck { x: x / env.cell, y: (gy + 2.0 * env.cell) / env.cell, r: 8.0 * s / env.cell, max: 22 });
+                        }
+                    }
                 } else if self.state_t > 0.4 {
                     // Found it! A happy wiggle, then shape the ball round it.
                     self.squash = 1.15;
@@ -667,7 +698,8 @@ impl Creature for Beetle {
                 if clump && self.state_t > 0.3 && self.state_t < 2.1 {
                     let b = self.ball.as_ref().unwrap();
                     let x = b.x + self.dir * (b.r + 6.0 * s) * (self.t * 7.0).sin();
-                    suck = Some(Suck { x: x / env.cell, y: (Self::ground(env, x) + env.cell) / env.cell, r: 6.0 * s / env.cell, max: 8 });
+                    let max = self.budget(480.0, dt);
+                    suck = Some(Suck { x: x / env.cell, y: (Self::ground(env, x) + env.cell) / env.cell, r: 6.0 * s / env.cell, max });
                     if (self.state_t * 6.0).fract() < dt * 6.0 {
                         self.dust([x, Self::ground(env, x)], 2, 0.8, rng);
                     }
@@ -740,7 +772,9 @@ impl Creature for Beetle {
                 } else if effort > 0.5 {
                     want_mode = 1.0;
                 }
-                suck = self.ball_suck(env, if strain { 0 } else { 14 }).filter(|q| q.max > 0);
+                let rate = if strain { 0.0 } else { 840.0 };
+                let max = self.budget(rate, dt);
+                suck = self.ball_suck(env, max).filter(|q| q.max > 0);
                 if strain && self.state_t > 1.9 {
                     self.set(State::Heave);
                 } else if heave && self.state_t > 1.2 {
@@ -934,11 +968,20 @@ impl Creature for Beetle {
             return;
         }
         if self.state == State::Dig {
-            // Flicked back over its shoulders; they land behind it.
-            for g in grains {
-                let pos = [(g[0] as f32 + 0.5) * self.cell, (g[1] as f32 + 0.5) * self.cell];
-                let vel = [-self.f * (60.0 + rng.f() * 140.0) * self.s, -(160.0 + rng.f() * 140.0) * self.s];
-                self.flyers.throw(pos, vel, g[2] & !PACKED, 2.6 * self.s.max(0.7));
+            // Flicked back in short low arcs, landing just behind its own body (within a body
+            // length), spread out so the avalanche smooths them in.
+            self.dug += grains.len() as u32;
+            let s = self.s;
+            let g = 1000.0 * s;
+            for gr in grains {
+                let pos = [(gr[0] as f32 + 0.5) * self.cell, (gr[1] as f32 + 0.5) * self.cell];
+                let vy = -(110.0 + rng.f() * 90.0) * s;
+                let land = self.c[0] - self.f * (38.0 + rng.f() * 50.0) * s;
+                // Time to come down to the surface there (it may be lower, downhill).
+                let dy = (self.spoil_y - pos[1]).max(-0.4 * vy * vy / g);
+                let t = (-vy + (vy * vy + 2.0 * g * dy).max(0.0).sqrt()) / g;
+                let vx = (land - pos[0]) / t.max(0.05);
+                self.flyers.throw(pos, [vx, vy], gr[2] & !PACKED, 2.6 * s.max(0.7));
             }
             return;
         }
