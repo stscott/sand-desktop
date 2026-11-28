@@ -1,20 +1,17 @@
-//! CPU-side grid edits. The GPU owns the live grid; for rare edits (window rects changed,
-//! carving) the grid is read back, edited here race-free, and uploaded again.
-//! Cell values: 0 = empty, 1 = wall (window), >= 2 = a grain (low 31 bits are its colour seed).
-//! Bit 31 marks a grain packed by carving: like pressed damp sand it holds a groove's shape
-//! while it has sideways support.
+//! CPU-side grid edits. The GPU owns the live grid; for rare edits (carving, pouring,
+//! dissolving a window) the grid is read back, edited here race-free, and uploaded again.
+//!
+//! Cell values: 0 = empty. A grain always has `OCC` set, so every grain is >= 2.
+//! - `PAL` set: palette grain; the low 24 bits are a colour seed, tinted from the theme.
+//! - `PAL` clear: the low 24 bits are the grain's own RGB (e.g. from a dissolved window).
+//! - `PACKED`: pressed groove wall (holds shape while it has sideways support).
+//!
+//! The colour travels with the value through every move, so it needs no separate channel.
 
 pub const EMPTY: u32 = 0;
-pub const WALL: u32 = 1;
+pub const OCC: u32 = 1 << 29;
+pub const PAL: u32 = 1 << 30;
 pub const PACKED: u32 = 1 << 31;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CellRect {
-    pub x0: i32,
-    pub y0: i32,
-    pub x1: i32,
-    pub y1: i32,
-}
 
 pub struct Rng(u64);
 
@@ -32,7 +29,7 @@ impl Rng {
         (self.next() >> 8) as f32 / (1u32 << 24) as f32
     }
     pub fn grain(&mut self) -> u32 {
-        2 + self.next() % 0x7FFF_FFF0
+        OCC | PAL | (self.next() & 0xFF_FFFF)
     }
 }
 
@@ -49,9 +46,8 @@ impl Grid {
     }
     #[inline]
     pub fn get(&self, x: i32, y: i32) -> u32 {
-        self.idx(x, y).map_or(WALL, |i| self.data[i])
+        self.idx(x, y).map_or(OCC, |i| self.data[i])
     }
-    #[inline]
     fn set(&mut self, x: i32, y: i32, v: u32) {
         if let Some(i) = self.idx(x, y) {
             self.data[i] = v;
@@ -68,185 +64,169 @@ impl Grid {
     }
 
     pub fn grains(&self) -> usize {
-        self.data.iter().filter(|&&v| v >= 2).count()
+        self.data.iter().filter(|&&v| v != EMPTY).count()
     }
 
-    /// A rolling dune along the bottom plus a light dusting that will fall. Window rects are
-    /// walls from the start; the dune fills each column up to the first wall.
-    pub fn initial(w: i32, h: i32, density: f32, rects: &[CellRect], rng: &mut Rng) -> Grid {
+    /// Asymmetric dunes from summed crests (long gentle windward slope, steep lee face toward
+    /// the wind direction `wind_dir`), plus fine noise and a light dusting that will fall.
+    pub fn initial(w: i32, h: i32, density: f32, wind_dir: f32, rng: &mut Rng) -> Grid {
         let mut g = Grid { w, h, data: vec![EMPTY; (w * h) as usize] };
-        for r in rects {
-            for y in r.y0.max(0)..r.y1.min(h) {
-                for x in r.x0.max(0)..r.x1.min(w) {
-                    g.data[(y * w + x) as usize] = WALL;
-                }
+        let total = density * (w * h) as f32;
+        let avg = total * 0.9 / w as f32;
+        let mut prof = vec![avg * 0.25; w as usize];
+        let crests = 5 + (rng.next() % 3) as i32;
+        for k in 0..crests {
+            let c = (k as f32 + 0.2 + rng.f() * 0.6) / crests as f32 * w as f32;
+            let hgt = avg * (0.9 + rng.f() * 1.3);
+            let windward = hgt * (3.5 + rng.f() * 2.5); // ~10-16 deg
+            let lee = hgt * 1.6; // ~32 deg
+            for x in 0..w {
+                // Distance measured along the wind: upwind of the crest is windward.
+                let dx = (x as f32 - c) * wind_dir.signum();
+                let y = if dx <= 0.0 {
+                    let t = (1.0 + dx / windward).max(0.0);
+                    hgt * t * t * (3.0 - 2.0 * t) // eased
+                } else {
+                    let t = (1.0 - dx / lee).max(0.0);
+                    hgt * t.powf(0.8)
+                };
+                prof[x as usize] = prof[x as usize].max(avg * 0.25 + y);
             }
         }
-        let total = density * (w * h) as f32;
-        let avg = total * 0.88 / w as f32;
-        let tau = std::f32::consts::TAU;
-        let (p1, p2, p3) = (rng.f() * tau, rng.f() * tau, rng.f() * tau);
+        // Fine ripples from two octaves of value noise.
+        let noise = |rng: &mut Rng, period: usize, amp: f32| -> Vec<f32> {
+            let n = w as usize / period + 2;
+            let pts: Vec<f32> = (0..n).map(|_| (rng.f() - 0.5) * amp).collect();
+            (0..w as usize)
+                .map(|x| {
+                    let i = x / period;
+                    let t = (x % period) as f32 / period as f32;
+                    let t = t * t * (3.0 - 2.0 * t);
+                    pts[i] * (1.0 - t) + pts[i + 1] * t
+                })
+                .collect()
+        };
+        let n1 = noise(rng, 48, avg * 0.25);
+        let n2 = noise(rng, 11, avg * 0.06);
+        let sum: f32 = prof.iter().sum();
+        let scale = total * 0.9 / sum.max(1.0);
         for x in 0..w {
-            let u = x as f32 / w as f32;
-            let k = 1.0
-                + 0.45 * (u * tau * 1.3 + p1).sin()
-                + 0.25 * (u * tau * 3.1 + p2).sin()
-                + 0.10 * (u * tau * 7.7 + p3).sin();
-            let col = (avg * k.max(0.15)).round() as i32;
-            for y in ((h - col.min(h))..h).rev() {
-                if g.get(x, y) == WALL {
-                    break;
-                }
+            let col = ((prof[x as usize] * scale + n1[x as usize] + n2[x as usize]).max(1.0))
+                .round() as i32;
+            for y in (h - col.min(h))..h {
                 let v = rng.grain();
                 g.set(x, y, v);
             }
         }
-        let dust = (total * 0.12) as usize;
+        let dust = (total * 0.1) as usize;
         for _ in 0..dust {
             let x = (rng.next() % w as u32) as i32;
-            let y = (rng.next() % (h as u32 * 4 / 5).max(1)) as i32;
+            let y = (rng.next() % (h as u32 * 3 / 4).max(1)) as i32;
             let v = rng.grain();
             g.put_if_empty(x, y, v);
         }
         g
     }
 
-    /// Replace all walls with `rects`; grains under new walls are pushed out of the nearest
-    /// side (or burst upward), never deleted. Grains on walls that vanished simply fall.
-    pub fn apply_obstacles(&mut self, rects: &[CellRect], rng: &mut Rng) {
-        let mut old_walls = Vec::new();
-        for (k, c) in self.data.iter_mut().enumerate() {
-            if *c == WALL {
-                *c = EMPTY;
-                old_walls.push(k);
-            }
+    /// Nearest empty cell by ring search, up to `max_r`. Returns false if none.
+    fn place_near(&mut self, x: i32, y: i32, v: u32, max_r: i32) -> bool {
+        if self.put_if_empty(x, y, v) {
+            return true;
         }
-        let mut displaced = Vec::new();
-        for (i, r) in rects.iter().enumerate() {
-            for y in r.y0.max(0)..r.y1.min(self.h) {
-                for x in r.x0.max(0)..r.x1.min(self.w) {
-                    let k = (y * self.w + x) as usize;
-                    let v = self.data[k];
-                    if v >= 2 {
-                        displaced.push((x, y, i, v));
-                    }
-                    self.data[k] = WALL;
-                }
-            }
-        }
-        for (x, y, i, v) in displaced {
-            self.push_out(x, y, rects[i], v, rng);
-        }
-        // Packed sand above a vanished wall must not float: unpack it, column by column, from
-        // the lowest vanished row up.
-        let mut vanished = vec![-1i32; self.w as usize];
-        for k in old_walls {
-            if self.data[k] != WALL {
-                let (x, y) = (k as i32 % self.w, k as i32 / self.w);
-                vanished[x as usize] = vanished[x as usize].max(y);
-            }
-        }
-        for (x, &ymax) in vanished.iter().enumerate() {
-            for y in 0..=ymax {
-                let k = y as usize * self.w as usize + x;
-                if self.data[k] >= 2 {
-                    self.data[k] &= !PACKED;
-                }
-            }
-        }
-    }
-
-    fn push_out(&mut self, x: i32, y: i32, r: CellRect, v: u32, rng: &mut Rng) {
-        // (distance, dir) for left, right, up.
-        let mut dirs = [
-            (x - r.x0, 0u8),
-            (r.x1 - 1 - x, 1u8),
-            (y - r.y0, 2u8),
-        ];
-        // Random tie-break, then nearest first.
-        if rng.next() & 1 == 1 {
-            dirs.swap(0, 1);
-        }
-        dirs.sort_by_key(|d| d.0);
-        for &(_, d) in &dirs {
-            match d {
-                0 | 1 => {
-                    let (sx, dx) = if d == 0 { (r.x0 - 1, -1) } else { (r.x1, 1) };
-                    let mut px = sx;
-                    let mut reach = 0;
-                    for _ in 0..12 {
-                        match self.try_put(px, y, v) {
-                            Some(true) => return,
-                            Some(false) => {}
-                            None => break,
-                        }
-                        reach += 1;
-                        px += dx;
-                    }
-                    if reach == 0 {
-                        continue;
-                    }
-                    // Row is packed beside the window: heap it up near the rim, spread over a
-                    // few columns so it slumps into a slope instead of a single tower. The walk
-                    // stops at other windows rather than tunnelling through them.
-                    let cx = sx + dx * (rng.next() % reach as u32) as i32;
-                    for yy in (0..y).rev() {
-                        match self.try_put(cx, yy, v) {
-                            Some(true) => return,
-                            Some(false) => {}
-                            None => break,
-                        }
-                    }
-                }
-                _ => {
-                    for yy in (0..r.y0).rev() {
-                        match self.try_put(x, yy, v) {
-                            Some(true) => return,
-                            Some(false) => {}
-                            None => break,
-                        }
-                    }
-                }
-            }
-        }
-        self.place_anywhere(x, y, v);
-    }
-
-    /// Some(true): placed; Some(false): cell holds sand (keep walking); None: wall or edge.
-    fn try_put(&mut self, x: i32, y: i32, v: u32) -> Option<bool> {
-        let i = self.idx(x, y)?;
-        match self.data[i] {
-            EMPTY => {
-                self.data[i] = v;
-                Some(true)
-            }
-            WALL => None,
-            _ => Some(false),
-        }
-    }
-
-    /// Last resort: nearest empty cell by ring search. Never deletes a grain.
-    fn place_anywhere(&mut self, x: i32, y: i32, v: u32) {
-        for rad in 1..self.w.max(self.h) {
+        for rad in 1..=max_r {
             for dy in -rad..=rad {
                 for dx in [-rad, rad] {
                     if self.put_if_empty(x + dx, y + dy, v) {
-                        return;
+                        return true;
                     }
                 }
             }
             for dx in -rad + 1..rad {
                 for dy in [-rad, rad] {
                     if self.put_if_empty(x + dx, y + dy, v) {
-                        return;
+                        return true;
                     }
                 }
             }
         }
+        false
+    }
+
+    /// Drop a heap of `amount` palette grains as a loose blob centred on (x, y).
+    pub fn pour(&mut self, x: f32, y: f32, amount: usize, rng: &mut Rng) -> usize {
+        let rad = (amount as f32 / std::f32::consts::PI).sqrt() * 1.25;
+        let mut placed = 0;
+        for _ in 0..amount * 2 {
+            if placed >= amount {
+                break;
+            }
+            let a = rng.f() * std::f32::consts::TAU;
+            let d = rad * rng.f().sqrt();
+            let v = rng.grain();
+            if self.put_if_empty((x + a.cos() * d) as i32, (y + a.sin() * d) as i32, v) {
+                placed += 1;
+            }
+        }
+        placed
+    }
+
+    /// Insert dissolved window grains (cell coords, value), each nudged outward from `centre`
+    /// by up to `burst` cells. Occupied targets take the nearest free cell close by.
+    pub fn insert(&mut self, grains: &[(i32, i32, u32)], centre: (f32, f32), burst: f32, rng: &mut Rng) -> usize {
+        let mut placed = 0;
+        for &(x, y, v) in grains {
+            let (dx, dy) = (x as f32 - centre.0, y as f32 - centre.1);
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let push = burst * rng.f();
+            let tx = (x as f32 + dx / len * push).round() as i32;
+            let ty = (y as f32 + dy / len * push - rng.f() * burst * 0.5).round() as i32;
+            if self.place_near(tx, ty, v, 3) {
+                placed += 1;
+            }
+        }
+        placed
+    }
+
+    /// Split a dissolving window (origin x0,y0; cw x ch cells; colour per cell) into `n`
+    /// release bands that crumble from the edges inward, with jitter so the slab breaks up
+    /// instead of dropping as one block. `density`: fraction of cells that become a grain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crumble_bands(x0: i32, y0: i32, cw: i32, ch: i32, n: usize, density: f32, rgb: impl Fn(i32, i32) -> u32, rng: &mut Rng) -> Vec<Vec<(i32, i32, u32)>> {
+        let mut bands = vec![Vec::new(); n];
+        let half = (cw.min(ch) as f32 / 2.0).max(1.0);
+        for y in 0..ch {
+            for x in 0..cw {
+                if rng.f() >= density {
+                    continue;
+                }
+                let edge = x.min(y).min(cw - 1 - x).min(ch - 1 - y) as f32 / half;
+                let t = (edge * 0.7 + rng.f() * 0.45).min(0.999);
+                bands[(t * n as f32) as usize].push((x0 + x, y0 + y, OCC | (rgb(x, y) & 0xFF_FFFF)));
+            }
+        }
+        bands
+    }
+
+    /// Remove up to `n` random palette grains (new coloured grains take their place in the
+    /// budget). Returns how many were removed.
+    pub fn cull_palette(&mut self, n: usize, rng: &mut Rng) -> usize {
+        let len = self.data.len() as u32;
+        let mut removed = 0;
+        for _ in 0..n * 8 {
+            if removed >= n {
+                break;
+            }
+            let i = (rng.next() % len) as usize;
+            if self.data[i] & PAL != 0 {
+                self.data[i] = EMPTY;
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Carve a groove of radius `r` cells along a->b (cell coords). Grains in the groove move
-    /// to its rims.
+    /// to its rims; the groove walls get packed.
     pub fn carve(&mut self, a: (f32, f32), b: (f32, f32), r: f32, rng: &mut Rng) {
         let (sx, sy) = (b.0 - a.0, b.1 - a.1);
         let len2 = sx * sx + sy * sy;
@@ -268,7 +248,7 @@ impl Grid {
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let v = self.get(x, y);
-                if v < 2 {
+                if v == EMPTY {
                     continue;
                 }
                 let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -312,8 +292,8 @@ impl Grid {
                 }
             }
             if !placed {
-                // Packed solid sideways: pile it on the surface beside the groove, spread thinly
-                // over a wide band of columns away from the edge so it does not pour back in.
+                // Packed solid sideways: spray it onto the surface beside the groove, spread
+                // thinly over a wide band of columns so it does not pour back in.
                 let mut dir = if nx.abs() > 0.2 { nx.signum() } else if rng.next() & 1 == 0 { 1.0 } else { -1.0 };
                 'rims: for _ in 0..2 {
                     let off = r + 3.0 + rng.f() * 8.0 * r;
@@ -322,27 +302,26 @@ impl Grid {
                         if closest(cx as f32 + 0.5, yy as f32 + 0.5).0 <= r {
                             continue;
                         }
-                        match self.try_put(cx, yy, v) {
-                            Some(true) => {
-                                placed = true;
-                                break 'rims;
-                            }
-                            Some(false) => {}
-                            None => break,
+                        if self.idx(cx, yy).is_none() {
+                            break;
+                        }
+                        if self.put_if_empty(cx, yy, v) {
+                            placed = true;
+                            break 'rims;
                         }
                     }
                     dir = -dir;
                 }
             }
             if !placed {
-                self.place_anywhere(x, y, v);
+                self.place_near(x, y, v, self.w.max(self.h));
             }
         }
         // Press the groove walls: grains just outside the groove become packed.
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let k = (y * self.w + x) as usize;
-                if self.data[k] >= 2 {
+                if self.data[k] != EMPTY {
                     let d = closest(x as f32 + 0.5, y as f32 + 0.5).0;
                     if d > r && d <= r + 2.5 {
                         self.data[k] |= PACKED;

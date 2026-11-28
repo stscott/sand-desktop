@@ -18,9 +18,21 @@ pub struct Config {
     pub accent_strength: f32,
     /// Consecutive motionless steps before the simulation goes idle.
     pub settle_steps: u32,
-    /// Angle of repose: 1 = 45 degree slopes, 2 = rough mix of 45 and 63 degree grains,
-    /// 3 = steep 2:1 (~63 degree) slopes.
-    pub repose: u32,
+    /// Fraction of grains that creep over 1-cell steps (the rest stop at 45 degrees); sets
+    /// the angle of repose (0.55 gives roughly 30-34 degrees).
+    pub loose: f32,
+    /// Wind strength during active phases (sign = direction, + blows right). 0 disables.
+    pub wind: f32,
+    /// Steps the wind takes to die down after the last event.
+    pub wind_steps: u32,
+    /// How freely sand slides off windows (0.1..1; 1 clears a window in about 1-3 s).
+    pub window_slip: f32,
+    /// Opacity of grains over windows.
+    pub window_opacity: f32,
+    /// Cap on the total number of grains (dissolved windows add grains).
+    pub max_grains: usize,
+    /// Fraction of a dissolved window's cells that become grains (1 = one per cell).
+    pub dissolve_density: f32,
     /// Optional substring of the GPU adapter name to use (empty = automatic).
     pub adapter: String,
 }
@@ -28,14 +40,20 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            cell_px: 4,
+            cell_px: 2,
             density: 0.07,
             opacity: 0.92,
             stroke_width: 32.0,
             steps_per_sec: 60,
             accent_strength: 0.15,
             settle_steps: 90,
-            repose: 2,
+            loose: 0.55,
+            wind: 0.8,
+            wind_steps: 300,
+            window_slip: 1.0,
+            window_opacity: 0.85,
+            max_grains: 600_000,
+            dissolve_density: 0.4,
             adapter: String::new(),
         }
     }
@@ -61,7 +79,12 @@ impl Config {
         cfg.stroke_width = cfg.stroke_width.max(1.0);
         cfg.steps_per_sec = cfg.steps_per_sec.clamp(1, 60);
         cfg.settle_steps = cfg.settle_steps.max(4);
-        cfg.repose = cfg.repose.clamp(1, 3);
+        cfg.loose = cfg.loose.clamp(0.0, 1.0);
+        cfg.wind = cfg.wind.clamp(-4.0, 4.0);
+        cfg.window_slip = cfg.window_slip.clamp(0.05, 1.0);
+        cfg.window_opacity = cfg.window_opacity.clamp(0.0, 1.0);
+        cfg.max_grains = cfg.max_grains.max(10_000);
+        cfg.dissolve_density = cfg.dissolve_density.clamp(0.02, 1.0);
         cfg
     }
 }
@@ -73,6 +96,8 @@ pub struct Palette {
     pub yellow: [f32; 4],
     pub orange: [f32; 4],
     pub accent: [f32; 4],
+    /// Theme background: flat colour for dissolving a window with no snapshot.
+    pub background: [f32; 4],
 }
 
 pub fn theme_dir() -> PathBuf {
@@ -100,6 +125,7 @@ impl Palette {
             yellow: [0.86, 0.74, 0.47, 1.0],
             orange: [0.80, 0.55, 0.30, 1.0],
             accent: [0.90, 0.56, 0.05, 1.0],
+            background: [0.07, 0.07, 0.07, 1.0],
         };
         let path = theme_dir().join("theme/colors.toml");
         if let Ok(s) = std::fs::read_to_string(&path) {
@@ -116,6 +142,9 @@ impl Palette {
                 }
                 if let Some(c) = get("accent") {
                     p.accent = c;
+                }
+                if let Some(c) = get("background") {
+                    p.background = c;
                 }
             }
         }

@@ -11,18 +11,24 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     sim_bgl: wgpu::BindGroupLayout,
+    hop_bgl: wgpu::BindGroupLayout,
+    prep_bgl: wgpu::BindGroupLayout,
     render_bgl: wgpu::BindGroupLayout,
     sim_pipeline: wgpu::ComputePipeline,
+    hop_pipeline: wgpu::ComputePipeline,
+    prep_pipeline: wgpu::ComputePipeline,
     render_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     render_layout: wgpu::PipelineLayout,
     render_module: wgpu::ShaderModule,
+    sampler: wgpu::Sampler,
 }
 
-/// Each simulation step runs this many Margolus passes (offset cycle (0,0) (1,1) (1,0) (0,1)),
-/// so a falling grain moves up to 4 cells per step.
-pub const PASSES_PER_STEP: u32 = 4;
+/// Each simulation step runs this many Margolus passes (offset cycle (0,0) (1,1) (1,0) (0,1))
+/// plus one wind pass (the offset cycle repeats), so a falling grain moves up to 6 cells per step.
+pub const PASSES_PER_STEP: u32 = 6;
 const MAX_STEPS_PER_FRAME: u32 = 2;
 const SLOT: u64 = 256;
+pub const MAX_WINS: usize = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -32,8 +38,9 @@ struct SimParams {
     ox: u32,
     oy: u32,
     seed: u32,
-    repose: u32,
-    _p: [u32; 2],
+    wind: f32,
+    loose: f32,
+    slip: f32,
 }
 
 #[repr(C)]
@@ -43,51 +50,56 @@ struct RenderParams {
     h: u32,
     cell: f32,
     opacity: f32,
+    win_opacity: f32,
     accent_strength: f32,
     hidden: u32,
-    _p: [f32; 2],
+    _p: u32,
     brown: [f32; 4],
     yellow: [f32; 4],
     orange: [f32; 4],
     accent: [f32; 4],
 }
 
-fn storage_entry(binding: u32, vis: wgpu::ShaderStages, read_only: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: vis,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage { read_only },
-            has_dynamic_offset: false,
-            min_binding_size: None,
-        },
-        count: None,
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Wins {
+    n: u32,
+    _p: [u32; 3],
+    r: [[i32; 4]; MAX_WINS],
+}
+
+fn entry(binding: u32, vis: wgpu::ShaderStages, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility: vis, ty, count: None }
+}
+
+fn storage(read_only: bool) -> wgpu::BindingType {
+    wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only },
+        has_dynamic_offset: false,
+        min_binding_size: None,
     }
 }
 
-fn uniform_entry(binding: u32, vis: wgpu::ShaderStages, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: vis,
-        ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Uniform,
-            has_dynamic_offset: dynamic,
-            min_binding_size: None,
-        },
-        count: None,
+fn uniform(dynamic: bool) -> wgpu::BindingType {
+    wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Uniform,
+        has_dynamic_offset: dynamic,
+        min_binding_size: None,
     }
 }
 
 impl Gpu {
-    pub fn new(instance: wgpu::Instance, surface: &wgpu::Surface<'_>, cfg: &Config) -> Gpu {
+    /// `surface`: the adapter must be able to present to it (None for headless rendering).
+    /// `want`: adapter name substring (empty = first suitable).
+    pub fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, want: &str) -> Gpu {
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
         let mut adapter = None;
         for a in adapters {
             let info = a.get_info();
-            if !a.is_surface_supported(surface) {
+            if surface.is_some_and(|s| !a.is_surface_supported(s)) {
                 continue;
             }
-            let wanted = cfg.adapter.is_empty() || info.name.contains(&cfg.adapter);
+            let wanted = want.is_empty() || info.name.contains(want);
             if wanted && adapter.is_none() {
                 eprintln!("sand-desktop: using adapter {} ({:?})", info.name, info.backend);
                 adapter = Some(a);
@@ -96,7 +108,7 @@ impl Gpu {
         let adapter = adapter.unwrap_or_else(|| {
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(surface),
+                compatible_surface: surface,
                 ..Default::default()
             }))
             .expect("no compatible GPU adapter")
@@ -107,46 +119,78 @@ impl Gpu {
         }))
         .expect("request_device");
 
-        let sim_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("sim"),
-            entries: &[
-                storage_entry(0, wgpu::ShaderStages::COMPUTE, false),
-                storage_entry(1, wgpu::ShaderStages::COMPUTE, false),
-                uniform_entry(2, wgpu::ShaderStages::COMPUTE, true),
-            ],
-        });
-        let render_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("render"),
-            entries: &[
-                storage_entry(0, wgpu::ShaderStages::FRAGMENT, true),
-                uniform_entry(1, wgpu::ShaderStages::FRAGMENT, false),
-            ],
-        });
-        let sim_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sim"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("sim.wgsl").into()),
-        });
-        let render_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("render"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("render.wgsl").into()),
-        });
-        let sim_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("sim"),
-            bind_group_layouts: &[Some(&sim_bgl)],
-            immediate_size: 0,
-        });
-        let render_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("render"),
-            bind_group_layouts: &[Some(&render_bgl)],
-            immediate_size: 0,
-        });
-        let sim_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("sim"),
-            layout: Some(&sim_layout),
-            module: &sim_module,
-            entry_point: Some("step"),
-            compilation_options: Default::default(),
-            cache: None,
+        let c = wgpu::ShaderStages::COMPUTE;
+        let fr = wgpu::ShaderStages::FRAGMENT;
+        let bgl = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
+        };
+        let sim_bgl = bgl("sim", &[
+            entry(0, c, storage(false)),
+            entry(1, c, storage(false)),
+            entry(2, c, uniform(true)),
+            entry(3, c, storage(true)),
+        ]);
+        let hop_bgl = bgl("hop", &[
+            entry(0, c, storage(false)),
+            entry(1, c, storage(false)),
+            entry(2, c, uniform(true)),
+        ]);
+        let prep_bgl = bgl("prep", &[
+            entry(0, c, storage(true)),
+            entry(1, c, wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            }),
+            entry(2, c, uniform(false)),
+        ]);
+        let render_bgl = bgl("render", &[
+            entry(0, fr, storage(true)),
+            entry(1, fr, uniform(false)),
+            entry(2, fr, wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            }),
+            entry(3, fr, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+            entry(4, fr, storage(true)),
+        ]);
+        let module = |label, src: &'static str| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            })
+        };
+        let sim_module = module("sim", include_str!("sim.wgsl"));
+        let hop_module = module("hop", include_str!("hop.wgsl"));
+        let prep_module = module("prep", include_str!("prep.wgsl"));
+        let render_module = module("render", include_str!("render.wgsl"));
+        let layout = |label, l: &wgpu::BindGroupLayout| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(l)],
+                immediate_size: 0,
+            })
+        };
+        let compute = |label, l: &wgpu::PipelineLayout, m: &wgpu::ShaderModule, entry_point| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(l),
+                module: m,
+                entry_point: Some(entry_point),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let sim_pipeline = compute("sim", &layout("sim", &sim_bgl), &sim_module, "step");
+        let hop_pipeline = compute("hop", &layout("hop", &hop_bgl), &hop_module, "hop");
+        let prep_pipeline = compute("prep", &layout("prep", &prep_bgl), &prep_module, "prep");
+        let render_layout = layout("render", &render_bgl);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shade"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
         });
         Gpu {
             instance,
@@ -154,11 +198,16 @@ impl Gpu {
             device,
             queue,
             sim_bgl,
+            hop_bgl,
+            prep_bgl,
             render_bgl,
             sim_pipeline,
+            hop_pipeline,
+            prep_pipeline,
             render_pipeline: None,
             render_layout,
             render_module,
+            sampler,
         }
     }
 
@@ -257,7 +306,10 @@ pub struct Sim {
     counter: wgpu::Buffer,
     sim_params: wgpu::Buffer,
     render_params: wgpu::Buffer,
+    wins: wgpu::Buffer,
     sim_bg: wgpu::BindGroup,
+    hop_bg: wgpu::BindGroup,
+    prep_bg: wgpu::BindGroup,
     render_bg: wgpu::BindGroup,
     pub counter_rb: Readback,
     pub grid_rb: Readback,
@@ -269,63 +321,73 @@ pub struct Sim {
     pass: u64,
 }
 
+/// Per-step simulation knobs.
+pub struct StepParams {
+    pub wind: f32,
+    pub loose: f32,
+    pub slip: f32,
+}
+
 impl Sim {
     pub fn new(gpu: &Gpu, gw: u32, gh: u32, cells: &[u32]) -> Sim {
         let d = &gpu.device;
         let size = (gw * gh * 4) as u64;
-        let grid = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("grid"),
-            size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let buf = |label, size, usage| {
+            d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+        };
+        use wgpu::BufferUsages as B;
+        let grid = buf("grid", size, B::STORAGE | B::COPY_DST | B::COPY_SRC);
         gpu.queue.write_buffer(&grid, 0, bytemuck::cast_slice(cells));
-        let counter = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("moved"),
-            size: 4,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
+        let counter = buf("moved", 4, B::STORAGE | B::COPY_DST | B::COPY_SRC);
+        let sim_params = buf("sim params", SLOT * (MAX_STEPS_PER_FRAME * (PASSES_PER_STEP + 1)) as u64, B::UNIFORM | B::COPY_DST);
+        let render_params = buf("render params", std::mem::size_of::<RenderParams>() as u64, B::UNIFORM | B::COPY_DST);
+        let prep_params = buf("prep params", 16, B::UNIFORM | B::COPY_DST);
+        gpu.queue.write_buffer(&prep_params, 0, bytemuck::cast_slice(&[gw, gh, 0u32, 0u32]));
+        let wins = buf("wins", std::mem::size_of::<Wins>() as u64, B::STORAGE | B::COPY_DST);
+        gpu.queue.write_buffer(&wins, 0, bytemuck::bytes_of(&Wins::zeroed()));
+        let shade = d.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shade"),
+            size: wgpu::Extent3d { width: gw, height: gh, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
         });
-        let sim_params = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sim params"),
-            size: SLOT * (MAX_STEPS_PER_FRAME * PASSES_PER_STEP) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let shade_view = shade.create_view(&wgpu::TextureViewDescriptor::default());
+        let step_binding = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &sim_params,
+            offset: 0,
+            size: wgpu::BufferSize::new(std::mem::size_of::<SimParams>() as u64),
         });
-        let render_params = d.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("render params"),
-            size: std::mem::size_of::<RenderParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let sim_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sim"),
-            layout: &gpu.sim_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: grid.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: counter.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &sim_params,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(std::mem::size_of::<SimParams>() as u64),
-                    }),
-                },
-            ],
-        });
-        let render_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("render"),
-            layout: &gpu.render_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: grid.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: render_params.as_entire_binding() },
-            ],
-        });
+        let bg = |label, layout, entries: &[wgpu::BindGroupEntry]| {
+            d.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries })
+        };
+        let e = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+        let sim_bg = bg("sim", &gpu.sim_bgl, &[
+            e(0, grid.as_entire_binding()),
+            e(1, counter.as_entire_binding()),
+            e(2, step_binding.clone()),
+            e(3, wins.as_entire_binding()),
+        ]);
+        let hop_bg = bg("hop", &gpu.hop_bgl, &[
+            e(0, grid.as_entire_binding()),
+            e(1, counter.as_entire_binding()),
+            e(2, step_binding),
+        ]);
+        let prep_bg = bg("prep", &gpu.prep_bgl, &[
+            e(0, grid.as_entire_binding()),
+            e(1, wgpu::BindingResource::TextureView(&shade_view)),
+            e(2, prep_params.as_entire_binding()),
+        ]);
+        let render_bg = bg("render", &gpu.render_bgl, &[
+            e(0, grid.as_entire_binding()),
+            e(1, render_params.as_entire_binding()),
+            e(2, wgpu::BindingResource::TextureView(&shade_view)),
+            e(3, wgpu::BindingResource::Sampler(&gpu.sampler)),
+            e(4, wins.as_entire_binding()),
+        ]);
         Sim {
             gw,
             gh,
@@ -335,7 +397,10 @@ impl Sim {
             counter,
             sim_params,
             render_params,
+            wins,
             sim_bg,
+            hop_bg,
+            prep_bg,
             render_bg,
             rb_steps: 0,
             steps_since_clear: 0,
@@ -344,22 +409,25 @@ impl Sim {
         }
     }
 
-    pub fn set_render_params(
-        &self,
-        gpu: &Gpu,
-        cfg: &Config,
-        pal: &Palette,
-        cell_phys: f32,
-        hidden: bool,
-    ) {
+    /// Upload window rects (cell coords, bottom to top) as the slippery regions.
+    pub fn set_windows(&self, gpu: &Gpu, rects: &[[i32; 4]]) {
+        let mut w = Wins::zeroed();
+        let n = rects.len().min(MAX_WINS);
+        w.n = n as u32;
+        w.r[..n].copy_from_slice(&rects[rects.len() - n..]);
+        gpu.queue.write_buffer(&self.wins, 0, bytemuck::bytes_of(&w));
+    }
+
+    pub fn set_render_params(&self, gpu: &Gpu, cfg: &Config, pal: &Palette, cell_phys: f32, hidden: bool) {
         let p = RenderParams {
             w: self.gw,
             h: self.gh,
             cell: cell_phys,
             opacity: cfg.opacity,
+            win_opacity: cfg.window_opacity,
             accent_strength: cfg.accent_strength,
             hidden: hidden as u32,
-            _p: [0.0; 2],
+            _p: 0,
             brown: pal.brown,
             yellow: pal.yellow,
             orange: pal.orange,
@@ -372,24 +440,32 @@ impl Sim {
         gpu.queue.write_buffer(&self.grid, 0, bytemuck::cast_slice(cells));
     }
 
-    /// Encode `steps` sim steps, the optional movement-counter readback copy, an optional grid
-    /// readback copy and the render pass, and submit. The caller presents.
+    /// Blocking grid readback (headless debug rendering only).
+    pub fn read_grid_blocking(&mut self, gpu: &Gpu) -> Vec<u32> {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&self.grid, 0, &self.grid_rb.buf, 0, (self.gw * self.gh * 4) as u64);
+        gpu.queue.submit([enc.finish()]);
+        self.grid_rb.map();
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        self.grid_rb.take(|b| bytemuck::cast_slice::<u8, u32>(b).to_vec()).expect("grid readback")
+    }
+
+    /// Encode `steps` sim steps, the movement-counter readback copy, an optional grid
+    /// readback copy, the shading prep and the render pass, and submit. The caller presents.
     pub fn frame(
         &mut self,
         gpu: &mut Gpu,
-        target: &wgpu::SurfaceTexture,
+        target: &wgpu::Texture,
         format: wgpu::TextureFormat,
         steps: u32,
-        repose: u32,
+        sp: &StepParams,
         want_grid_rb: bool,
     ) {
         let steps = steps.min(MAX_STEPS_PER_FRAME);
-        let passes = steps * PASSES_PER_STEP;
         const OFFS: [(u32, u32); 4] = [(0, 0), (1, 1), (1, 0), (0, 1)];
-        if steps > 0 {
-            self.step += steps as u64;
-        }
-        for i in 0..passes {
+        self.step += steps as u64;
+        let slots = steps * (PASSES_PER_STEP + 1);
+        for i in 0..slots {
             self.pass += 1;
             let s = self.pass;
             let (ox, oy) = OFFS[(s & 3) as usize];
@@ -399,11 +475,11 @@ impl Sim {
                 ox,
                 oy,
                 seed: (s as u32).wrapping_mul(0x9E37_79B9),
-                repose,
-                _p: [0; 2],
+                wind: sp.wind,
+                loose: sp.loose,
+                slip: sp.slip,
             };
-            gpu.queue
-                .write_buffer(&self.sim_params, i as u64 * SLOT, bytemuck::bytes_of(&p));
+            gpu.queue.write_buffer(&self.sim_params, i as u64 * SLOT, bytemuck::bytes_of(&p));
         }
         let mut enc = gpu
             .device
@@ -413,12 +489,21 @@ impl Sim {
                 label: Some("sim"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&gpu.sim_pipeline);
             let bw = (self.gw / 2 + 1).div_ceil(8);
             let bh = (self.gh / 2 + 1).div_ceil(8);
-            for i in 0..passes {
-                pass.set_bind_group(0, &self.sim_bg, &[(i as u64 * SLOT) as u32]);
-                pass.dispatch_workgroups(bw, bh, 1);
+            for st in 0..steps {
+                pass.set_pipeline(&gpu.sim_pipeline);
+                for k in 0..PASSES_PER_STEP {
+                    let slot = st * (PASSES_PER_STEP + 1) + k;
+                    pass.set_bind_group(0, &self.sim_bg, &[(slot as u64 * SLOT) as u32]);
+                    pass.dispatch_workgroups(bw, bh, 1);
+                }
+                if sp.wind != 0.0 {
+                    let slot = st * (PASSES_PER_STEP + 1) + PASSES_PER_STEP;
+                    pass.set_pipeline(&gpu.hop_pipeline);
+                    pass.set_bind_group(0, &self.hop_bg, &[(slot as u64 * SLOT) as u32]);
+                    pass.dispatch_workgroups(self.gw.div_ceil(8), self.gh.div_ceil(8), 1);
+                }
             }
             drop(pass);
             self.steps_since_clear += steps;
@@ -430,16 +515,20 @@ impl Sim {
             self.rb_steps = self.steps_since_clear;
             self.steps_since_clear = 0;
         }
-        if want_grid_rb && !self.grid_rb.in_flight {
-            enc.copy_buffer_to_buffer(
-                &self.grid,
-                0,
-                &self.grid_rb.buf,
-                0,
-                (self.gw * self.gh * 4) as u64,
-            );
+        let start_grid = want_grid_rb && !self.grid_rb.in_flight;
+        if start_grid {
+            enc.copy_buffer_to_buffer(&self.grid, 0, &self.grid_rb.buf, 0, (self.gw * self.gh * 4) as u64);
         }
-        let view = target.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("prep"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&gpu.prep_pipeline);
+            pass.set_bind_group(0, &self.prep_bg, &[]);
+            pass.dispatch_workgroups(self.gw.div_ceil(8), self.gh.div_ceil(8), 1);
+        }
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let pipeline = gpu.render_pipeline(format).clone();
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -466,8 +555,10 @@ impl Sim {
         if start_counter {
             self.counter_rb.map();
         }
-        if want_grid_rb && !self.grid_rb.in_flight {
+        if start_grid {
             self.grid_rb.map();
         }
     }
 }
+
+use bytemuck::Zeroable;

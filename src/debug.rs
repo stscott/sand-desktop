@@ -1,0 +1,283 @@
+//! `sand-desktop debug-render`: run the real compute and render shaders offscreen with
+//! synthetic windows and write PNG frames composited over a fake desktop. For checking the
+//! look without touching the live screen.
+
+use crate::config::{Config, Palette};
+use crate::gpu::{Gpu, Sim, StepParams};
+use crate::grid::{Grid, Rng};
+
+const W: u32 = 3840;
+const H: u32 = 2160;
+
+struct Opts {
+    scenario: String,
+    frames: u32,
+    out: String,
+}
+
+fn parse(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts { scenario: "dune".into(), frames: 0, out: "/tmp/sand-debug".into() };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().ok_or(format!("{a} needs a value"));
+        match a.as_str() {
+            "--scenario" => o.scenario = val()?,
+            "--frames" => o.frames = val()?.parse().map_err(|e| format!("--frames: {e}"))?,
+            "--out" => o.out = val()?,
+            _ => return Err(format!("unknown option {a}")),
+        }
+    }
+    Ok(o)
+}
+
+struct Rig {
+    gpu: Gpu,
+    sim: Sim,
+    cfg: Config,
+    target: wgpu::Texture,
+    readback: wgpu::Buffer,
+    wind_left: u32,
+    wins_px: Vec<[i32; 4]>,
+}
+
+impl Rig {
+    fn new(cfg: Config, grid: &Grid) -> Rig {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        // Keep test renders off the display GPU when the experiments card is present.
+        let want = if cfg.adapter.is_empty() { "3080" } else { cfg.adapter.as_str() };
+        let gpu = Gpu::new(instance, None, want);
+        let sim = Sim::new(&gpu, grid.w as u32, grid.h as u32, &grid.data);
+        sim.set_render_params(&gpu, &cfg, &Palette::load(), cfg.cell_px as f32, false);
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("debug target"),
+            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("debug readback"),
+            size: (W * H * 4) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let wind_left = cfg.wind_steps;
+        Rig { gpu, sim, cfg, target, readback, wind_left, wins_px: Vec::new() }
+    }
+
+    fn set_windows(&mut self, px: &[[i32; 4]]) {
+        let c = self.cfg.cell_px as i32;
+        self.wins_px = px.to_vec();
+        let cells: Vec<[i32; 4]> = px.iter().map(|r| [r[0] / c, r[1] / c, r[2] / c, r[3] / c]).collect();
+        self.sim.set_windows(&self.gpu, &cells);
+    }
+
+    /// Run `steps` simulation steps, at most two per submitted frame as in the live loop.
+    /// Returns how many block moves the movement counter saw.
+    fn run(&mut self, steps: u32) -> u64 {
+        let mut moved = 0u64;
+        let mut left = steps;
+        while left > 0 {
+            let n = left.min(2);
+            left -= n;
+            let wind = self.cfg.wind * self.wind_left as f32 / self.cfg.wind_steps.max(1) as f32;
+            self.wind_left = self.wind_left.saturating_sub(n);
+            let sp = StepParams { wind, loose: self.cfg.loose, slip: self.cfg.window_slip };
+            self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, n, &sp, false);
+            let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            if let Some(m) = self.sim.counter_rb.take(|b| u32::from_ne_bytes(b[..4].try_into().unwrap())) {
+                moved += m as u64;
+            }
+        }
+        moved
+    }
+
+    fn gust(&mut self) {
+        self.wind_left = self.cfg.wind_steps;
+    }
+
+    fn edit(&mut self, f: impl FnOnce(&mut Grid)) {
+        let data = self.sim.read_grid_blocking(&self.gpu);
+        let mut g = Grid { w: self.sim.gw as i32, h: self.sim.gh as i32, data };
+        f(&mut g);
+        self.sim.upload(&self.gpu, &g.data);
+    }
+
+    /// Render the current state and write it composited over a fake desktop.
+    fn snapshot(&mut self, path: &str) {
+        self.run(0);
+        let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip };
+        self.sim.frame(&mut self.gpu, &self.target, wgpu::TextureFormat::Rgba8Unorm, 0, &sp, false);
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            self.target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.readback,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: Some(H) },
+            },
+            wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        );
+        self.gpu.queue.submit([enc.finish()]);
+        self.readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let mut img = vec![0u8; (W * H * 3) as usize];
+        {
+            let view = self.readback.slice(..).get_mapped_range().expect("map");
+            for y in 0..H {
+                for x in 0..W {
+                    let (xi, yi) = (x as i32, y as i32);
+                    // Fake desktop: dark gradient; windows as grey panels with a title bar.
+                    let t = y as f32 / H as f32;
+                    let mut bg = [18.0 + 30.0 * t, 22.0 + 20.0 * t, 34.0 + 10.0 * t];
+                    for r in &self.wins_px {
+                        if xi >= r[0] && xi < r[2] && yi >= r[1] && yi < r[3] {
+                            let edge = xi < r[0] + 3 || xi >= r[2] - 3 || yi < r[1] + 3 || yi >= r[3] - 3;
+                            bg = if edge { [200.0, 140.0, 40.0] } else if yi < r[1] + 60 { [60.0, 60.0, 66.0] } else { [36.0, 36.0, 40.0] };
+                        }
+                    }
+                    let i = ((y * W + x) * 4) as usize;
+                    let a = view[i + 3] as f32 / 255.0;
+                    let o = ((y * W + x) * 3) as usize;
+                    for k in 0..3 {
+                        img[o + k] = (view[i + k] as f32 + bg[k] * (1.0 - a)).min(255.0) as u8;
+                    }
+                }
+            }
+        }
+        self.readback.unmap();
+        let file = std::fs::File::create(path).expect("create png");
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), W, H);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&img).unwrap();
+        eprintln!("wrote {path}");
+    }
+}
+
+/// A colourful synthetic window image (colour bars over a gradient) at cell resolution.
+fn test_image(cw: i32, ch: i32) -> Vec<u32> {
+    let bars = [0xE04040u32, 0xE0A030, 0xE0E040, 0x40C060, 0x4090E0, 0x8050D0, 0xF0F0F0];
+    let mut v = Vec::with_capacity((cw * ch) as usize);
+    for y in 0..ch {
+        for x in 0..cw {
+            let c = if y < ch / 8 {
+                0x303036
+            } else if y < ch * 5 / 8 {
+                bars[(x * bars.len() as i32 / cw) as usize]
+            } else {
+                let g = (x * 255 / cw) as u32;
+                (g << 16) | ((255 - g) << 8) | 0x80
+            };
+            v.push(c);
+        }
+    }
+    v
+}
+
+pub fn main(args: &[String]) -> i32 {
+    let o = match parse(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("debug-render: {e}\nusage: sand-desktop debug-render --scenario dune|window-slide|dissolve [--frames N] [--out PREFIX]");
+            return 2;
+        }
+    };
+    let cfg = Config::load();
+    let c = cfg.cell_px as i32;
+    let (gw, gh) = (W as i32 / c, H as i32 / c);
+    let mut rng = Rng::new(0x5eed_1234);
+    let grid = Grid::initial(gw, gh, cfg.density, cfg.wind, &mut rng);
+    let mut rig = Rig::new(cfg.clone(), &grid);
+    let p = |name: &str| format!("{}-{}-{name}.png", o.out, o.scenario);
+    match o.scenario.as_str() {
+        "dune" => {
+            let steps = if o.frames > 0 { o.frames } else { 1500 };
+            for chunk in [steps / 5, steps / 5 * 4] {
+                let moved = rig.run(chunk);
+                eprintln!("after {chunk} steps: moved {moved}");
+            }
+            let tail = rig.run(90);
+            eprintln!("last 90 steps moved {tail} (0 = settled)");
+            rig.snapshot(&p("settled"));
+        }
+        "window-slide" => {
+            rig.run(if o.frames > 0 { o.frames } else { 900 });
+            rig.set_windows(&[[700, 500, 2300, 1500], [2500, 1300, 3500, 1900]]);
+            rig.edit(|g| {
+                g.pour(1300.0 / c as f32, 700.0 / c as f32, 90_000, &mut rng);
+                g.pour(3000.0 / c as f32, 1400.0 / c as f32, 30_000, &mut rng);
+            });
+            rig.gust();
+            rig.snapshot(&p("0.0s"));
+            for (s, name) in [(18, "0.3s"), (42, "1.0s"), (60, "2.0s"), (60, "3.0s")] {
+                rig.run(s);
+                rig.snapshot(&p(name));
+            }
+            for k in 0..8 {
+                let m = rig.run(600);
+                eprintln!("settle chunk {k}: moved {m}");
+            }
+            let tail = rig.run(90);
+            eprintln!("last 90 steps moved {tail} (0 = settled)");
+            rig.snapshot(&p("settled"));
+            let before = rig.sim.read_grid_blocking(&rig.gpu);
+            rig.run(10);
+            let after = rig.sim.read_grid_blocking(&rig.gpu);
+            let w = rig.sim.gw as usize;
+            let mut hist = std::collections::BTreeMap::new();
+            for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+                if a != b {
+                    let (x, y) = (i % w, i / w);
+                    *hist.entry((x / 100 * 100, y / 100 * 100)).or_insert(0) += 1;
+                }
+            }
+            eprintln!("cells changed in 10 steps, by 100-cell tile (cell coords): {hist:?}");
+            let mut shown = 0;
+            for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+                if a != b && shown < 40 {
+                    shown += 1;
+                    eprintln!("  ({},{}) {:08x} -> {:08x}", i % w, i / w, a, b);
+                }
+            }
+        }
+        "dissolve" => {
+            rig.run(if o.frames > 0 { o.frames } else { 900 });
+            let win = [1200, 600, 2600, 1500];
+            rig.set_windows(&[win]);
+            rig.snapshot(&p("before"));
+            // Window closes: no longer glass; release bands top to bottom, ~75 ms apart.
+            rig.set_windows(&[]);
+            let (x0, y0, cw, ch) = (win[0] / c, win[1] / c, (win[2] - win[0]) / c, (win[3] - win[1]) / c);
+            let img = test_image(cw, ch);
+            let centre = ((x0 + cw / 2) as f32, (y0 + ch / 2) as f32);
+            let bands = Grid::crumble_bands(x0, y0, cw, ch, 6, rig.cfg.dissolve_density, |x, y| img[(y * cw + x) as usize], &mut rng);
+            for (band, grains) in bands.into_iter().enumerate() {
+                rig.edit(|g| {
+                    g.insert(&grains, centre, 6.0, &mut rng);
+                });
+                rig.gust();
+                rig.run(4);
+                if band == 3 {
+                    rig.snapshot(&p("mid"));
+                }
+            }
+            rig.run(60);
+            rig.snapshot(&p("1s"));
+            rig.run(1500);
+            let tail = rig.run(90);
+            eprintln!("last 90 steps moved {tail} (0 = settled)");
+            rig.snapshot(&p("settled"));
+        }
+        s => {
+            eprintln!("debug-render: unknown scenario {s}");
+            return 2;
+        }
+    }
+    0
+}

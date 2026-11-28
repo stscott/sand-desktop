@@ -1,10 +1,12 @@
 mod bus;
+mod debug;
+mod capture;
 mod config;
 mod gpu;
 mod grid;
 mod hypr;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,7 @@ use smithay_client_toolkit::{
             LayerSurfaceConfigure,
         },
     },
+    shm::{Shm, ShmHandler},
 };
 use wayland_client::{
     Connection, Proxy, QueueHandle,
@@ -33,16 +36,28 @@ use wayland_client::{
 };
 
 use bus::{Bus, BusRx, Msg};
+use capture::{CaptureHandler, Capturer, Image, Pending, Purpose};
 use config::{Config, Palette};
-use gpu::{Gpu, Sim};
-use grid::{CellRect, Grid, Rng};
+use gpu::{Gpu, Sim, StepParams};
+use grid::{Grid, Rng};
 use hypr::MonState;
 
 const BTN_LEFT: u32 = 0x110;
+/// Dissolve: rows release top to bottom in this many bands, this far apart.
+const DISSOLVE_BANDS: usize = 6;
+const DISSOLVE_BAND_GAP: Duration = Duration::from_millis(75);
+/// Focus-out snapshots of the same window are at least this far apart.
+const CACHE_MIN_AGE: Duration = Duration::from_millis(2500);
+const CACHE_MAX: usize = 16;
+/// Window geometry polling while it may be changing (drags, animations).
+const TRACK_PERIOD: Duration = Duration::from_millis(33);
+const TRACK_STABLE: Duration = Duration::from_millis(500);
 
 enum Edit {
-    Obstacles,
     Carve((f32, f32), (f32, f32)),
+    Pour(f32, f32, usize),
+    /// Dissolved window grains (cell coords, value) and the burst centre.
+    Insert(Vec<(i32, i32, u32)>, (f32, f32)),
 }
 
 struct Out {
@@ -55,12 +70,15 @@ struct Out {
     surface: Option<wgpu::Surface<'static>>,
     format: wgpu::TextureFormat,
     sim: Option<Sim>,
-    rects: Vec<CellRect>,
+    /// Slippery window rects in cells, bottom to top.
+    wins: Vec<[i32; 4]>,
     fullscreen: bool,
     blanked: bool,
     /// Simulation still moving (not yet settled).
     running: bool,
     idle_steps: u32,
+    /// Steps of wind left; decays to zero so the field can settle.
+    wind_left: u32,
     edits: Vec<Edit>,
     frame_pending: bool,
     /// Something changed that needs a redraw even without a sim step.
@@ -72,12 +90,20 @@ struct Out {
     last_ptr: (f64, f64),
 }
 
+struct Dissolve {
+    out: usize,
+    bands: VecDeque<Vec<(i32, i32, u32)>>,
+    centre: (f32, f32),
+    next_at: Instant,
+}
+
 struct App {
     registry: RegistryState,
     output_state: OutputState,
     seat_state: SeatState,
     compositor: CompositorState,
     layer_shell: LayerShell,
+    shm: Shm,
     conn: Connection,
     pointer: Option<wl_pointer::WlPointer>,
     gpu: Option<Gpu>,
@@ -88,20 +114,32 @@ struct App {
     draw: bool,
     rng: Rng,
     exit: bool,
-    hypr_due: Option<Instant>,
-    follow_due: Option<Instant>,
+    poll_due: Option<Instant>,
+    track_until: Option<Instant>,
     theme_due: Option<Instant>,
+    capturer: Capturer,
+    /// Focus-out snapshots for windows closed some other way than `ctl dissolve`.
+    cache: HashMap<u64, (Instant, Image)>,
+    /// Windows being dissolved by `ctl dissolve` (no longer slippery; their close is ours).
+    dissolving: HashSet<u64>,
+    dissolves: Vec<Dissolve>,
+    active: u64,
+    /// Last known geometry of every visible window: output name and surface-relative rect.
+    known: HashMap<u64, (String, hypr::Rect)>,
 }
 
-fn to_cells(rects: &[hypr::Rect], cell: u32) -> Vec<CellRect> {
+fn to_cells(rects: &[hypr::Rect], cell: u32, skip: &HashSet<u64>) -> Vec<[i32; 4]> {
     let c = cell as i32;
     rects
         .iter()
-        .map(|r| CellRect {
-            x0: r.x.div_euclid(c),
-            y0: r.y.div_euclid(c),
-            x1: (r.x + r.w + c - 1).div_euclid(c),
-            y1: (r.y + r.h + c - 1).div_euclid(c),
+        .filter(|r| !skip.contains(&r.addr))
+        .map(|r| {
+            [
+                r.x.div_euclid(c),
+                r.y.div_euclid(c),
+                (r.x + r.w + c - 1).div_euclid(c),
+                (r.y + r.h + c - 1).div_euclid(c),
+            ]
         })
         .collect()
 }
@@ -151,7 +189,7 @@ impl App {
             }
             .expect("create surface");
             if self.gpu.is_none() {
-                self.gpu = Some(Gpu::new(instance, &surface, &self.cfg));
+                self.gpu = Some(Gpu::new(instance, Some(&surface), &self.cfg.adapter));
             }
             o.surface = Some(surface);
         }
@@ -176,15 +214,13 @@ impl App {
             .unwrap_or(wgpu::PresentMode::Fifo);
         o.scale = o.scale.max(1);
         o.layer.wl_surface().set_buffer_scale(o.scale);
-        let pw = o.width * o.scale as u32;
-        let ph = o.height * o.scale as u32;
         surface.configure(
             &gpu.device,
             &wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format,
-                width: pw,
-                height: ph,
+                width: o.width * o.scale as u32,
+                height: o.height * o.scale as u32,
                 present_mode: present,
                 desired_maximum_frame_latency: 2,
                 alpha_mode: alpha,
@@ -201,16 +237,19 @@ impl App {
         let gw = o.width.div_ceil(cell);
         let gh = o.height.div_ceil(cell);
         if o.sim.as_ref().map(|s| (s.gw, s.gh)) != Some((gw, gh)) {
+            let g = Grid::initial(gw as i32, gh as i32, self.cfg.density, self.cfg.wind, &mut self.rng);
+            o.grains = g.grains();
+            let sim = Sim::new(gpu, gw, gh, &g.data);
             if let Some(m) = self.mons.get(&o.name) {
-                o.rects = to_cells(&m.rects, cell);
+                o.wins = to_cells(&m.rects, cell, &self.dissolving);
                 o.fullscreen = m.fullscreen;
             }
-            let g = Grid::initial(gw as i32, gh as i32, self.cfg.density, &o.rects, &mut self.rng);
-            o.grains = g.grains();
-            o.sim = Some(Sim::new(gpu, gw, gh, &g.data));
+            sim.set_windows(gpu, &o.wins);
+            o.sim = Some(sim);
             o.edits.clear();
             o.running = true;
             o.idle_steps = 0;
+            o.wind_left = self.cfg.wind_steps;
         }
         self.wake(i);
     }
@@ -218,15 +257,17 @@ impl App {
     fn update_render_params(&self, i: usize) {
         let o = &self.outs[i];
         if let (Some(gpu), Some(sim)) = (&self.gpu, &o.sim) {
-            let hidden = o.fullscreen;
-            sim.set_render_params(gpu, &self.cfg, &self.pal, (self.cfg.cell_px as i32 * o.scale) as f32, hidden);
+            sim.set_render_params(gpu, &self.cfg, &self.pal, (self.cfg.cell_px as i32 * o.scale) as f32, o.fullscreen);
         }
     }
 
     /// Start a frame now unless one is already scheduled by a frame callback.
     fn wake(&mut self, i: usize) {
         self.outs[i].dirty = true;
-        if self.outs[i].frame_pending || self.outs[i].sim.is_none() {
+        // A frame callback can be withheld indefinitely (display off, surface occluded); an
+        // event more than a second later starts a fresh frame instead of waiting on it.
+        let stale = self.outs[i].last_tick.elapsed() > Duration::from_secs(1);
+        if (self.outs[i].frame_pending && !stale) || self.outs[i].sim.is_none() {
             return;
         }
         if self.outs[i].fullscreen && self.outs[i].blanked {
@@ -237,11 +278,21 @@ impl App {
         self.tick(i);
     }
 
+    /// Something happened: blow some wind and run the sim until everything settles again.
+    fn gust(&mut self, i: usize) {
+        let o = &mut self.outs[i];
+        o.wind_left = self.cfg.wind_steps;
+        o.running = true;
+        o.idle_steps = 0;
+        self.wake(i);
+    }
+
     fn tick(&mut self, i: usize) {
         self.update_render_params(i);
         let qh = self.qh();
         let sps = self.cfg.steps_per_sec as f32;
-        let repose = self.cfg.repose;
+        let (wind_cfg, wind_steps) = (self.cfg.wind, self.cfg.wind_steps.max(1));
+        let (loose, slip) = (self.cfg.loose, self.cfg.window_slip);
         let o = &mut self.outs[i];
         o.frame_pending = false;
         let Some(sim) = o.sim.as_mut() else { return };
@@ -252,13 +303,13 @@ impl App {
         let mut steps = 0;
         if o.fullscreen {
             o.acc = 0.0;
-        } else if o.running && !editing {
+        } else if (o.running || o.wind_left > 0) && !editing {
             o.acc += dt * sps;
             steps = (o.acc.floor() as u32).min(2);
             o.acc -= steps as f32;
         }
         let want_rb = !o.edits.is_empty() && !sim.grid_rb.in_flight && !o.fullscreen;
-        let keep_going = !o.fullscreen && (o.running || editing);
+        let keep_going = !o.fullscreen && (o.running || editing || o.wind_left > 0);
         if steps == 0 && !want_rb && !o.dirty {
             // Nothing changed this vsync (sim rate < refresh rate): no redraw, just keep the
             // frame-callback clock running.
@@ -278,8 +329,10 @@ impl App {
                 return;
             }
         };
+        let wind = wind_cfg * o.wind_left as f32 / wind_steps as f32;
+        o.wind_left = o.wind_left.saturating_sub(steps);
         let gpu = self.gpu.as_mut().unwrap();
-        sim.frame(gpu, &tex, o.format, steps, repose, want_rb);
+        sim.frame(gpu, &tex.texture, o.format, steps, &StepParams { wind, loose, slip }, want_rb);
         o.dirty = false;
         // Frame callbacks only while something is moving; settled or fullscreen = no callbacks.
         if keep_going {
@@ -300,13 +353,14 @@ impl App {
         let Some(gpu) = &self.gpu else { return false };
         let _ = gpu.device.poll(wgpu::PollType::Poll);
         let settle = self.cfg.settle_steps;
+        let max_grains = self.cfg.max_grains;
         let mut any_in_flight = false;
         let mut wake = Vec::new();
         for (i, o) in self.outs.iter_mut().enumerate() {
             let Some(sim) = o.sim.as_mut() else { continue };
             let steps = sim.rb_steps;
             if let Some(moved) = sim.counter_rb.take(|b| u32::from_ne_bytes(b[..4].try_into().unwrap())) {
-                if moved == 0 {
+                if moved == 0 && o.wind_left == 0 {
                     o.idle_steps += steps;
                     if o.idle_steps >= settle && o.running {
                         o.running = false;
@@ -319,14 +373,32 @@ impl App {
             let cells = sim.grid_rb.take(|b| bytemuck::cast_slice::<u8, u32>(b).to_vec());
             if let Some(cells) = cells {
                 let mut g = Grid { w: sim.gw as i32, h: sim.gh as i32, data: cells };
+                let mut count = g.grains();
                 let r = self.cfg.stroke_width / 2.0 / self.cfg.cell_px as f32;
                 for e in o.edits.drain(..) {
                     match e {
-                        Edit::Obstacles => g.apply_obstacles(&o.rects, &mut self.rng),
                         Edit::Carve(a, b) => g.carve(a, b, r, &mut self.rng),
+                        Edit::Pour(x, y, n) => {
+                            let n = n.min(max_grains.saturating_sub(count));
+                            count += g.pour(x, y, n, &mut self.rng);
+                        }
+                        Edit::Insert(mut grains, centre) => {
+                            // Budget: a sparser sample when near the cap (at least a quarter of
+                            // the window), and old palette grains make room for the rest.
+                            let budget = max_grains.saturating_sub(count);
+                            if grains.len() > budget {
+                                let keep = (budget as f32 / grains.len() as f32).max(0.25);
+                                grains.retain(|_| self.rng.f() < keep);
+                            }
+                            let over = (count + grains.len()).saturating_sub(max_grains);
+                            if over > 0 {
+                                count -= g.cull_palette(over, &mut self.rng);
+                            }
+                            count += g.insert(&grains, centre, 6.0, &mut self.rng);
+                        }
                     }
                 }
-                o.grains = g.grains();
+                o.grains = count;
                 sim.upload(gpu, &g.data);
                 o.running = true;
                 o.idle_steps = 0;
@@ -340,41 +412,107 @@ impl App {
         any_in_flight
     }
 
-    fn refresh_hypr(&mut self) {
-        let Ok(mons) = hypr::query() else { return };
+    /// Re-read window geometry; upload changed slippery rects. Returns whether anything changed.
+    fn refresh_hypr(&mut self) -> bool {
+        let Ok(mons) = hypr::query() else { return false };
         let mut changed = false;
+        for (name, m) in &mons {
+            for r in &m.rects {
+                self.known.insert(r.addr, (name.clone(), *r));
+            }
+        }
         for i in 0..self.outs.len() {
             let Some(m) = mons.get(&self.outs[i].name) else { continue };
-            let rects = to_cells(&m.rects, self.cfg.cell_px);
+            let wins = to_cells(&m.rects, self.cfg.cell_px, &self.dissolving);
             let o = &mut self.outs[i];
+            let mut here = false;
             if m.fullscreen != o.fullscreen {
                 eprintln!("sand-desktop: {} fullscreen={}", o.name, m.fullscreen);
                 o.fullscreen = m.fullscreen;
                 o.blanked = false;
-                changed = true;
-                if o.fullscreen {
-                    // Render one transparent frame, then stop.
-                    // A frame callback may never arrive while covered: blank right away.
-                    o.frame_pending = false;
+                // A frame callback may never arrive while covered: blank right away.
+                o.frame_pending = false;
+                here = true;
+            }
+            if wins != o.wins {
+                o.wins = wins;
+                if let (Some(gpu), Some(sim)) = (&self.gpu, &o.sim) {
+                    sim.set_windows(gpu, &o.wins);
                 }
+                here = true;
             }
-            if rects != o.rects {
-                eprintln!("sand-desktop: {} windows {} -> {}", o.name, o.rects.len(), rects.len());
-                o.rects = rects;
-                o.edits.push(Edit::Obstacles);
+            if here {
                 changed = true;
-            }
-            if changed {
-                self.wake(i);
+                self.gust(i);
             }
         }
         self.mons = mons;
-        // Keep polling at 2 Hz while geometry keeps changing (drags, resizes, animations).
-        self.follow_due = changed.then(|| Instant::now() + Duration::from_millis(500));
+        changed
+    }
+
+    /// Poll window geometry at ~30 Hz until it has been stable for 500 ms.
+    fn track(&mut self) {
+        let now = Instant::now();
+        self.track_until = Some(now + TRACK_STABLE);
+        if self.poll_due.is_none() {
+            self.poll_due = Some(now);
+        }
+    }
+
+    fn out_by_name(&self, name: &str) -> Option<usize> {
+        self.outs.iter().position(|o| o.name == name)
+    }
+
+    /// Turn a window's area into sand: one grain per cell coloured from `img` (or the theme
+    /// background), released top to bottom over ~0.45 s with a small outward burst.
+    fn start_dissolve(&mut self, addr: u64, img: Option<Image>) {
+        let Some((name, r)) = self.known.get(&addr).cloned() else { return };
+        let Some(i) = self.out_by_name(&name) else { return };
+        let c = self.cfg.cell_px as i32;
+        let (x0, y0) = (r.x.div_euclid(c), r.y.div_euclid(c));
+        let cw = (r.w + c - 1) / c;
+        let ch = (r.h + c - 1) / c;
+        if cw <= 0 || ch <= 0 {
+            return;
+        }
+        let bg = self.pal.background;
+        let flat = ((bg[0] * 255.0) as u32) << 16 | ((bg[1] * 255.0) as u32) << 8 | (bg[2] * 255.0) as u32;
+        let img = img.map(|im| if im.w == cw as u32 && im.h == ch as u32 { im } else { im.resized(cw as u32, ch as u32) });
+        let rgb = |x: i32, y: i32| match &img {
+            Some(im) => im.rgb[(y * cw + x) as usize],
+            None => flat,
+        };
+        let bands: VecDeque<_> = Grid::crumble_bands(x0, y0, cw, ch, DISSOLVE_BANDS, self.cfg.dissolve_density, rgb, &mut self.rng).into();
+        eprintln!(
+            "sand-desktop: dissolving {addr:x} ({}x{} cells, {})",
+            cw,
+            ch,
+            if img.is_some() { "captured" } else { "flat colour" }
+        );
+        self.dissolves.push(Dissolve {
+            out: i,
+            bands,
+            centre: ((x0 + cw / 2) as f32, (y0 + ch / 2) as f32),
+            next_at: Instant::now(),
+        });
+        self.gust(i);
+    }
+
+    /// Snapshot a window for the close fallback (focus-out), rate limited per window.
+    fn maybe_cache(&mut self, addr: u64) {
+        if !self.capturer.available() || self.cache.get(&addr).is_some_and(|(t, _)| t.elapsed() < CACHE_MIN_AGE) {
+            return;
+        }
+        let Some((_, r)) = self.known.get(&addr) else { return };
+        let c = self.cfg.cell_px as i32;
+        let (cw, ch) = (((r.w + c - 1) / c) as u32, ((r.h + c - 1) / c) as u32);
+        let qh = self.qh();
+        self.capturer.start(&qh, addr, cw, ch, Purpose::Cache);
     }
 
     fn handle_ctl(&mut self, cmd: &str) -> String {
         let args: Vec<&str> = cmd.split_whitespace().collect();
+        let c = self.cfg.cell_px as f32;
         match args.as_slice() {
             ["draw", mode] => {
                 self.draw = match *mode {
@@ -388,19 +526,56 @@ impl App {
             }
             ["carve", x1, y1, x2, y2] => {
                 let p: Vec<f32> = [x1, y1, x2, y2].iter().filter_map(|s| s.parse().ok()).collect();
-                if p.len() != 4 {
+                if p.len() != 4 || self.outs.is_empty() {
                     return "error: carve x1 y1 x2 y2\n".into();
                 }
+                self.outs[0].edits.push(Edit::Carve((p[0] / c, p[1] / c), (p[2] / c, p[3] / c)));
+                self.gust(0);
+                "ok\n".into()
+            }
+            ["pour", x, y, n] => {
+                let (Ok(x), Ok(y), Ok(n)) = (x.parse::<f32>(), y.parse::<f32>(), n.parse::<usize>()) else {
+                    return "error: pour x y amount\n".into();
+                };
                 if self.outs.is_empty() {
                     return "error: no outputs\n".into();
                 }
-                let c = self.cfg.cell_px as f32;
-                self.outs[0].edits.push(Edit::Carve((p[0] / c, p[1] / c), (p[2] / c, p[3] / c)));
-                self.wake(0);
+                self.outs[0].edits.push(Edit::Pour(x / c, y / c, n));
+                self.gust(0);
                 "ok\n".into()
             }
+            ["dissolve", rest @ ..] => {
+                let addr = match rest.first().copied() {
+                    None | Some("active") => hypr::active_window(),
+                    Some(a) => hypr::parse_addr(a),
+                };
+                let Some(addr) = addr else { return "error: no such window\n".into() };
+                self.refresh_hypr();
+                if !self.known.contains_key(&addr) {
+                    return format!("error: window {addr:x} is not visible\n");
+                }
+                let (_, r) = self.known[&addr].clone();
+                let cc = self.cfg.cell_px as i32;
+                let (cw, ch) = (((r.w + cc - 1) / cc) as u32, ((r.h + cc - 1) / cc) as u32);
+                // No longer glass: the sand on it stops sliding while it crumbles.
+                self.dissolving.insert(addr);
+                self.refresh_hypr();
+                let qh = self.qh();
+                if self.capturer.start(&qh, addr, cw, ch, Purpose::Dissolve) {
+                    format!("dissolving {addr:x}\n")
+                } else {
+                    let img = self.cache.remove(&addr).map(|(_, im)| im);
+                    self.start_dissolve(addr, img);
+                    close_window(addr);
+                    format!("dissolving {addr:x} (no capture protocol; cached/flat colours)\n")
+                }
+            }
             ["status"] => {
-                let mut s = format!("draw {}\n", if self.draw { "on" } else { "off" });
+                let mut s = format!(
+                    "draw {} capture {}\n",
+                    if self.draw { "on" } else { "off" },
+                    if self.capturer.available() { "toplevel-export" } else { "unavailable" }
+                );
                 for o in &self.outs {
                     let (gw, gh, step) = o.sim.as_ref().map_or((0, 0, 0), |s| (s.gw, s.gh, s.step));
                     s += &format!(
@@ -413,12 +588,12 @@ impl App {
                         self.cfg.cell_px,
                         if o.fullscreen {
                             "hidden(fullscreen)"
-                        } else if o.running || !o.edits.is_empty() {
+                        } else if o.running || o.wind_left > 0 || !o.edits.is_empty() {
                             "active"
                         } else {
                             "idle"
                         },
-                        o.rects.len(),
+                        o.wins.len(),
                         o.grains,
                         step
                     );
@@ -429,16 +604,37 @@ impl App {
                 self.exit = true;
                 "bye\n".into()
             }
-            _ => "error: commands: draw on|off|toggle, carve x1 y1 x2 y2, status, quit\n".into(),
+            _ => "error: commands: draw on|off|toggle, carve x1 y1 x2 y2, pour x y amount, dissolve [address|active], status, quit\n".into(),
         }
     }
 
     fn handle_msg(&mut self, m: Msg) {
         match m {
-            Msg::Hypr => {
-                if self.hypr_due.is_none() {
-                    self.hypr_due = Some(Instant::now() + Duration::from_millis(40));
+            Msg::Hypr(ev, data) => {
+                let addr = hypr::parse_addr(data.split(',').next().unwrap_or_default());
+                match ev.as_str() {
+                    "closewindow" => {
+                        if let Some(a) = addr {
+                            if !self.dissolving.remove(&a) {
+                                // Closed some other way: crumble from the focus-out snapshot,
+                                // or flat theme colour without one.
+                                let img = self.cache.remove(&a).map(|(_, im)| im);
+                                self.start_dissolve(a, img);
+                            }
+                            self.cache.remove(&a);
+                            self.known.remove(&a);
+                        }
+                    }
+                    "activewindowv2" => {
+                        let new = addr.unwrap_or(0);
+                        let prev = std::mem::replace(&mut self.active, new);
+                        if prev != 0 && prev != new {
+                            self.maybe_cache(prev);
+                        }
+                    }
+                    _ => {}
                 }
+                self.track();
             }
             Msg::Theme => {
                 self.theme_due = Some(Instant::now() + Duration::from_millis(200));
@@ -452,16 +648,17 @@ impl App {
 
     fn timers(&mut self) {
         let now = Instant::now();
-        if self.hypr_due.is_some_and(|t| t <= now) {
-            self.hypr_due = None;
-            self.refresh_hypr();
-            // One follow-up to catch the final geometry after open/close animations.
-            if self.follow_due.is_none() {
-                self.follow_due = Some(now + Duration::from_millis(500));
+        if self.poll_due.is_some_and(|t| t <= now) {
+            if self.refresh_hypr() {
+                self.track_until = Some(now + TRACK_STABLE);
             }
-        } else if self.follow_due.is_some_and(|t| t <= now) {
-            self.follow_due = None;
-            self.refresh_hypr();
+            self.poll_due = match self.track_until {
+                Some(t) if t > now => Some(now + TRACK_PERIOD),
+                _ => {
+                    self.track_until = None;
+                    None
+                }
+            };
         }
         if self.theme_due.is_some_and(|t| t <= now) {
             self.theme_due = None;
@@ -473,15 +670,79 @@ impl App {
                 }
             }
         }
+        let mut released = Vec::new();
+        for d in &mut self.dissolves {
+            if d.next_at <= now {
+                if let Some(band) = d.bands.pop_front() {
+                    released.push((d.out, band, d.centre));
+                }
+                d.next_at = now + DISSOLVE_BAND_GAP;
+            }
+        }
+        self.dissolves.retain(|d| !d.bands.is_empty());
+        for (i, band, centre) in released {
+            if i < self.outs.len() {
+                self.outs[i].edits.push(Edit::Insert(band, centre));
+                self.gust(i);
+            }
+        }
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        [self.hypr_due, self.follow_due, self.theme_due].into_iter().flatten().min()
+        [self.poll_due, self.theme_due]
+            .into_iter()
+            .flatten()
+            .chain(self.dissolves.iter().map(|d| d.next_at))
+            .min()
+    }
+}
+
+fn close_window(addr: u64) {
+    if let Err(e) = hypr::dispatch(&format!("hl.dsp.window.close({{ window = \"address:0x{addr:x}\" }})")) {
+        eprintln!("sand-desktop: close {addr:x}: {e}");
+    }
+}
+
+impl CaptureHandler for App {
+    fn capturer(&mut self) -> &mut Capturer {
+        &mut self.capturer
+    }
+    fn shm(&self) -> &Shm {
+        &self.shm
+    }
+    fn capture_done(&mut self, p: Pending, img: Option<Image>) {
+        match p.purpose {
+            Purpose::Cache => {
+                if let Some(img) = img {
+                    if self.cache.len() >= CACHE_MAX && !self.cache.contains_key(&p.addr) {
+                        let oldest = self.cache.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| *k);
+                        if let Some(k) = oldest {
+                            self.cache.remove(&k);
+                        }
+                    }
+                    self.cache.insert(p.addr, (Instant::now(), img));
+                }
+            }
+            Purpose::Dissolve => {
+                if img.is_none() {
+                    eprintln!("sand-desktop: capture of {:x} failed; using cache/flat colour", p.addr);
+                }
+                let img = img.or_else(|| self.cache.remove(&p.addr).map(|(_, im)| im));
+                self.start_dissolve(p.addr, img);
+                close_window(p.addr);
+            }
+        }
     }
 }
 
 thread_local! {
     static QH: std::cell::RefCell<Option<QueueHandle<App>>> = const { std::cell::RefCell::new(None) };
+}
+
+impl ShmHandler for App {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
 }
 
 impl CompositorHandler for App {
@@ -517,9 +778,11 @@ impl OutputHandler for App {
         let name = info.as_ref().and_then(|i| i.name.clone()).unwrap_or_default();
         let scale = info.as_ref().map_or(1, |i| i.scale_factor);
         let surface = self.compositor.create_surface(qh);
-        let layer = self.layer_shell.create_layer_surface(qh, surface, Layer::Bottom, Some("sand-desktop"), Some(&output));
+        // Top layer, above normal windows. Exclusive zone 0 keeps us out of the bar's
+        // reserved area; the input region stays empty unless draw mode is on.
+        let layer = self.layer_shell.create_layer_surface(qh, surface, Layer::Top, Some("sand-desktop"), Some(&output));
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-        layer.set_exclusive_zone(-1);
+        layer.set_exclusive_zone(0);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         layer.set_size(0, 0);
         if let Ok(region) = Region::new(&self.compositor) {
@@ -537,11 +800,12 @@ impl OutputHandler for App {
             surface: None,
             format: wgpu::TextureFormat::Bgra8Unorm,
             sim: None,
-            rects: Vec::new(),
+            wins: Vec::new(),
             fullscreen: false,
             blanked: false,
             running: true,
             idle_steps: 0,
+            wind_left: 0,
             edits: Vec::new(),
             frame_pending: false,
             dirty: true,
@@ -558,6 +822,7 @@ impl OutputHandler for App {
             let mut o = self.outs.remove(i);
             o.sim = None;
             o.surface = None;
+            self.dissolves.retain(|d| d.out != i);
         }
     }
 }
@@ -568,6 +833,7 @@ impl LayerShellHandler for App {
             let mut o = self.outs.remove(i);
             o.sim = None;
             o.surface = None;
+            self.dissolves.retain(|d| d.out != i);
         }
     }
     fn configure(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface, cfg: LayerSurfaceConfigure, _: u32) {
@@ -616,11 +882,12 @@ impl PointerHandler for App {
             }
             let o = &mut self.outs[i];
             let p = e.position;
+            let cell = |q: (f64, f64)| ((q.0 / c) as f32, (q.1 / c) as f32);
             match e.kind {
                 PointerEventKind::Press { button: BTN_LEFT, .. } => {
                     o.pressed = true;
                     o.last_ptr = p;
-                    o.edits.push(Edit::Carve(((p.0 / c) as f32, (p.1 / c) as f32), ((p.0 / c) as f32, (p.1 / c) as f32)));
+                    o.edits.push(Edit::Carve(cell(p), cell(p)));
                 }
                 PointerEventKind::Release { button: BTN_LEFT, .. } | PointerEventKind::Leave { .. } => {
                     o.pressed = false;
@@ -631,11 +898,11 @@ impl PointerHandler for App {
                         continue;
                     }
                     o.last_ptr = p;
-                    o.edits.push(Edit::Carve(((a.0 / c) as f32, (a.1 / c) as f32), ((p.0 / c) as f32, (p.1 / c) as f32)));
+                    o.edits.push(Edit::Carve(cell(a), cell(p)));
                 }
                 _ => continue,
             }
-            self.wake(i);
+            self.gust(i);
         }
     }
 }
@@ -662,6 +929,12 @@ fn run() -> i32 {
     QH.with(|q| *q.borrow_mut() = Some(qh.clone()));
     let compositor = CompositorState::bind(&globals, &qh).expect("wl_compositor");
     let layer_shell = LayerShell::bind(&globals, &qh).expect("zwlr_layer_shell_v1");
+    let shm = Shm::bind(&globals, &qh).expect("wl_shm");
+    let export = globals.bind(&qh, 1..=2, capture::ManagerData).ok();
+    eprintln!(
+        "sand-desktop: window capture: {}",
+        if export.is_some() { "hyprland_toplevel_export_v1" } else { "unavailable" }
+    );
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
     let mut app = App {
         registry: RegistryState::new(&globals),
@@ -669,20 +942,28 @@ fn run() -> i32 {
         seat_state: SeatState::new(&globals, &qh),
         compositor,
         layer_shell,
+        shm,
         conn: conn.clone(),
         pointer: None,
         gpu: None,
         cfg: Config::load(),
         pal: Palette::load(),
         outs: Vec::new(),
-        mons: hypr::query().unwrap_or_default(),
+        mons: HashMap::new(),
         draw: false,
         rng: Rng::new(seed),
         exit: false,
-        hypr_due: None,
-        follow_due: None,
+        poll_due: None,
+        track_until: None,
         theme_due: None,
+        capturer: Capturer::new(export),
+        cache: HashMap::new(),
+        dissolving: HashSet::new(),
+        dissolves: Vec::new(),
+        active: hypr::active_window().unwrap_or(0),
+        known: HashMap::new(),
     };
+    app.refresh_hypr();
     eprintln!("sand-desktop: config {:?}", app.cfg);
     hypr::spawn_events(bus.clone());
     bus::spawn_theme(bus.clone(), config::theme_dir());
@@ -712,10 +993,8 @@ fn run() -> i32 {
         ];
         let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
         if let Some(g) = guard {
-            if n > 0 && fds[0].revents & libc::POLLIN != 0 {
-                if g.read().is_err() {
-                    break;
-                }
+            if n > 0 && fds[0].revents & libc::POLLIN != 0 && g.read().is_err() {
+                break;
             }
         }
         if fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
@@ -742,10 +1021,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         Some("ctl") => bus::ctl_client(&args[1..]),
+        Some("debug-render") => debug::main(&args[1..]),
         None | Some("run") => run(),
         _ => {
             eprintln!(
-                "usage: sand-desktop [run]\n       sand-desktop ctl draw on|off|toggle | carve x1 y1 x2 y2 | status | quit"
+                "usage: sand-desktop [run]\n       sand-desktop ctl draw on|off|toggle | carve X1 Y1 X2 Y2 | pour X Y AMOUNT | dissolve [ADDRESS|active] | status | quit"
             );
             2
         }

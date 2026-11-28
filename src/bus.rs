@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub enum Msg {
-    Hypr,
+    /// Hyprland event name and data (e.g. "closewindow", "559e532b9000").
+    Hypr(String, String),
     Theme,
     Ctl(String, Sender<String>),
 }

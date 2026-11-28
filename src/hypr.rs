@@ -11,6 +11,7 @@ use crate::bus::{Bus, Msg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
+    pub addr: u64,
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -19,8 +20,13 @@ pub struct Rect {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MonState {
+    /// Visible windows, bottom to top (tiled first, floating after).
     pub rects: Vec<Rect>,
     pub fullscreen: bool,
+}
+
+pub fn parse_addr(s: &str) -> Option<u64> {
+    u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
 }
 
 fn sock_dir() -> Option<PathBuf> {
@@ -39,7 +45,18 @@ pub fn request(cmd: &str) -> std::io::Result<String> {
     Ok(out)
 }
 
-/// Visible window rects (monitor-relative, logical px) and fullscreen state per monitor name.
+/// Run a Hyprland (Lua) dispatcher, e.g. `hl.dsp.window.close({ window = "address:0x1" })`.
+pub fn dispatch(lua: &str) -> std::io::Result<String> {
+    request(&format!("dispatch {lua}"))
+}
+
+pub fn active_window() -> Option<u64> {
+    let v: Value = serde_json::from_str(&request("j/activewindow").ok()?).ok()?;
+    v["address"].as_str().and_then(parse_addr)
+}
+
+/// Visible window rects (relative to the monitor's non-reserved area, i.e. our layer surface,
+/// logical px) and fullscreen state per monitor name.
 pub fn query() -> std::io::Result<HashMap<String, MonState>> {
     let mons: Value = serde_json::from_str(&request("j/monitors")?).map_err(std::io::Error::other)?;
     let clients: Value =
@@ -50,11 +67,13 @@ pub fn query() -> std::io::Result<HashMap<String, MonState>> {
     for m in mons.as_array().unwrap_or(&empty) {
         let name = m["name"].as_str().unwrap_or_default().to_string();
         let mid = m["id"].as_i64().unwrap_or(-1);
-        let mx = m["x"].as_i64().unwrap_or(0) as i32;
-        let my = m["y"].as_i64().unwrap_or(0) as i32;
+        let res = &m["reserved"];
+        let mx = m["x"].as_i64().unwrap_or(0) as i32 + res[0].as_i64().unwrap_or(0) as i32;
+        let my = m["y"].as_i64().unwrap_or(0) as i32 + res[1].as_i64().unwrap_or(0) as i32;
         let ws = m["activeWorkspace"]["id"].as_i64().unwrap_or(i64::MIN);
         let special = m["specialWorkspace"]["name"].as_str().unwrap_or_default();
         let mut st = MonState::default();
+        let mut floating = Vec::new();
         for c in clients {
             if c["monitor"].as_i64() != Some(mid)
                 || c["mapped"].as_bool() == Some(false)
@@ -74,15 +93,21 @@ pub fn query() -> std::io::Result<HashMap<String, MonState>> {
             let at = &c["at"];
             let sz = &c["size"];
             let r = Rect {
+                addr: c["address"].as_str().and_then(parse_addr).unwrap_or(0),
                 x: at[0].as_i64().unwrap_or(0) as i32 - mx,
                 y: at[1].as_i64().unwrap_or(0) as i32 - my,
                 w: sz[0].as_i64().unwrap_or(0) as i32,
                 h: sz[1].as_i64().unwrap_or(0) as i32,
             };
             if r.w > 0 && r.h > 0 {
-                st.rects.push(r);
+                if c["floating"].as_bool() == Some(true) {
+                    floating.push(r);
+                } else {
+                    st.rects.push(r);
+                }
             }
         }
+        st.rects.extend(floating);
         out.insert(name, st);
     }
     Ok(out)
@@ -117,9 +142,9 @@ pub fn spawn_events(bus: Bus) {
                 if let Ok(s) = UnixStream::connect(dir.join(".socket2.sock")) {
                     for line in BufReader::new(s).lines() {
                         let Ok(line) = line else { break };
-                        let ev = line.split(">>").next().unwrap_or_default();
+                        let (ev, data) = line.split_once(">>").unwrap_or((&line, ""));
                         if EVENTS.contains(&ev) {
-                            bus.send(Msg::Hypr);
+                            bus.send(Msg::Hypr(ev.to_string(), data.to_string()));
                         }
                     }
                 }

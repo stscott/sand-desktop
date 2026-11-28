@@ -1,6 +1,12 @@
 // Falling sand on a Margolus neighbourhood: each invocation owns one 2x2 block and only writes
-// inside it, so grains are never duplicated or lost. Block offsets alternate every step.
-// Cells: 0 empty, 1 wall, >= 2 grain.
+// inside it, so grains are never duplicated or lost. Block offsets cycle every pass.
+// Cells: 0 empty, >= 2 grain (bit 31 = packed by carving). Out of bounds reads as solid (1).
+//
+// Cells inside a window rect are slippery glass tilted toward the window's nearer side edge
+// (and slightly down): grains there never rest, they slide off. Elsewhere normal sand rules.
+//
+// Reads of cells outside the block belong to neighbouring blocks; a stale read only changes
+// timing, never conservation, since every block writes only its own cells.
 
 struct Params {
     w: u32,
@@ -8,14 +14,30 @@ struct Params {
     ox: u32,
     oy: u32,
     seed: u32,
-    repose: u32,
+    wind: f32,
+    loose: f32,
+    slip: f32,
+};
+
+struct Win {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+};
+
+struct Wins {
+    n: u32,
+    _p0: u32,
     _p1: u32,
     _p2: u32,
+    r: array<Win, 64>,
 };
 
 @group(0) @binding(0) var<storage, read_write> grid: array<u32>;
 @group(0) @binding(1) var<storage, read_write> moved: atomic<u32>;
 @group(0) @binding(2) var<uniform> p: Params;
+@group(0) @binding(3) var<storage, read> wins: Wins;
 
 fn hash(x: u32) -> u32 {
     var v = x;
@@ -25,6 +47,10 @@ fn hash(x: u32) -> u32 {
     v *= 0x846ca68bu;
     v ^= v >> 16u;
     return v;
+}
+
+fn unit(h: u32) -> f32 {
+    return f32(h >> 8u) / 16777216.0;
 }
 
 fn inb(x: i32, y: i32) -> bool {
@@ -52,14 +78,53 @@ fn packed(v: u32) -> bool {
     return v >= 0x80000000u;
 }
 
-fn sticky(v: u32) -> bool {
-    if p.repose >= 3u {
-        return true;
+// Loose grains creep over 1-cell steps (holding ~27 deg); the rest stop at 45 deg. The mix
+// gives a rough ~30-34 deg angle of repose.
+fn loose(v: u32) -> bool {
+    return unit(hash((v & 0x7fffffffu) ^ 0x5bd1e995u)) < p.loose;
+}
+
+// 0: not on a window; -1/+1: glass tilting left/right; 2: glass tilting straight down
+// (window spans the whole width). The last window listed (topmost) wins.
+fn slip_dir(x: i32, y: i32) -> i32 {
+    var s = 0;
+    for (var i = 0u; i < wins.n; i++) {
+        let r = wins.r[i];
+        if x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1 {
+            let left_open = r.x0 > 0;
+            let right_open = r.x1 < i32(p.w);
+            if left_open && (!right_open || x * 2 < r.x0 + r.x1) {
+                s = -1;
+            } else if right_open {
+                s = 1;
+            } else {
+                s = 2;
+            }
+        }
     }
-    if p.repose == 2u {
-        return (hash((v & 0x7fffffffu) ^ 0x5bd1e995u) & 1u) == 1u;
+    return s;
+}
+
+// Grains pouring off a window's side keep some sideways momentum: airborne grains within
+// MARGIN cells outside a side edge (from the window's top down to MARGIN below it) drift
+// outward, strongest right at the edge. Returns (direction, strength 0..1).
+const MARGIN: i32 = 48;
+fn edge_drift(x: i32, y: i32) -> vec2<f32> {
+    var best = vec2<f32>(0.0, 0.0);
+    for (var i = 0u; i < wins.n; i++) {
+        let r = wins.r[i];
+        if y < r.y0 || y >= r.y1 + MARGIN {
+            continue;
+        }
+        if x < r.x0 && x >= r.x0 - MARGIN {
+            let s = 1.0 - f32(r.x0 - x) / f32(MARGIN);
+            if s > best.y { best = vec2<f32>(-1.0, s); }
+        } else if x >= r.x1 && x < r.x1 + MARGIN {
+            let s = 1.0 - f32(x - r.x1 + 1) / f32(MARGIN);
+            if s > best.y { best = vec2<f32>(1.0, s); }
+        }
     }
-    return false;
+    return best;
 }
 
 @compute @workgroup_size(8, 8)
@@ -70,51 +135,132 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let r = hash(id.x * 73856093u ^ id.y * 19349663u ^ p.seed);
-    // Random mirror so slides have no left/right bias.
+    // Random mirror so moves have no left/right bias.
     var lx = bx;
     var rx = bx + 1;
     if (r & 1u) == 1u {
         lx = bx + 1;
         rx = bx;
     }
+    let dir = rx - lx;
     let a0 = cell_at(lx, by);
     let b0 = cell_at(rx, by);
-    let c0 = cell_at(lx, by + 1);
-    let d0 = cell_at(rx, by + 1);
     if !sand(a0) && !sand(b0) {
         return;
     }
+    let c0 = cell_at(lx, by + 1);
+    let d0 = cell_at(rx, by + 1);
     var a = a0;
     var b = b0;
     var c = c0;
     var d = d0;
 
-    // Packed grains (pressed groove walls) hang on while both sideways neighbours are filled,
-    // like damp sand; the outer neighbour lies in another block (read-only, see below).
-    let hold_a = packed(a0) && b0 != 0u && cell_at(2 * lx - rx, by) != 0u;
-    let hold_b = packed(b0) && a0 != 0u && cell_at(2 * rx - lx, by) != 0u;
+    let sa = slip_dir(lx, by);
+    let sb = slip_dir(rx, by);
+    let go = unit(hash(r ^ 0x27d4eb2fu)) < p.slip;
+    let tilt_down = unit(hash(r ^ 0x165667b1u)) < 0.4;
+    let fall = unit(hash(r ^ 0x85ebca6bu)) < 0.6;
 
-    // Straight down.
-    if sand(a) && c == 0u && !hold_a {
-        c = a;
+    // Glass: unsupported grains slide along the tilted pane, mostly sideways with a slight
+    // downward tilt. Supported grains (on a heap) only move downhill toward the edge: into
+    // the diagonal below, or sideways when the ground drops away just beyond. So every move
+    // loses height or heads for a drop, and a heap jammed against a window comes to rest.
+    if sa != 0 && sand(a) && go {
+        let free = c == 0u;
+        if sa == 2 {
+            if free { c = a; a = 0u; }
+        } else if sa == dir {
+            if d == 0u && (tilt_down || !free) {
+                d = a; a = 0u;
+            } else if b == 0u && (free || cell_at(rx + dir, by + 1) == 0u) {
+                b = a; a = 0u;
+            } else if d == 0u {
+                d = a; a = 0u;
+            } else if free {
+                c = a; a = 0u;
+            }
+        } else if free && fall {
+            c = a; a = 0u;
+        }
+    }
+    if sb != 0 && sand(b) && go {
+        let free = d == 0u;
+        if sb == 2 {
+            if free { d = b; b = 0u; }
+        } else if sb == -dir {
+            if c == 0u && (tilt_down || !free) {
+                c = b; b = 0u;
+            } else if a == 0u && (free || cell_at(lx - dir, by + 1) == 0u) {
+                a = b; b = 0u;
+            } else if c == 0u {
+                c = b; b = 0u;
+            } else if free {
+                d = b; b = 0u;
+            }
+        } else if free && fall {
+            d = b; b = 0u;
+        }
+    }
+
+    // Desktop sand (grains whose cell is not glass).
+    // Desktop sand rules apply off the glass, and to glass grains that could not slide but
+    // are supported from below (a heap grown up into a window rests like a heap).
+    let da = sand(a) && a == a0 && (sa == 0 || c != 0u);
+    let db = sand(b) && b == b0 && (sb == 0 || d != 0u);
+    // Packed grains (pressed groove walls) hang on while both sideways neighbours are filled.
+    let hold_a = packed(a) && b != 0u && cell_at(lx - dir, by) != 0u;
+    let hold_b = packed(b) && a != 0u && cell_at(rx + dir, by) != 0u;
+    var a_moved = false;
+    // Free fall, fanning out a little so pouring streams spread into curtains instead of
+    // queueing in one column.
+    let roll = unit(hash(r ^ 0x4cf5ad43u));
+    var fan_a = roll < 0.25;
+    var fan_b = fan_a;
+    if (da || db) && wins.n > 0u {
+        let ea = edge_drift(lx, by);
+        let eb = edge_drift(rx, by);
+        if ea.y > 0.0 {
+            fan_a = i32(ea.x) == dir && roll < 0.25 + 0.7 * ea.y;
+        }
+        if eb.y > 0.0 {
+            fan_b = i32(eb.x) == -dir && roll < 0.25 + 0.7 * eb.y;
+        }
+    }
+    if da && c == 0u && !hold_a {
+        if fan_a && d == 0u {
+            d = a;
+        } else {
+            c = a;
+        }
         a = 0u;
+        a_moved = true;
     }
-    if sand(b) && d == 0u && !hold_b {
-        d = b;
+    var b_moved = false;
+    if db && d == 0u && !hold_b {
+        if fan_b && c == 0u {
+            c = b;
+        } else {
+            d = b;
+        }
         b = 0u;
+        b_moved = true;
     }
-    // Diagonal slide with an angle of repose. A "sticky" grain only slides when the cell under
-    // the target is open too (2:1 slopes hold); a loose one slides whenever the target is open
-    // (45 deg). repose 1: all loose; 2: grains are sticky by a per-grain coin flip, giving
-    // rough natural slopes between the two; 3: all sticky. Packed grains never slide. The cells
-    // outside the block belong to neighbouring blocks; a stale read only changes timing, never
-    // conservation, since each block writes only its own cells.
-    if sand(a) && !packed(a) && c != 0u && d == 0u && b != 1u && (!sticky(a) || cell_at(rx, by + 2) == 0u) {
+    // Diagonal slide off a 2-cell drop (45 deg), probabilistic so slopes come out rough.
+    let slide = unit(hash(r ^ 0x68e31da4u)) < 0.85;
+    if da && !a_moved && slide && !packed(a) && c != 0u && d == 0u {
         d = a;
         a = 0u;
-    } else if sand(b) && !packed(b) && d != 0u && c == 0u && a != 1u && (!sticky(b) || cell_at(lx, by + 2) == 0u) {
+    } else if db && !b_moved && slide && !packed(b) && d != 0u && c == 0u {
         c = b;
         b = 0u;
+    } else if da && sa == 0 && sb == 0 && !a_moved && !packed(a) && b == 0u && c != 0u && d != 0u && loose(a) {
+        // Surface creep: step sideways onto the neighbour when the ground keeps falling away
+        // one column further (a 1-cell step over 2 columns is steeper than ~27 deg).
+        if cell_at(rx + dir, by + 1) == 0u && cell_at(rx + dir, by) == 0u
+            && unit(hash(r ^ 0x1b873593u)) < 0.9 {
+            b = a;
+            a = 0u;
+        }
     }
 
     if a != a0 || b != b0 || c != c0 || d != d0 {
