@@ -8,7 +8,8 @@ use crate::gpu::{CreatureFrame, Gpu, Sim, StepParams};
 use crate::grid::{Grid, Rng};
 
 const W: u32 = 3840;
-const H: u32 = 2160;
+/// The live surface: 4K less the bar.
+const H: u32 = 2134;
 
 struct Opts {
     scenario: String,
@@ -554,9 +555,12 @@ pub fn main(args: &[String]) -> i32 {
                 }
                 eprintln!("colony grown in {t} ticks: {} | {} tunnel cells open", col.summary(), col.tunnel_cells().count());
                 rig.snapshot(&p("colony"));
-                // The sim runs (as during any visit): the tunnels and the mound must hold.
+                // The sim runs (as during any visit): how many tunnel cells stay open.
                 rig.run(900);
-                rig.ant_tick(&mut col, &mut view, &mut rng, None);
+                // Two ticks: the first reads the grid back, the second sees what caved in.
+                for _ in 0..2 {
+                    rig.ant_tick(&mut col, &mut view, &mut rng, None);
+                }
                 eprintln!("after a sim run: {} tunnel cells open", col.tunnel_cells().count());
                 rig.snapshot(&p("colony-simrun"));
                 colony = Some(col);
@@ -579,7 +583,7 @@ pub fn main(args: &[String]) -> i32 {
                 for f in 0..frames {
                     rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
                     if let Some(col) = colony.as_mut().filter(|_| f % ant_every == 0) {
-                        zoo.hunt_ants(col, c as f32);
+                        zoo.hunt_ants(col, c as f32, &rig.heights, rig.sim.gh as i32);
                         let flee = zoo.danger().map(|(x, y, r)| (x / c as f32, y / c as f32, r / c as f32));
                         rig.ant_tick(col, &mut view, &mut rng, flee);
                     }
@@ -613,7 +617,7 @@ pub fn main(args: &[String]) -> i32 {
             if let Some(col) = colony.as_mut() {
                 // The survivors come back and repair (accelerated: 10 ticks = 1 s).
                 for k in 1..=3000 {
-                    zoo.hunt_ants(col, c as f32);
+                    zoo.hunt_ants(col, c as f32, &rig.heights, rig.sim.gh as i32);
                     rig.ant_tick(col, &mut view, &mut rng, None);
                     if k % 1000 == 0 {
                         eprintln!("repair tick {k}: {}", col.summary());

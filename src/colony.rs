@@ -102,6 +102,10 @@ pub struct Colony {
     /// Ants lost to hunters, not yet replaced (one comes back per 60 grains dug).
     #[serde(default)]
     lost: u32,
+    /// The surface row (cells) of every grid column, for ants that fled the colony's rect
+    /// and run on the open sand (empty: they cannot leave it).
+    #[serde(skip)]
+    pub ground: Vec<i32>,
 }
 
 /// Snapshot of the colony rectangle (cells, row-major) as last read back.
@@ -190,6 +194,7 @@ impl Colony {
             scare: None,
             eaten: 0,
             lost: 0,
+            ground: Vec::new(),
         };
         // Shaft: from the entrance down at a steep slant, to most of the way to the floor.
         let deep = (depth as f32 * 0.7).clamp(14.0, 120.0);
@@ -284,7 +289,8 @@ impl Colony {
         let x = if left { self.x0 + 2 } else { self.x0 + self.w - 3 };
         self.ants.push(Ant {
             x,
-            y: self.y0,
+            // On the sand if the surface is known (else the next tick drops it there).
+            y: self.ground.get(x as usize).map_or(self.y0, |&g| (g - 1).max(self.y0)),
             dx: if left { 1 } else { -1 },
             dy: 0,
             carry: 0,
@@ -329,29 +335,43 @@ impl Colony {
 
     /// A spot beside the entrance where a dropped grain will rest. Grains go on the lowest
     /// nearby column (weighted toward the entrance), so the spoil builds a cone-shaped mound
-    /// instead of towers.
+    /// instead of towers. The mound is kept gentle (a grain never makes a column stand more
+    /// than one cell above the columns two away, unless it fills a hollow) and starts a few
+    /// cells out, so when the sand sim runs it does not slump into the entrance.
     fn mound_spot(&mut self, view: &View, rng: &mut Rng) -> Option<(i32, i32)> {
         self.mound_flip = !self.mound_flip;
-        let reach = 8 + (self.dug_total as f32).sqrt() as i32;
+        let reach = 14 + (self.dug_total as f32).sqrt() as i32;
         let mut best: Option<(f32, i32, i32)> = None;
-        for side in [1, -1] {
-            for k in 6..=reach {
-                let x = self.entrance.0 + side * k;
-                let y = view.surface(x) - 1;
-                if view.filled(x, y) || !view.filled(x, y + 1) {
-                    continue;
+        for strict in [true, false] {
+            for side in [1, -1] {
+                for k in (if strict { 9 } else { 14 })..=(if strict { reach } else { reach * 2 }) {
+                    let x = self.entrance.0 + side * k;
+                    let y = view.surface(x) - 1;
+                    if view.filled(x, y) || !view.filled(x, y + 1) {
+                        continue;
+                    }
+                    if self.ants.iter().any(|a| (a.x - x).abs() <= 1 && (a.y - y).abs() <= 1) {
+                        continue;
+                    }
+                    // Only on a column no higher than its neighbours two either side: the
+                    // grain makes at most a one-cell step over two columns (~27 deg, the
+                    // angle the sand holds).
+                    let gentle = [-2, -1, 1, 2].iter().all(|&d| view.surface(x + d) <= y + 1);
+                    if strict && !gentle {
+                        continue;
+                    }
+                    let stable = view.filled(x - 1, y + 1) && view.filled(x + 1, y + 1);
+                    // Lower ground first (bigger y), closer to the entrance first, stable spots
+                    // strongly preferred, a little randomness so both sides grow.
+                    let score = y as f32 - 0.55 * k as f32 + if stable { 6.0 } else { 0.0 } + rng.f() * 1.5
+                        + if (side == 1) == self.mound_flip { 0.5 } else { 0.0 };
+                    if best.is_none_or(|b| score > b.0) {
+                        best = Some((score, x, y));
+                    }
                 }
-                if self.ants.iter().any(|a| (a.x - x).abs() <= 1 && (a.y - y).abs() <= 1) {
-                    continue;
-                }
-                let stable = view.filled(x - 1, y + 1) && view.filled(x + 1, y + 1);
-                // Lower ground first (bigger y), closer to the entrance first, stable spots
-                // strongly preferred, a little randomness so both sides grow.
-                let score = y as f32 - 0.55 * k as f32 + if stable { 6.0 } else { 0.0 } + rng.f() * 1.5
-                    + if (side == 1) == self.mound_flip { 0.5 } else { 0.0 };
-                if best.is_none_or(|b| score > b.0) {
-                    best = Some((score, x, y));
-                }
+            }
+            if best.is_some() {
+                break;
             }
         }
         best.map(|b| (b.1, b.2))
@@ -406,9 +426,53 @@ impl Colony {
         }
         let entrance = self.entrance;
         let n_ants = self.ants.len();
+        let (x0, w) = (self.x0, self.w);
+        let inside = |x: i32| x > x0 + 1 && x < x0 + w - 2;
+        let can_leave = !self.ground.is_empty();
         for i in 0..n_ants {
             let mut ant = self.ants[i].clone();
             ant.phase = (ant.phase + 0.37) % 1.0;
+            // Out on the open sand beyond the colony (fled from a hunter): run well away,
+            // then once it is safe walk home along the surface.
+            if !inside(ant.x) {
+                let step = match self.scare {
+                    Some((sx, _)) => {
+                        let away = if ant.x as f32 >= sx { 1 } else { -1 };
+                        let far = 160.0 + (i % 6) as f32 * 30.0;
+                        if (ant.x as f32 - sx).abs() < far { away * 3 } else { 0 }
+                    }
+                    None => {
+                        if ant.x < entrance.0 { 2 } else { -2 }
+                    }
+                };
+                let gw = self.ground.len().max(2) as i32;
+                ant.x = (ant.x + step).clamp(1, gw - 2);
+                ant.dx = step.signum();
+                ant.dy = 0;
+                if let Some(&r) = self.ground.get(ant.x as usize) {
+                    ant.y = r - 1;
+                }
+                if inside(ant.x) {
+                    ant.y = view.surface(ant.x) - 1;
+                    ant.task = Task::Arrive;
+                    ant.scared = false;
+                    ant.target = None;
+                    ant.path.clear();
+                }
+                self.ants[i] = ant;
+                continue;
+            }
+            // In the air (new arrivals start at the top of the rect, or the sand fell away
+            // under it): land on the first grain below at once rather than drifting down a
+            // cell per tick (with the ants asleep between ticks they hung in the air).
+            if !view.filled(ant.x, ant.y) && !view.walkable(ant.x, ant.y) {
+                let mut y = ant.y.max(self.y0);
+                while y < self.y0 + self.h - 1 && !view.filled(ant.x, y + 1) {
+                    y += 1;
+                }
+                ant.y = y;
+                ant.path.clear();
+            }
             // Covered by sand (a collapse, or a grain landed on us): climb out if there is room
             // next to us, else burrow up through the loose sand toward the surface.
             if view.filled(ant.x, ant.y) {
@@ -431,9 +495,21 @@ impl Colony {
             }
             // Scared: up and out of the colony, then scatter along the surface.
             if let Some((sx, _)) = self.scare {
+                // Out through the side of the colony away from it (if the open sand beyond
+                // is known), else to the surface a little way off.
                 let far = 60.0 + (i % 6) as f32 * 15.0;
-                let goal = |x: i32, y: i32| y < view.surface(x) && (x as f32 - sx).abs() > far;
-                if !goal(ant.x, ant.y) {
+                let left = (ant.x as f32) < sx;
+                let goal = |x: i32, y: i32| {
+                    y < view.surface(x)
+                        && if can_leave { if left { x <= x0 + 3 } else { x >= x0 + w - 4 } } else { (x as f32 - sx).abs() > far }
+                };
+                if goal(ant.x, ant.y) && can_leave {
+                    // Off the edge onto the open sand.
+                    ant.x = if left { x0 + 1 } else { x0 + w - 2 };
+                    ant.dx = if left { -1 } else { 1 };
+                    ant.scared = true;
+                    ant.path.clear();
+                } else if !goal(ant.x, ant.y) {
                     if !ant.scared || ant.path.is_empty() {
                         ant.scared = true;
                         ant.path = Self::path(view, (ant.x, ant.y), goal, 25_000).unwrap_or_default();
@@ -598,19 +674,45 @@ impl Colony {
             }
             self.ants[i] = ant;
         }
-        // Pack the walls around freshly dug cells so the tunnels hold.
-        let mut out = Vec::new();
-        for (i, op) in &ops {
-            out.push(*op);
-            if op[2] == OP_TAKE {
-                for (dx, dy) in [(0, -1), (1, -1), (-1, -1), (1, 0), (-1, 0), (0, 1), (1, 1), (-1, 1)] {
-                    let (x, y) = (op[0] as i32 + dx, op[1] as i32 + dy);
-                    if !self.plan.contains(&(x, y)) && y > 0 {
-                        out.push([x as u32, y as u32, OP_PACK, 0]);
-                    }
+        // The ants' own operations first (packs are cut first if there are too many), then
+        // packing to help the tunnels hold when the sand sim runs: two cells of wall around every
+        // dug cell (planned cells too: an unpacked grain slides into the tunnel, and taking a
+        // packed grain works the same), and a rim around the shaft mouth so the surface sand
+        // there cannot slide in.
+        let mut out: Vec<Op> = ops.iter().map(|(_, op)| *op).collect();
+        let mut packed = HashSet::new();
+        let mut pack = |out: &mut Vec<Op>, x: i32, y: i32| {
+            let in_view = x >= view.x0 && x < view.x0 + view.w && y > view.y0 && y < view.y0 + view.h;
+            if out.len() < MAX_OPS && in_view && packed.insert((x, y)) {
+                let v = view.get(x, y);
+                if v != 0 && v & 0x8000_0000 == 0 {
+                    out.push([x as u32, y as u32, OP_PACK, 0]);
                 }
             }
-            let _ = i;
+        };
+        let ring = |c: (i32, i32)| (-2..=2).flat_map(move |dy| (-2..=2).map(move |dx| (c.0 + dx, c.1 + dy)));
+        for (_, op) in &ops {
+            if op[2] == OP_TAKE {
+                for (x, y) in ring((op[0] as i32, op[1] as i32)) {
+                    // Just dug: the view does not have it yet; pack what is there.
+                    pack(&mut out, x, y);
+                }
+            }
+        }
+        let (ex, _) = self.entrance;
+        for x in ex - 7..=ex + 7 {
+            let s = view.surface(x);
+            for y in s..s + 4 {
+                pack(&mut out, x, y);
+            }
+        }
+        for &c in &self.dug {
+            if out.len() >= MAX_OPS {
+                break;
+            }
+            for (x, y) in ring(c) {
+                pack(&mut out, x, y);
+            }
         }
         out.truncate(MAX_OPS);
         self.pending = ops;
@@ -708,6 +810,12 @@ impl Colony {
     /// Dug tunnel cells (open, as of the last tick).
     pub fn tunnel_cells(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
         self.dug.iter().copied()
+    }
+
+    /// Some ants are out on the open sand beyond the colony's rect (the full surface has
+    /// to redraw to show them).
+    pub fn ants_outside(&self) -> bool {
+        self.ants.iter().any(|a| a.x <= self.x0 + 1 || a.x >= self.x0 + self.w - 2)
     }
 
     /// Ants eaten by a hunter since the last call.

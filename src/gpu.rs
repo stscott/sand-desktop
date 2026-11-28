@@ -841,8 +841,10 @@ impl Sim {
             pass.dispatch_workgroups(self.gw.div_ceil(8), self.gh.div_ceil(8), 1);
         }
         let [sand, creature_pipe, particle_pipe, ant_pipe] = gpu.render_pipelines(format);
-        let draws = [(target, &self.render_bg, pane.is_none()), (pane, &self.pane_bg, true)];
-        for (tex, bgp, ants) in draws {
+        // Ants are drawn on the full surface too: there only those outside the cut (the colony
+        // pane draws its own), e.g. ants that fled out onto the open sand.
+        let draws = [(target, &self.render_bg), (pane, &self.pane_bg)];
+        for (tex, bgp) in draws {
             let Some(tex) = tex else { continue };
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -873,7 +875,7 @@ impl Sim {
                     rp.set_pipeline(&particle_pipe);
                     rp.draw(0..6, 0..cf.particles.len() as u32);
                 }
-                if ants && !cf.ants.is_empty() {
+                if !cf.ants.is_empty() {
                     rp.set_pipeline(&ant_pipe);
                     rp.draw(0..6, 0..cf.ants.len().min(MAX_ANTS_DRAWN) as u32);
                 }

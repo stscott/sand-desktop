@@ -1095,6 +1095,21 @@ impl App {
                 }
                 s
             }
+            ["ants", "grow", n] => {
+                // More ants for the colony right now (a demo, or the anteater's minimum).
+                let Ok(n) = n.parse::<usize>() else { return "error: ants grow N\n".into() };
+                let Some(o) = self.outs.first_mut() else { return "error: no outputs\n".into() };
+                let Some(c) = o.colony.as_mut() else { return "error: no colony (ctl ants spawn founds one)\n".into() };
+                c.spawn_more(n, &mut self.rng);
+                let count = c.ants.len();
+                self.ants_on = true;
+                persist::save_ants_on(true);
+                o.ant_sleep_until = None;
+                o.ant_awake_until = Instant::now() + Duration::from_secs_f32(self.cfg.ants_awake_secs);
+                o.dirty = true;
+                self.wake(0);
+                format!("{count} ants\n")
+            }
             ["ants", mode] => {
                 match *mode {
                     "on" => self.ants_on = true,
@@ -1112,8 +1127,10 @@ impl App {
                         o.ant_sleep_until = None;
                         o.ant_awake_until = Instant::now() + Duration::from_secs_f32(self.cfg.ants_awake_secs);
                     }
-                    _ => return "error: ants on|off|spawn\n".into(),
+                    _ => return "error: ants on|off|spawn|grow N\n".into(),
                 }
+                // The switch survives a restart.
+                persist::save_ants_on(self.ants_on);
                 for i in 0..self.outs.len() {
                     self.outs[i].dirty = true;
                     self.wake(i);
@@ -1143,7 +1160,7 @@ impl App {
                 self.exit = true;
                 "bye\n".into()
             }
-            _ => "error: commands: draw on|off|toggle, carve x1 y1 x2 y2, pour x y amount, feed [amount|all], pug, pet, ants on|off|spawn, dissolve <address|active>, status, quit\n".into(),
+            _ => "error: commands: draw on|off|toggle, carve x1 y1 x2 y2, pour x y amount, feed [amount|all], pug, pet, ants on|off|spawn|grow N, dissolve <address|active>, status, quit\n".into(),
         }
     }
 
@@ -1293,8 +1310,9 @@ impl App {
             }
             let cell = self.cfg.cell_px as f32 * o.scale as f32;
             let flee = o.zoo.danger().map(|(x, y, r)| (x / cell, y / cell, r / cell));
+            let gh = o.sim.as_ref().map_or(0, |s| s.gh as i32);
             let c = o.colony.as_mut().unwrap();
-            o.zoo.hunt_ants(c, cell);
+            o.zoo.hunt_ants(c, cell, &o.heights, gh);
             o.ant_rect = [c.x0, c.y0, c.w, c.h];
             o.ant_ops = if o.ant_view.len() == (c.w * c.h) as usize {
                 let view = View { cells: &o.ant_view, x0: c.x0, y0: c.y0, w: c.w, h: c.h };
@@ -1302,6 +1320,8 @@ impl App {
             } else {
                 Vec::new()
             };
+            // Ants that fled out onto the open sand are drawn on the full surface.
+            let outside = c.ants_outside();
             // The trunk shakes the colony once per visit.
             if let Some((fx, fy, _)) = flee {
                 if !o.colony_shaken && fx >= c.x0 as f32 && fx < (c.x0 + c.w) as f32 && fy >= c.y0 as f32 - 40.0 {
@@ -1316,6 +1336,9 @@ impl App {
             if o.pane.is_some() {
                 // Only the pane redraws, unless a full frame is coming anyway.
                 o.pane_dirty = true;
+                if outside {
+                    o.dirty = true;
+                }
                 if !o.frame_pending || o.last_tick.elapsed() > Duration::from_secs(1) {
                     self.tick(i);
                 }
@@ -1885,7 +1908,8 @@ fn run() -> i32 {
         libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
     }
-    app.ants_on = app.cfg.ants;
+    // `ctl ants on|off` (kept in the state dir) wins over the config.
+    app.ants_on = persist::load_ants_on().unwrap_or(app.cfg.ants);
     for s in creatures::REGISTRY {
         app.schedule_visit(s.name);
     }
@@ -1955,7 +1979,7 @@ fn main() {
         None | Some("run") => run(),
         _ => {
             eprintln!(
-                "usage: sand-desktop [run]\n       sand-desktop ctl draw on|off|toggle | carve X1 Y1 X2 Y2 | pour X Y AMOUNT | dissolve ADDRESS|active | feed [AMOUNT|all] | ants on|off|spawn | status | quit"
+                "usage: sand-desktop [run]\n       sand-desktop ctl draw on|off|toggle | carve X1 Y1 X2 Y2 | pour X Y AMOUNT | dissolve ADDRESS|active | feed [AMOUNT|all] | ants on|off|spawn|grow N | status | quit"
             );
             2
         }

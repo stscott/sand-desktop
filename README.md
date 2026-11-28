@@ -75,14 +75,17 @@ misbehaves only this process dies. It never runs inside omarchy-shell.
   several visits.
 - **Ants:** after `ants_after_mins` of undisturbed sand (or `ctl ants spawn`), a few ants walk
   in, found a colony in the deepest sand and dig: a slanted shaft, branches and chambers,
-  carrying one grain at a time up to a cone-shaped mound beside the entrance; more ants arrive
-  as it grows, up to `ants_max`. Tunnel walls are packed (they hold until disturbed). The ant
+  carrying one grain at a time up to a gentle cone-shaped mound a little way from the entrance;
+  more ants arrive as it grows, up to `ants_max` (`ctl ants grow N` adds N now). Tunnel walls
+  are packed two cells thick and the shaft mouth has a packed rim. The ant
   world is CPU-side; each ant tick applies its take/put operations on the GPU and reads back
   only the colony's region, so no simulation steps run while they dig, and only those frames
   are re-rendered (`ants_fps`, default 10). They work `ants_awake_secs`, then sleep
   `ants_sleep_secs` with no ticks at all. A pour, an elephant visit or a window over the
   colony collapses the tunnels; the ants burrow out and re-dig from the new surface. Ants run
-  from the trunk (and can be sucked up). They stop in fullscreen, while the screen is locked
+  from the trunk (and can be sucked up). The anteater (a surprise visitor that only comes to a
+  colony of 8 or more) wakes them, eats some, and the rest flee out across the open sand and
+  come back once it has gone. They stop in fullscreen, while the screen is locked
   or off (no frame callbacks), and while a window covers the colony.
 - **Surprise visitors** (`src/creatures/`): one file per creature plus its SDF drawing in
   `<name>.wgsl`, listed in `creatures/mod.rs` `REGISTRY`. Each comes at random
@@ -122,7 +125,8 @@ sand-desktop ctl feed [AMOUNT|all]     # call the elephant to eat AMOUNT grains 
 sand-desktop ctl visit NAME            # summon a visitor (pug, elephant, ...)
 sand-desktop ctl pug                   # same as visit pug
 sand-desktop ctl pet                   # pet the visitor on screen (same as a click on it)
-sand-desktop ctl ants on|off|spawn     # enable/pause the ants; spawn founds a colony now or adds 3 ants
+sand-desktop ctl ants on|off|spawn     # enable/pause the ants (kept across restarts); spawn founds a colony now or adds 3 ants
+sand-desktop ctl ants grow N           # add N ants to the colony now (and wake it)
 sand-desktop ctl status                # grid, state (active/idle/hidden), grains, steps, elephant, ants
 sand-desktop ctl quit
 sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike|elephant|ants|visit:NAME [--frames N] [--out PREFIX]

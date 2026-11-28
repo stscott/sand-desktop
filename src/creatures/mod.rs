@@ -432,8 +432,12 @@ impl Zoo {
         Zoo { cfg: cfg.clone(), current: None, wanted: 0, visits: 0, pets: 0, objects: Vec::new(), poop_news: false }
     }
 
-    /// Before an ant tick: show a hunting visitor the colony and apply its hunt.
-    pub fn hunt_ants(&mut self, colony: &mut crate::colony::Colony, cell: f32) {
+    /// Before an ant tick: show a hunting visitor the colony and apply its hunt. `heights`
+    /// (pile height per column, cells) and `gh` (grid rows) give the open sand ants that
+    /// flee the colony run on.
+    pub fn hunt_ants(&mut self, colony: &mut crate::colony::Colony, cell: f32, heights: &[u32], gh: i32) {
+        colony.ground.clear();
+        colony.ground.extend(heights.iter().map(|&h| gh - h as i32));
         let Some(c) = self.current.as_mut().filter(|c| c.hunts_ants()) else {
             colony.scare = None;
             colony.bite = None;

@@ -33,6 +33,21 @@ fn write_atomic(path: &PathBuf, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// The `ctl ants on|off` switch, kept across restarts (None: never set, use the config).
+pub fn load_ants_on() -> Option<bool> {
+    match std::fs::read_to_string(dir().join("ants")).ok()?.trim() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn save_ants_on(on: bool) {
+    if let Err(e) = write_atomic(&dir().join("ants"), if on { b"on\n" } else { b"off\n" }) {
+        eprintln!("sand-desktop: saving the ants switch: {e}");
+    }
+}
+
 pub fn save(name: &str, gw: u32, gh: u32, cells: &[u32], colony: Option<&Colony>) -> std::io::Result<()> {
     let mut bytes = Vec::with_capacity(16 + cells.len() * 4);
     bytes.extend_from_slice(MAGIC);

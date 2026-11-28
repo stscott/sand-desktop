@@ -393,6 +393,10 @@ fn vs_ant(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> Ant
         vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
     );
     let a = ants[n];
+    // Ants inside the cut are drawn by the colony pane, not here.
+    let ac = vec2<i32>(floor(vec2<f32>(a.x, a.y) / u.cell));
+    let k = u.cut;
+    let culled = ac.x >= k.x && ac.x < k.z && ac.y >= k.y && ac.y < k.w;
     let c = corners[i] * 1.25;
     // Keep the ant upright when it walks left: mirror instead of rotating upside down.
     var ang = a.angle;
@@ -403,7 +407,7 @@ fn vs_ant(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> Ant
     }
     let world = vec2<f32>(a.x, a.y) + rot(vec2<f32>(c.x * flip, c.y), ang) * a.size;
     var o: AntOut;
-    o.pos = to_ndc(world);
+    o.pos = select(to_ndc(world), vec4<f32>(-2.0, -2.0, 0.0, 1.0), culled);
     o.local = c;
     o.idx = n;
     return o;
