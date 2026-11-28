@@ -72,6 +72,22 @@ fn bt_ball(p: vec2<f32>) -> vec4<f32> {
         col = mix(u.brown.rgb, u.yellow.rgb, 0.5);
     }
     col *= 0.9 + 0.2 * f32((h >> 12u) & 255u) / 255.0;
+    // Rolled round a poop (cheek.z = its radius, w = nuggets): at first the nuggets show
+    // through the sand (poop_draw from cat.wgsl), then only a brown patch peeks out as it turns.
+    let core = rig.cheek.z;
+    if core > 0.0 {
+        let reveal = clamp(1.0 - (b.z - core) / (1.6 * core), 0.0, 1.0);
+        let speck = f32((h >> 20u) & 255u) / 255.0;
+        if reveal > 0.0 {
+            let up = core / 13.0;
+            let qp = q / up + vec2<f32>(-2.0, -9.0);
+            let a = reveal * select(0.55, 1.0, speck > 0.15 + 0.6 * (1.0 - reveal));
+            col = poop_draw(vec4<f32>(col, 1.0), qp, u32(rig.cheek.w), up, a).rgb;
+        }
+        let pd = length(q - vec2<f32>(0.5 * b.z, 0.0)) - 0.24 * b.z;
+        let spot = (1.0 - smoothstep(-2.0, 1.0, pd)) * (1.0 - reveal) * step(0.3, speck);
+        col = mix(col, vec3<f32>(0.4, 0.24, 0.11) * (0.85 + 0.3 * speck), spot);
+    }
     // Round and matte: lit from the upper left, darker toward the rim.
     let z = sqrt(max(1.0 - dot(q0, q0), 0.0));
     let lam = clamp(dot(vec3<f32>(q0.x, q0.y, z), normalize(vec3<f32>(-0.45, -0.65, 0.6))), 0.0, 1.0);

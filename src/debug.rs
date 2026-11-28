@@ -520,47 +520,56 @@ pub fn main(args: &[String]) -> i32 {
             rig.snapshot(&p("dug-out"));
         }
         v if v.starts_with("visit:") => {
-            // Any registered visitor: a heap, then `ctl visit <name>`; petted once at 4 s and
-            // three times at 9 s if it can be petted. A frame every SAND_SNAP_EVERY frames.
-            let name = &v["visit:".len()..];
+            // Registered visitors one after another (`visit:cat,beetle`): a heap, then `ctl visit
+            // <name>` for each, the sand settling in between and world objects (the cat's poop)
+            // carried over. A lone visitor is petted once at 4 s and three times at 9 s if it can
+            // be petted. A frame every SAND_SNAP_EVERY frames.
+            let names: Vec<&str> = v["visit:".len()..].split(',').collect();
+            // SAND_HEAP_X: where the heap is poured (px; default 1900, a bit left of centre).
+            let heap_x: f32 = std::env::var("SAND_HEAP_X").ok().and_then(|v| v.parse().ok()).unwrap_or(1900.0);
             rig.run(600);
             rig.edit(|g| {
-                g.pour(1900.0 / c as f32, 1500.0 / c as f32, 25_000, &mut rng);
+                g.pour(heap_x / c as f32, 1500.0 / c as f32, 25_000, &mut rng);
             });
             rig.run(500);
             let pal = Palette::load();
             let mut zoo = Zoo::new(&rig.cfg);
-            rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
-            let env = Env { heights: &rig.heights, colored: &rig.colored, cell: c as f32, w_px: W as f32, h_px: H as f32 };
-            if !zoo.visit(name, &env, &mut rng) {
-                eprintln!("debug-render: no creature {name}");
-                return 2;
-            }
-            let frames = if o.frames > 0 { o.frames } else { 60 * 40 };
             let every: u32 = std::env::var("SAND_SNAP_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
             let mut shot = 0;
-            let mut petted = [false; 4];
-            for f in 0..frames {
+            for (n, name) in names.iter().enumerate() {
+                if n > 0 {
+                    rig.run(300);
+                }
                 rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
-                let t = f as f32 / 60.0;
-                for (k, at) in [4.0f32, 9.0, 9.3, 9.6].iter().enumerate() {
-                    if !petted[k] && t >= *at {
-                        petted[k] = true;
-                        if let Some(b) = zoo.hitbox() {
-                            zoo.pet((b[0] * 0.3 + b[2] * 0.7, b[1] * 0.7 + b[3] * 0.3), false);
+                let env = Env { heights: &rig.heights, colored: &rig.colored, cell: c as f32, w_px: W as f32, h_px: H as f32 };
+                if !zoo.visit(name, &env, &mut rng) {
+                    eprintln!("debug-render: no creature {name}");
+                    return 2;
+                }
+                let frames = if o.frames > 0 { o.frames } else { 60 * 40 };
+                let mut petted = [names.len() > 1; 4];
+                for f in 0..frames {
+                    rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+                    let t = f as f32 / 60.0;
+                    for (k, at) in [4.0f32, 9.0, 9.3, 9.6].iter().enumerate() {
+                        if !petted[k] && t >= *at {
+                            petted[k] = true;
+                            if let Some(b) = zoo.hitbox() {
+                                zoo.pet((b[0] * 0.3 + b[2] * 0.7, b[1] * 0.7 + b[3] * 0.3), false);
+                            }
                         }
                     }
-                }
-                if f % 60 == 0 {
-                    eprintln!("t={t:.0}s {} hitbox {:?}", zoo.status().unwrap_or_default(), zoo.hitbox().map(|b| b.map(|v| v as i32)));
-                }
-                if f % every == 0 && zoo.active() {
-                    rig.snapshot(&p(&format!("{shot:03}")));
-                    shot += 1;
-                }
-                if !zoo.active() {
-                    eprintln!("{name} left after {t:.1} s, pets {}", zoo.pet_count());
-                    break;
+                    if f % 60 == 0 {
+                        eprintln!("t={t:.0}s {} hitbox {:?} objects {:?}", zoo.status().unwrap_or_default(), zoo.hitbox().map(|b| b.map(|v| v as i32)), zoo.objects);
+                    }
+                    if f % every == 0 && zoo.active() {
+                        rig.snapshot(&p(&format!("{shot:03}")));
+                        shot += 1;
+                    }
+                    if !zoo.active() {
+                        eprintln!("{name} left after {t:.1} s, pets {}", zoo.pet_count());
+                        break;
+                    }
                 }
             }
             rig.run(200);

@@ -70,6 +70,61 @@ fn cat_eye(col: vec4<f32>, p: vec2<f32>, c: vec2<f32>, r: f32, f: f32, coat: vec
     return o;
 }
 
+// A cartoon poop of `n` (1..3) nuggets drawn over `col`; q in units relative to its bottom
+// centre (y down), px = pixels per unit. Shared: the beetle draws the core of its ball with it.
+fn poop_nugget(col: vec4<f32>, q: vec2<f32>, c: vec2<f32>, r: vec2<f32>, px: f32, a: f32) -> vec4<f32> {
+    let d = sd_ellipse(q, c, r);
+    if d * px > 2.0 {
+        return col;
+    }
+    var cc = vec3<f32>(0.47, 0.29, 0.14);
+    // Rounder on top, a soft shine up-left, a dark outline.
+    cc *= 0.78 + 0.32 * clamp((c.y - q.y) / r.y * 0.5 + 0.5, 0.0, 1.0);
+    let hl = sd_ellipse(q, c + vec2<f32>(-0.35 * r.x, -0.42 * r.y), vec2<f32>(0.3 * r.x, 0.2 * r.y));
+    cc = mix(cc, vec3<f32>(0.86, 0.7, 0.52), (1.0 - smoothstep(-0.3, 0.5, hl)) * 0.7);
+    cc = mix(cc, vec3<f32>(0.2, 0.11, 0.05), smoothstep(-1.4 / px - 0.6, -0.2 / px, d));
+    return over(col, cc, cov(d * px) * a);
+}
+
+fn poop_draw(col0: vec4<f32>, q: vec2<f32>, n: u32, px: f32, a: f32) -> vec4<f32> {
+    var col = col0;
+    if n >= 2u {
+        col = poop_nugget(col, q, vec2<f32>(-8.5, -3.9), vec2<f32>(6.0, 3.9), px, a);
+    }
+    col = poop_nugget(col, q, vec2<f32>(0.0, -5.2), vec2<f32>(8.5, 5.2), px, a);
+    if n >= 3u {
+        col = poop_nugget(col, q, vec2<f32>(1.5, -11.6), vec2<f32>(5.8, 4.2), px, a);
+        col = poop_nugget(col, q, vec2<f32>(3.6, -15.6), vec2<f32>(2.4, 2.0), px, a);
+    }
+    return col;
+}
+
+// The cat's poop: rig._p0 nuggets (0 = none), _p1 stink alpha, _p2 sand surface y over it
+// (bit-cast f32s); position ear.w, tail.w. Only what is above the sand shows.
+fn cat_poop(p: vec2<f32>, s: f32) -> vec4<f32> {
+    var col = vec4<f32>(0.0);
+    if rig._p0 == 0u {
+        return col;
+    }
+    let ps = s * 1.9;
+    let q = (p - vec2<f32>(rig.ear.w, rig.tail.w)) / ps;
+    if abs(q.x) > 30.0 || q.y < -50.0 || q.y > 4.0 {
+        return col;
+    }
+    let above = clamp(bitcast<f32>(rig._p2) - p.y + 0.5, 0.0, 1.0);
+    col = poop_draw(col, q, rig._p0, ps, above);
+    // Stink lines: two faint wavy wisps rising.
+    let st = bitcast<f32>(rig._p1);
+    if st > 0.01 {
+        for (var k = -1; k <= 1; k += 2) {
+            let xc = f32(k) * 5.0 + 2.2 * sin(q.y * 0.45 + f32(k));
+            let d = abs(q.x - xc) - 0.8;
+            let m = smoothstep(-44.0, -36.0, q.y) * (1.0 - smoothstep(-26.0, -20.0, q.y));
+            col = over(col, vec3<f32>(0.62, 0.74, 0.42), cov(d * ps) * m * st * 0.7);
+        }
+    }
+    return col;
+}
 fn fs_cat(p: vec2<f32>) -> vec4<f32> {
     let lr = rig.leg_r;
     let s = lr.x / 34.0;
@@ -80,7 +135,7 @@ fn fs_cat(p: vec2<f32>) -> vec4<f32> {
     let stripe = mix(coat * 0.62, dark, 0.25);
     let cream = min(mix(coat, vec3<f32>(1.0, 0.97, 0.9), 0.75), vec3<f32>(1.0));
     let ol = rig.misc.w;
-    var col = vec4<f32>(0.0);
+    var col = cat_poop(p, s);
     let ha = rig.body.xy;
     let ch = rig.body.zw;
     let hc = rig.head.xy;
