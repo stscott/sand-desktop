@@ -548,7 +548,9 @@ fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>,
         return e;
     }
     if STYLE == STYLE_PSYCHEDELIC {
-        return psy_eye(p, c, r, look, lid, lid_col);
+        let e = psy_eye(p, c, r, look, lid, lid_col);
+        eye_hit = eye_hit || e.a > 0.0;
+        return e;
     }
     if STYLE == STYLE_MARBLE {
         return marble_eye(p, c, r, look, white, pupil, lid);
@@ -2548,149 +2550,209 @@ fn dali_creature(p: vec2<f32>) -> vec4<f32> {
 }
 
 // ---- psychedelic style ------------------------------------------------------------------
-// A 1960s poster / liquid light show: saturated bands that follow the form (hue from the
-// distance to the silhouette and to internal edges, estimated from four rings of samples),
-// alternating complementary pairs, flowing slowly outward while the visitor is on screen; a
-// gently wavy outline with a thick double outline in complementary colours and two faint
-// echoes outside it; spiral eyes (`psy_eye`, through `px_eye`). Near-black and near-white
-// parts (pupils, highlights, a pug's mask) keep their own colour.
+// A 1960s concert poster / liquid light show. Each visitor wears its own small poster palette
+// (three saturated band colours and a complementary accent, `psy_pal_col`): wide concentric
+// bands round the body, flowing slowly outward while the visitor is on screen. Fur, feathers
+// and panels stay fill instead of breaking the bands up. Markings (stripes, a blanket) and strong internal edges
+// (part boundaries) are inked on top in a deep shade of the accent. Spiral eyes in the accent
+// (`psy_eye`, through `px_eye`). Outside: a solid dark keyline and a bright halo in the
+// accent, so the visitor stays clear of busy sand. Near-black and near-white parts (pupils,
+// mouths, highlights) keep their own colour.
 
-// Room round the visitor for the outlines and echoes.
-const PSY_PAD: f32 = 26.0;
-// Band flow, in bands per second (well under one cycle a second), and band width in px.
-const PSY_FLOW: f32 = 0.5;
-const PSY_BAND: f32 = 6.0;
+// Room round the visitor for the keyline and halo.
+const PSY_PAD: f32 = 10.0;
+// Band flow, in bands per second.
+const PSY_FLOW: f32 = 0.2;
 
-// Band colours: magenta/green, orange/blue, yellow/violet (each pair complementary).
-fn psy_colour(i: i32) -> vec3<f32> {
-    switch ((i % 6) + 6) % 6 {
-        case 0: { return vec3<f32>(1.0, 0.1, 0.72); }
-        case 1: { return vec3<f32>(0.15, 0.92, 0.3); }
-        case 2: { return vec3<f32>(1.0, 0.5, 0.05); }
-        case 3: { return vec3<f32>(0.1, 0.36, 1.0); }
-        case 4: { return vec3<f32>(1.0, 0.9, 0.1); }
-        default: { return vec3<f32>(0.56, 0.14, 0.95); }
+// The visitor's palette: 0-2 band colours, 3 the accent (complementary to the bands).
+fn psy_pal_col(i: i32) -> vec3<f32> {
+    var id = i32(rig.geo[2].y + 0.5) - 1;
+    if id < 0 {
+        // Not a known visitor: one picked by its body colour's hue.
+        let c = rig.body_col.rgb;
+        let h = atan2(1.7320508 * (c.g - c.b), 2.0 * c.r - c.g - c.b) / 6.2831853;
+        id = i32(fract(h) * 8.99);
     }
+    var pals = array<vec3<f32>, 36>(
+        // cat: orange, magenta, yellow; turquoise
+        vec3<f32>(1.0, 0.45, 0.05), vec3<f32>(1.0, 0.1, 0.55), vec3<f32>(1.0, 0.82, 0.1), vec3<f32>(0.0, 0.88, 0.82),
+        // elephant: blue, violet, cyan; hot orange
+        vec3<f32>(0.12, 0.3, 1.0), vec3<f32>(0.58, 0.14, 0.95), vec3<f32>(0.1, 0.78, 1.0), vec3<f32>(1.0, 0.42, 0.05),
+        // pug: yellow, lime, orange; violet
+        vec3<f32>(1.0, 0.86, 0.1), vec3<f32>(0.62, 0.95, 0.1), vec3<f32>(1.0, 0.5, 0.0), vec3<f32>(0.55, 0.15, 1.0),
+        // ostrich: hot pink, violet, red; lime
+        vec3<f32>(1.0, 0.15, 0.62), vec3<f32>(0.6, 0.12, 0.92), vec3<f32>(1.0, 0.18, 0.15), vec3<f32>(0.55, 1.0, 0.1),
+        // beetle: emerald, teal, gold; magenta
+        vec3<f32>(0.05, 0.82, 0.35), vec3<f32>(0.0, 0.62, 0.78), vec3<f32>(1.0, 0.8, 0.05), vec3<f32>(1.0, 0.1, 0.72),
+        // anteater: crimson, purple, orange; green
+        vec3<f32>(0.92, 0.06, 0.28), vec3<f32>(0.48, 0.12, 0.85), vec3<f32>(1.0, 0.48, 0.05), vec3<f32>(0.1, 0.95, 0.45),
+        // camel: yellow, orange, red; blue
+        vec3<f32>(1.0, 0.8, 0.05), vec3<f32>(1.0, 0.42, 0.0), vec3<f32>(0.95, 0.14, 0.1), vec3<f32>(0.15, 0.4, 1.0),
+        // sandworm: cyan, violet, magenta; yellow
+        vec3<f32>(0.0, 0.8, 0.95), vec3<f32>(0.52, 0.16, 1.0), vec3<f32>(1.0, 0.1, 0.75), vec3<f32>(1.0, 0.9, 0.1),
+        // rake: lime, cyan, blue; orange
+        vec3<f32>(0.58, 0.95, 0.1), vec3<f32>(0.0, 0.76, 0.9), vec3<f32>(0.15, 0.32, 1.0), vec3<f32>(1.0, 0.46, 0.05),
+    );
+    return pals[clamp(id, 0, 8) * 4 + clamp(i, 0, 3)];
 }
 
-// The band colour at phase `x` (one band per unit), with a thin soft seam; `comp` gives each
-// band's complementary partner instead.
-fn psy_pal(x: f32, comp: bool) -> vec3<f32> {
+// The colour of particles (puffed or shot grains): one of the visitor's palette.
+fn psy_colour(i: i32) -> vec3<f32> {
+    return psy_pal_col(((i % 4) + 4) % 4);
+}
+
+// The band colour at phase `x` (one band per unit, the three band colours in turn), with a
+// soft seam.
+fn psy_band(x: f32) -> vec3<f32> {
     let i = i32(floor(x));
-    let k = select(0, 1, comp);
-    return mix(psy_colour(i ^ k), psy_colour((i + 1) ^ k), smoothstep(0.88, 1.0, fract(x)));
+    let a = psy_pal_col(((i % 3) + 3) % 3);
+    let b = psy_pal_col((((i + 1) % 3) + 3) % 3);
+    return mix(a, b, smoothstep(0.85, 1.0, fract(x)));
 }
 
-// A spiral eye of radius `r` at `c`: black and white spiral rings round a pupil toward `look`,
-// the lid closing from the top.
+// A spiral eye of radius `r` at `c` (drawn a little larger): a white eye with a black rim,
+// one turn of spiral in the accent round a large black pupil toward `look` with a glint, the
+// lid closing from the top.
 fn psy_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, lid: f32, lid_col: vec3<f32>) -> vec4<f32> {
-    let rr = max(r, 2.5);
+    let rr = max(r * 1.2, 3.0);
     let q = (p - c) / rr;
-    if dot(q, q) > 1.0 {
+    let d = length(q);
+    if d > 1.0 {
         return vec4<f32>(0.0);
     }
-    let lk = select(look / max(length(look), 1e-3), vec2<f32>(0.0), length(look) < 1e-3) * 0.25;
+    if q.y < -1.0 + 2.0 * clamp(lid, 0.0, 1.0) {
+        return vec4<f32>(lid_col, 1.0);
+    }
+    if d > 1.0 - 1.2 / rr {
+        return vec4<f32>(0.02, 0.02, 0.03, 1.0);
+    }
+    let lk = select(look / max(length(look), 1e-3), vec2<f32>(0.0), length(look) < 1e-3) * 0.22;
     let e = q - lk;
     let rad = length(e);
-    let sp = fract(rad * 2.4 - atan2(e.y, e.x) / 6.2831853);
-    var col = select(vec3<f32>(0.02), vec3<f32>(0.98), sp < 0.5);
-    if rad < 0.2 {
-        col = vec3<f32>(0.02);
+    var col = vec3<f32>(0.98);
+    // One turn of spiral (only where the eye is big enough to show it).
+    let sp = fract(rad * 1.6 - atan2(e.y, e.x) / 6.2831853);
+    if rr >= 5.0 && rad > 0.36 && sp < 0.42 {
+        col = psy_pal_col(3);
     }
-    if q.y < -1.0 + 2.0 * clamp(lid, 0.0, 1.0) {
-        col = lid_col;
+    if rad < 0.36 {
+        col = vec3<f32>(0.02);
+        if length(e + vec2<f32>(0.12, 0.12)) < 0.11 {
+            col = vec3<f32>(0.98);
+        }
     }
     return vec4<f32>(col, 1.0);
 }
 
-// Ring `ri` (0-3, outermost first) of the distance estimate: radius and width.
+// Ring `ri` (0: outer, 1: inner) of the distance estimate outside the silhouette: radius and width.
 fn psy_ring(ri: u32) -> vec2<f32> {
-    switch ri {
-        case 0u: { return vec2<f32>(40.0, 18.0); }
-        case 1u: { return vec2<f32>(22.0, 11.0); }
-        case 2u: { return vec2<f32>(11.0, 7.0); }
-        default: { return vec2<f32>(4.0, 4.0); }
-    }
+    return select(vec2<f32>(3.0, 3.0), vec2<f32>(7.5, 4.5), ri == 0u);
 }
+
+const PSY_N: u32 = 12u;
 
 fn psy_creature(p: vec2<f32>) -> vec4<f32> {
     let t = rig.geo[1].w;
-    // A slow, low-frequency wobble of the whole outline.
-    let q = p + 2.5 * vec2<f32>(sin(p.y / 23.0 + 1.3 * t), sin(p.x / 29.0 + 1.1 * t));
+    let bb = rig.bbox;
+    let size = min(bb.z - bb.x, bb.w - bb.y);
+    // A slow, low-frequency wobble of the whole form.
+    let q = p + 1.5 * vec2<f32>(sin(p.y / 31.0 + 0.8 * t), sin(p.x / 37.0 + 0.7 * t));
     var c0 = vec4<f32>(0.0);
     var lum0 = 0.0;
-    var d_in = 0.0;
+    var e0 = false;
     var d_out = 0.0;
     var cov = 0.0;
-    var same = 0.0;
-    // 0: the pixel; then four rings of six, outermost first (a pixel whose outer ring misses
-    // the visitor entirely is far outside: stop there).
-    for (var k = 0u; k < 25u + u32(u.style.w); k++) {
+    var cov_o = 0.0;
+    // Luma of the covered samples of the inner ring (sum, count).
+    var esum = 0.0;
+    var en = 0.0;
+    // Of those: how many are clearly brighter or darker than the pixel, dark (a marking) or near white.
+    var nb = 0.0;
+    var nd = 0.0;
+    var nw = 0.0;
+    var nk = 0.0;
+    let dark_at = 0.65 * max(luma(rig.body_col.rgb), 0.15);
+    // 0: the pixel; then two rings, outer first (a pixel whose outer ring misses the visitor
+    // entirely is outside the halo: stop there). One `creature_at` call site in a loop the
+    // driver can't unroll (u.style.w is 0).
+    for (var k = 0u; k < 2u * PSY_N + 1u + u32(u.style.w); k++) {
         var o = vec2<f32>(0.0);
-        let ri = (k - 1u) / 6u;
+        let ri = (k - 1u) / PSY_N;
         let rw = psy_ring(ri);
         if k > 0u {
-            let a = f32((k - 1u) % 6u) * 1.0471976 + f32(ri) * 0.2617994;
+            let a = (f32((k - 1u) % PSY_N) + 0.5 * f32(ri)) * 6.2831853 / f32(PSY_N);
             o = vec2<f32>(cos(a), sin(a)) * rw.x;
         }
+        eye_hit = false;
         let s = creature_at(q + o);
         if k == 0u {
             c0 = s;
             lum0 = luma(unpremul(s));
+            e0 = eye_hit;
             continue;
         }
         let a = clamp(s.a, 0.0, 1.0);
-        cov += a / 6.0;
-        if c0.a > 0.5 && a > 0.5 && abs(luma(unpremul(s)) - lum0) < 0.2 {
-            same += 1.0 / 6.0;
+        cov += a / f32(PSY_N);
+        if ri == 1u && a > 0.5 && !eye_hit {
+            let l = luma(unpremul(s));
+            esum += l;
+            en += 1.0;
+            nb += select(0.0, 1.0, l - lum0 > 0.13);
+            nk += select(0.0, 1.0, lum0 - l > 0.13);
+            nd += select(0.0, 1.0, l < dark_at);
+            nw += select(0.0, 1.0, l > 0.8);
         }
-        if (k - 1u) % 6u == 5u {
-            // A ring done: the distances grow by its width times how much of it is still
-            // inside the same part (inside) or clear of the visitor (outside).
-            d_in += rw.y * same;
+        if (k - 1u) % PSY_N == PSY_N - 1u {
+            // A ring done: the distance outside grows by its width times how much of it is
+            // clear of the visitor.
             d_out += rw.y * (1.0 - smoothstep(0.0, 0.34, cov));
-            if k == 6u && c0.a < 0.02 && cov < 0.001 {
-                return vec4<f32>(0.0);
+            if k == PSY_N {
+                if c0.a < 0.02 && cov < 0.001 {
+                    return vec4<f32>(0.0);
+                }
+                cov_o = cov;
             }
             cov = 0.0;
-            same = 0.0;
         }
     }
     let a0 = clamp(c0.a, 0.0, 1.0);
-    let flow = -PSY_FLOW * t;
+    let accent = psy_pal_col(3);
+    let ink = accent * 0.16 + vec3<f32>(0.02);
     var out = vec4<f32>(0.0);
     if a0 > 0.003 {
         let c = unpremul(c0);
-        let bp = p - rig.body.xy;
-        let ph = d_in / PSY_BAND + flow + 0.5 * lum0 + 0.25 * sin(bp.x / 41.0 + bp.y / 37.0);
-        var col = psy_pal(ph, false);
-        col *= mix(0.72, 1.12, clamp(0.6 * lum0 / max(luma(rig.body_col.rgb), 0.15), 0.0, 1.0));
+        var col = c;
         let sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
-        if (lum0 < 0.1 || lum0 > 0.9) && sat < 0.15 {
-            col = c;
+        // Pupils, mouths and dark lines keep their own colour; so do highlights, but only
+        // whole ones (not single pale grains of a sand ball).
+        let keep = e0 || (sat < 0.15 && (lum0 < 0.12 || (lum0 > 0.9 && nw >= 0.6 * en)));
+        if !keep {
+            // Concentric bands round the body (about five across it), flowing outward.
+            let band = clamp(0.1 * size, 7.0, 24.0);
+            let mid = 0.5 * (bb.xy + bb.zw);
+            let inb = all(rig.body.xy > bb.xy) && all(rig.body.xy < bb.zw);
+            let centre = select(mid, mix(mid, rig.body.xy, 0.6), inb);
+            let bp = p - centre;
+            let ph = length(bp) / band - PSY_FLOW * t + 0.12 * sin(bp.x / 47.0 - bp.y / 41.0);
+            col = psy_band(ph);
+            // Markings (stripes, a blanket's edge, dark patches: dark here and nearly all
+            // round) and the dark side of strong edges (part boundaries, seams: about half
+            // the ring brighter, none darker) inked on top. Scattered dark or bright specks (texture) are
+            // neither, so they stay fill.
+            if en > 3.0 {
+                let mark = select(0.0, 1.0, lum0 < dark_at && nd >= 0.75 * en);
+                let line = select(0.0, 1.0, nb >= 0.3 * en && nb <= 0.75 * en && nk < 1.5);
+                col = mix(col, ink, max(mark, line));
+            }
         }
         out = vec4<f32>(col * a0, a0);
     }
     if a0 < 0.999 {
-        // The double outline (vibrating a little in width) and two faint echoes.
-        let ang = atan2(p.y - rig.body.y, p.x - rig.body.x);
-        let vib = 0.6 * sin(4.0 * t + 3.0 * ang);
-        let ca = psy_pal(flow, false);
-        let cb = psy_pal(flow, true);
-        var oc = vec4<f32>(0.0);
-        let l1 = smoothstep(-0.5, 0.5, 3.5 + vib - d_out);
-        let l2 = smoothstep(-0.5, 0.5, d_out - 5.5 - vib) * smoothstep(-0.5, 0.5, 9.0 + vib - d_out);
-        let e1 = 0.35 * smoothstep(-0.5, 0.5, d_out - 13.0) * smoothstep(-0.5, 0.5, 15.0 - d_out);
-        let e2 = 0.2 * smoothstep(-0.5, 0.5, d_out - 19.5) * smoothstep(-0.5, 0.5, 21.0 - d_out);
-        if l1 > 0.0 {
-            oc = vec4<f32>(ca, 1.0) * l1;
-        } else if l2 > 0.0 {
-            oc = vec4<f32>(cb, 1.0) * l2;
-        } else if e1 > 0.0 {
-            oc = vec4<f32>(ca, 1.0) * e1;
-        } else {
-            oc = vec4<f32>(cb, 1.0) * e2;
-        }
+        // A solid dark keyline, then a bright halo in the accent (faint round thin bits such
+        // as whiskers, so they don't fuzz).
+        let key = smoothstep(-0.5, 0.5, 2.5 - d_out);
+        let halo = smoothstep(-0.5, 0.5, d_out - 2.5) * smoothstep(-0.5, 0.5, 6.5 - d_out) * smoothstep(0.06, 0.22, cov_o);
+        let oc = select(vec4<f32>(accent, 1.0) * halo, vec4<f32>(0.03, 0.02, 0.05, 1.0) * key, key > 0.0);
         out += oc * (1.0 - out.a);
     }
     return out * u.opacity;

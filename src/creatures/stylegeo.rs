@@ -7,7 +7,8 @@
 //!   across the sand. The elephant instead walks on stilt legs of its own (its rig, chosen
 //!   when a visit starts), so only the drips and shadow apply to it. The clickable box and
 //!   petting follow the raised body.
-//! - psychedelic: the visit's running time, for colour bands that flow while it is on screen.
+//! - psychedelic: the visit's running time, for colour bands that flow while it is on screen,
+//!   and which poster palette the visitor wears (each has its own).
 
 use super::{Env, Rig};
 use crate::config::VisitorStyle;
@@ -29,6 +30,13 @@ fn legs(name: &str) -> (f32, f32, f32, f32) {
         "elephant" => (0.0, 1.0, 0.0, 0.62),
         _ => (0.0, 1.0, 0.0, 0.3),
     }
+}
+
+/// Psychedelic: the visitor's palette number in the shader (`psy_pal_col`), plus one; 0 picks
+/// one from its body colour.
+fn psy_palette(name: &str) -> f32 {
+    let order = ["cat", "elephant", "pug", "ostrich", "beetle", "anteater", "camel", "sandworm", "rake"];
+    order.iter().position(|&n| n == name).map_or(0.0, |i| i as f32 + 1.0)
 }
 
 pub struct StyleGeo {
@@ -101,6 +109,9 @@ impl StyleGeo {
     pub fn apply(&self, rig: &mut Rig, name: &str) {
         self.last.set(rig.bbox);
         rig.geo[1][3] = self.t;
+        if self.style == VisitorStyle::Psychedelic {
+            rig.geo[2][1] = psy_palette(name);
+        }
         if !self.active() {
             return;
         }
