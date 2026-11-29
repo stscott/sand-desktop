@@ -338,11 +338,12 @@ pub enum SandStyle {
     Woodcut,
     Comic,
     Cutout,
+    Clay,
 }
 
 impl SandStyle {
     /// Every style, in `ctl sand toggle` order.
-    pub const ALL: [SandStyle; 10] = [SandStyle::Normal, SandStyle::Pixel, SandStyle::Term, SandStyle::Mono, SandStyle::Ascii, SandStyle::Crt, SandStyle::Blueprint, SandStyle::Woodcut, SandStyle::Comic, SandStyle::Cutout];
+    pub const ALL: [SandStyle; 11] = [SandStyle::Normal, SandStyle::Pixel, SandStyle::Term, SandStyle::Mono, SandStyle::Ascii, SandStyle::Crt, SandStyle::Blueprint, SandStyle::Woodcut, SandStyle::Comic, SandStyle::Cutout, SandStyle::Clay];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -356,6 +357,7 @@ impl SandStyle {
             SandStyle::Woodcut => "woodcut",
             SandStyle::Comic => "comic",
             SandStyle::Cutout => "cutout",
+            SandStyle::Clay => "clay",
         }
     }
 
