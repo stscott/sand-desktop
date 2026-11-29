@@ -124,8 +124,14 @@ Try `./demo.sh` in a terminal for a guided tour of every trick.
   windows underneath.
 - The simulation runs on the GPU in WGSL compute shaders on a grid of `cell_px`-sized cells,
   using the Margolus neighbourhood (2x2 blocks, offsets cycling every pass): every block only
-  writes its own cells, so grains are never lost or duplicated. Each step is 6 passes, a
-  wind pass and 3 avalanche-relaxation passes; at most 60 steps/s.
+  writes its own cells, so grains are never lost or duplicated. Each step is 18 passes (every
+  third runs the full rules, the others only let airborne grains fall), a wind pass and 3
+  avalanche-relaxation passes; at most 60 steps/s.
+- **Gravity:** each grain carries a fall speed in its cell value. A released grain starts
+  slowly and accelerates to about 2200 px/s (at `cell_px = 2`) over ~0.45 s, reaching full
+  speed after falling about 450 px; landing resets it. A grain held up by a falling one takes
+  on its speed, so a clump falls as a body and stretches into streaks instead of hanging in the
+  air. `debug-render --scenario drop` prints the fall curve.
 - **Desktop sand:** grains slide diagonally (probabilistically) off 2-cell drops, loose
   grains creep sideways over 1-cell steps, and falling streams fan out a little.
   **Avalanches:** each relaxation pass measures every column's resting pile (the contiguous
@@ -239,7 +245,7 @@ sand-desktop ctl ants on|off|spawn     # enable/pause the ants (kept across rest
 sand-desktop ctl ants grow N           # add N ants to the colony now (and wake it)
 sand-desktop ctl status                # grid, state (active/idle/hidden), grains, steps, elephant, ants
 sand-desktop ctl quit
-sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike|elephant|ants|visit:NAME [--frames N] [--out PREFIX]
+sand-desktop debug-render --scenario dune|window-slide|dissolve|drop|stream|spike|elephant|ants|visit:NAME [--frames N] [--out PREFIX]
 ```
 
 The control socket is `$XDG_RUNTIME_DIR/sand-desktop.sock`.

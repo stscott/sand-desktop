@@ -299,7 +299,7 @@ pub fn main(args: &[String]) -> i32 {
     let o = match parse(args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("debug-render: {e}\nusage: sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike|elephant|ants [--frames N] [--out PREFIX]");
+            eprintln!("debug-render: {e}\nusage: sand-desktop debug-render --scenario dune|window-slide|dissolve|drop|stream|spike|elephant|ants [--frames N] [--out PREFIX]");
             return 2;
         }
     };
@@ -393,6 +393,25 @@ pub fn main(args: &[String]) -> i32 {
             eprintln!("last 90 steps moved {tail} (0 = settled)");
             rig.snapshot(&p("settled"));
             eprintln!("{}", slope_report(&mut rig));
+        }
+        "drop" => {
+            // Gravity check: a row of grains released from rest near the top; prints how far
+            // the row's median grain has fallen (px) every 0.1 s of sim time.
+            rig.run(300);
+            let (y0, x0, n) = (20, 200, 1000);
+            let grains: Vec<(i32, i32, u32)> = (0..n).map(|k| (x0 + k, y0, crate::grid::OCC | 0xe0c040)).collect();
+            rig.edit(|g| {
+                g.insert(&grains);
+            });
+            for tenth in 1..=12 {
+                rig.run(6);
+                let cells = rig.sim.read_grid_blocking(&rig.gpu);
+                let w = rig.sim.gw as usize;
+                let mut ys: Vec<usize> = (0..cells.len()).filter(|&i| cells[i] & 0xFF_FFFF == 0xe0c040 && cells[i] & crate::grid::PAL == 0).map(|i| i / w).collect();
+                ys.sort_unstable();
+                let med = ys.get(ys.len() / 2).copied().unwrap_or(0) as i32;
+                eprintln!("t={:.1}s fallen {} px", tenth as f32 / 10.0, (med - y0) * c);
+            }
         }
         "resettle" => {
             // Heaps poured onto the dunes slump back to the angle of repose: frames while

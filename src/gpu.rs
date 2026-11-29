@@ -32,8 +32,11 @@ pub struct Gpu {
 }
 
 /// Each simulation step runs this many Margolus passes (offset cycle (0,0) (1,1) (1,0) (0,1))
-/// plus one wind pass (the offset cycle repeats), so a falling grain moves up to 6 cells per step.
-pub const PASSES_PER_STEP: u32 = 6;
+/// plus one wind pass (the offset cycle repeats). Every `FULL_EVERY`th pass runs the full sand
+/// rules; the others are fall-only (gravity for airborne grains), so a falling grain at full
+/// speed moves up to 18 cells per step while slopes, glass and creep keep the pace of 6.
+pub const PASSES_PER_STEP: u32 = 18;
+const FULL_EVERY: u32 = 3;
 /// Avalanche relaxation iterations (column heights + relax) per step.
 const RELAX_ITERS: u32 = 3;
 /// Uniform slots per step: Margolus passes, the wind pass, the relax iterations.
@@ -55,7 +58,8 @@ struct SimParams {
     slip: f32,
     friction: f32,
     slope: f32,
-    _p: [u32; 2],
+    fall_only: u32,
+    _p: u32,
 }
 
 #[repr(C)]
@@ -740,6 +744,7 @@ impl Sim {
             self.pass += 1;
             let s = self.pass;
             let (ox, oy) = OFFS[(s & 3) as usize];
+            let k = i % SLOTS_PER_STEP;
             let p = SimParams {
                 w: self.gw,
                 h: self.gh,
@@ -751,7 +756,8 @@ impl Sim {
                 slip: sp.slip,
                 friction: sp.friction,
                 slope: sp.slope,
-                _p: [0; 2],
+                fall_only: (k < PASSES_PER_STEP && k % FULL_EVERY != 0) as u32,
+                _p: 0,
             };
             gpu.queue.write_buffer(&self.sim_params, i as u64 * SLOT, bytemuck::bytes_of(&p));
         }

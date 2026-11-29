@@ -1,6 +1,7 @@
 // Falling sand on a Margolus neighbourhood: each invocation owns one 2x2 block and only writes
 // inside it, so grains are never duplicated or lost. Block offsets cycle every pass.
-// Cells: 0 empty, >= 2 grain (bit 31 = packed by carving). Out of bounds reads as solid (1).
+// Cells: 0 empty, >= 2 grain (bit 31 = packed by carving, bits 24-28 = fall speed). Out of
+// bounds reads as solid (1).
 //
 // Cells inside a window rect are slippery glass tilted toward the window's nearer side edge
 // (and slightly down): grains there never rest, they slide off. Elsewhere normal sand rules.
@@ -21,7 +22,9 @@ struct Params {
     // so the field is guaranteed to come to rest.
     friction: f32,
     slope: f32,
-    _p0: u32,
+    // 1: a fall-only pass (just gravity for airborne grains off the glass), extra passes
+    // that let fast grains fall faster than the full rules run.
+    fall_only: u32,
     _p1: u32,
 };
 
@@ -84,10 +87,46 @@ fn packed(v: u32) -> bool {
     return v >= 0x80000000u;
 }
 
+// Gravity: a falling grain's speed (0..VMAX) lives in bits 24-28 and travels with it. Every
+// pass (the full Margolus passes and the extra fall-only ones) it drops with probability
+// (speed + 1) / (VMAX + 1), so it starts slowly and speeds up to one cell per pass; while
+// airborne the speed rises by one with probability GAIN per pass (~0.3 s from rest to full
+// speed, about 2200 px/s at cell_px 2). Landing resets it.
+const VSHIFT: u32 = 24u;
+const VMASK: u32 = 0x1f000000u;
+const VMAX: u32 = 31u;
+const GAIN: f32 = 0.1;
+
+fn speed(v: u32) -> u32 {
+    return (v & VMASK) >> VSHIFT;
+}
+
+fn with_speed(v: u32, s: u32) -> u32 {
+    return (v & ~VMASK) | (s << VSHIFT);
+}
+
+// One airborne pass for grain `v`: whether it drops this pass, and its new value.
+fn gravity(v: u32, h: u32) -> vec2<u32> {
+    let s = speed(v);
+    let drop = unit(h) * f32(VMAX + 1u) < f32(s + 1u);
+    let up = select(0u, 1u, unit(hash(h ^ 0x3c6ef372u)) < GAIN);
+    return vec2<u32>(select(0u, 1u, drop), with_speed(v, min(s + up, VMAX)));
+}
+
+// Speed of a grain `v` that stays put over `below`: none on a resting support, the falling
+// support's speed if that is faster.
+fn settle_speed(v: u32, below: u32) -> u32 {
+    if !sand(v) || below == 0u {
+        return v;
+    }
+    let s = select(0u, max(speed(v), speed(below)), sand(below) && speed(below) != 0u);
+    return select(v, with_speed(v, s), s != speed(v));
+}
+
 // Loose grains creep over 1-cell steps (holding ~27 deg); the rest stop at 45 deg. The mix
 // gives a rough ~30-34 deg angle of repose.
 fn loose(v: u32) -> bool {
-    return unit(hash((v & 0x7fffffffu) ^ 0x5bd1e995u)) < p.loose;
+    return unit(hash((v & 0x60ffffffu) ^ 0x5bd1e995u)) < p.loose;
 }
 
 // 0: not on a window; -1/+1: glass tilting left/right; 2: glass tilting straight down
@@ -163,6 +202,29 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let sa = slip_dir(lx, by);
     let sb = slip_dir(rx, by);
+
+    if p.fall_only != 0u {
+        if sa == 0 && sand(a) && !packed(a) && c == 0u {
+            let g = gravity(a, hash(r ^ 0x9e3779b9u));
+            a = g.y;
+            if g.x == 1u { c = a; a = 0u; }
+        }
+        if sb == 0 && sand(b) && !packed(b) && d == 0u {
+            let g = gravity(b, hash(r ^ 0x7f4a7c15u));
+            b = g.y;
+            if g.x == 1u { d = b; b = 0u; }
+        }
+        a = settle_speed(a, c);
+        b = settle_speed(b, d);
+        if a != a0 || b != b0 {
+            cell_put(lx, by, a);
+            cell_put(rx, by, b);
+            cell_put(lx, by + 1, c);
+            cell_put(rx, by + 1, d);
+            atomicAdd(&moved, 1u);
+        }
+        return;
+    }
     let ease = 1.0 - p.friction;
     let go = unit(hash(r ^ 0x27d4eb2fu)) < p.slip * ease;
     let tilt_down = unit(hash(r ^ 0x165667b1u)) < 0.4;
@@ -234,23 +296,31 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if da && c == 0u && !hold_a {
-        if fan_a && d == 0u {
-            d = a;
-        } else {
-            c = a;
+        let g = gravity(a, hash(r ^ 0x9e3779b9u));
+        a = g.y;
+        if g.x == 1u {
+            if fan_a && d == 0u {
+                d = a;
+            } else {
+                c = a;
+            }
+            a = 0u;
+            a_moved = true;
         }
-        a = 0u;
-        a_moved = true;
     }
     var b_moved = false;
     if db && d == 0u && !hold_b {
-        if fan_b && c == 0u {
-            c = b;
-        } else {
-            d = b;
+        let g = gravity(b, hash(r ^ 0x7f4a7c15u));
+        b = g.y;
+        if g.x == 1u {
+            if fan_b && c == 0u {
+                c = b;
+            } else {
+                d = b;
+            }
+            b = 0u;
+            b_moved = true;
         }
-        b = 0u;
-        b_moved = true;
     }
     // Diagonal slide off a 2-cell drop (45 deg), probabilistic so slopes come out rough.
     let slide = unit(hash(r ^ 0x68e31da4u)) < 0.85 * ease;
@@ -269,6 +339,12 @@ fn step(@builtin(global_invocation_id) id: vec3<u32>) {
             a = 0u;
         }
     }
+
+    // Landed: a grain resting on something that is not itself falling has no fall speed. A
+    // grain held up by a falling one takes on its speed, so a dense clump accelerates as a
+    // body instead of peeling off one grain at a time from the bottom.
+    a = settle_speed(a, c);
+    b = settle_speed(b, d);
 
     if a != a0 || b != b0 || c != c0 || d != d0 {
         cell_put(lx, by, a);
