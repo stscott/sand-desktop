@@ -991,6 +991,54 @@ fn crt_creature(p: vec2<f32>, s: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
+// ---- blueprint style --------------------------------------------------------------------
+// Thin glowing lines in the theme accent, no fill: the smooth drawing sampled on two rings
+// around the pixel; a line wherever the ring crosses the silhouette or a boundary between
+// colour regions (inner ring: the bright ~2 px core; outer ring: the soft glow), and a faint
+// tint inside the silhouette.
+
+// The ring sample `k` (0: the pixel; 1-8: radius 1.1 px; 9-16: radius 3.2 px).
+fn ring_off(k: u32, r1: f32, r2: f32) -> vec2<f32> {
+    if k == 0u {
+        return vec2<f32>(0.0);
+    }
+    let a = f32(k & 7u) * 0.7853982 + select(0.0, 0.3926991, k > 8u);
+    return vec2<f32>(cos(a), sin(a)) * select(r1, r2, k > 8u);
+}
+
+fn blueprint_creature(p: vec2<f32>) -> vec4<f32> {
+    var c0 = vec3<f32>(0.0);
+    var in0 = false;
+    var line = 0.0;
+    var glow = 0.0;
+    // One `creature_at` call site in a loop the driver can't unroll (u.style.w is 0).
+    for (var k = 0u; k < 17u + u32(u.style.w); k++) {
+        let s = creature_at(p + ring_off(k, 1.1, 3.2));
+        let inside = s.a >= 0.5;
+        let c = unpremul(s);
+        if k == 0u {
+            c0 = c;
+            in0 = inside;
+            continue;
+        }
+        var e = select(0.0, 1.0, inside != in0);
+        if inside && in0 {
+            // A colour-region boundary: a clear step in colour, not a soft shading ramp.
+            e = max(e, 0.85 * smoothstep(0.12, 0.26, length(c - c0)));
+        }
+        if k <= 8u {
+            line += e;
+        } else {
+            glow += e;
+        }
+    }
+    let core = clamp(line / 2.0, 0.0, 1.0);
+    let halo = clamp(glow / 3.0, 0.0, 1.0);
+    let a = max(max(core, 0.32 * halo), select(0.0, 0.08, in0)) * u.opacity;
+    let col = mix(u.accent.rgb, vec3<f32>(1.0), 0.45 * core * core);
+    return vec4<f32>(col * a, a);
+}
+
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -1048,6 +1096,9 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     }
     if m == STYLE_COMIC && o.heart == 0u {
         o.col = comic_flat(o.col) * 0.8;
+    }
+    if m == STYLE_BLUEPRINT {
+        o.col = u.accent.rgb;
     }
     if m == STYLE_CRT {
         o.col = crt_shade(select(max(crt_level(o.col), 1u), 3u, pt.v < 0x100u));

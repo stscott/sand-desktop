@@ -14,11 +14,12 @@ pub enum VisitorStyle {
     Cutout,
     Comic,
     Crt,
+    Blueprint,
 }
 
 impl VisitorStyle {
     /// Every style, in `ctl visitors toggle` order; the index is the shader's style number.
-    pub const ALL: [VisitorStyle; 8] = [
+    pub const ALL: [VisitorStyle; 9] = [
         VisitorStyle::Smooth,
         VisitorStyle::Pixel,
         VisitorStyle::Ascii,
@@ -27,6 +28,7 @@ impl VisitorStyle {
         VisitorStyle::Cutout,
         VisitorStyle::Comic,
         VisitorStyle::Crt,
+        VisitorStyle::Blueprint,
     ];
 
     pub fn name(self) -> &'static str {
@@ -39,6 +41,7 @@ impl VisitorStyle {
             VisitorStyle::Cutout => "cutout",
             VisitorStyle::Comic => "comic",
             VisitorStyle::Crt => "crt",
+            VisitorStyle::Blueprint => "blueprint",
         }
     }
 
@@ -48,7 +51,7 @@ impl VisitorStyle {
 
     /// Whether creatures draw their simplified pixel-art shapes (`pixel_style()` in the shaders).
     pub fn pixel_based(self) -> bool {
-        !matches!(self, VisitorStyle::Smooth)
+        !matches!(self, VisitorStyle::Smooth | VisitorStyle::Blueprint)
     }
 
     /// The next style in `ALL`, wrapping around.
