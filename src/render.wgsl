@@ -498,7 +498,7 @@ fn px_snap(p: vec2<f32>) -> vec2<f32> {
 // For creature shaders: whether eyes go through `px_eye` (every pixel-based style, and clay,
 // where it draws a glossy clay ball instead).
 fn styled_eyes() -> bool {
-    return PIXEL_STYLE || STYLE == STYLE_CLAY || STYLE == STYLE_DECO || STYLE == STYLE_MONET;
+    return PIXEL_STYLE || STYLE == STYLE_CLAY || STYLE == STYLE_DECO || STYLE == STYLE_MONET || STYLE == STYLE_VANGOGH;
 }
 
 // For creature shaders: whether visitors are drawn as claymation (eyes as `px_eye` clay balls).
@@ -537,8 +537,8 @@ fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>,
         eye_hit = eye_hit || e.a > 0.0;
         return e;
     }
-    if STYLE == STYLE_MONET {
-        let e = paint_eye(p, c, r, look, white, pupil, lid, lid_col, false);
+    if STYLE == STYLE_MONET || STYLE == STYLE_VANGOGH {
+        let e = paint_eye(p, c, r, look, white, pupil, lid, lid_col, STYLE == STYLE_VANGOGH);
         eye_hit = eye_hit || e.a > 0.0;
         return e;
     }
@@ -1718,7 +1718,7 @@ fn constellation_creature(p: vec2<f32>) -> vec4<f32> {
 // gold (with a flat linear sheen), plain cream in the lights. Eyes are geometric almonds in a
 // gold ring (`deco_eye`, through `px_eye`).
 
-// Set by `px_eye` when it draws an eye pixel in deco or monet: those styles keep eye
+// Set by `px_eye` when it draws an eye pixel in deco, monet or vangogh: those styles keep eye
 // pixels as drawn instead of restyling them.
 var<private> eye_hit: bool;
 
@@ -1888,7 +1888,8 @@ fn paint_stroke(d: vec2<f32>, dir: vec2<f32>, len: f32, wid: f32) -> vec2<f32> {
     return vec2<f32>(length(vec2<f32>(du, across)) - 0.5 * wid, across / (0.5 * wid));
 }
 
-// A painted eye (`bold`: also a dark stroke ring): a light dab for the white, a dark blue-violet pupil dab toward `look` with a light glint, the lid in
+// A painted eye (monet; `bold` for vangogh): a light dab for the white in a dark stroke ring
+// (vangogh only), a dark blue-violet pupil dab toward `look` with a light glint, the lid in
 // `lid_col` from the top (shut: a dark stroke). Beady eyes are one dark dab with a glint.
 fn paint_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>, pupil: vec3<f32>, lid: f32, lid_col: vec3<f32>, bold: bool) -> vec4<f32> {
     let rr = max(r, 2.5) * 1.15;
@@ -2024,6 +2025,158 @@ fn monet_creature(p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * ca, ca);
 }
 
+// ---- vangogh style ----------------------------------------------------------------------
+// Post-Impressionist impasto: long thick strokes (7 px cells, 15-23 px strokes) laid along a
+// swirling flow field fixed to the body (curl of value noise) blended with the contour
+// direction near edges, so bodies turn like currents. Each stroke takes the colour under its
+// centre pushed to complementary extremes (lights to chrome yellow and orange, shadows to
+// ultramarine or viridian; greys to blue-grey), with a ridge highlight on one edge and shadow
+// on the other. A slightly uneven Prussian-blue contour round the silhouette and main
+// internal boundaries; eyes as a few bold strokes (`paint_eye`).
+
+const VG_PRUSSIAN: vec3<f32> = vec3<f32>(0.05, 0.11, 0.3);
+
+// The swirl direction at body point `lp`: curl of noise at two scales.
+fn vg_flow(lp: vec2<f32>) -> vec2<f32> {
+    let e = 1.0;
+    var v = vec2<f32>(0.0);
+    for (var o = 0; o < 2; o++) {
+        let sc = select(30.0, 13.0, o == 1);
+        let x = lp / sc;
+        let dx = paint_noise(x + vec2<f32>(e / sc, 0.0)) - paint_noise(x - vec2<f32>(e / sc, 0.0));
+        let dy = paint_noise(x + vec2<f32>(0.0, e / sc)) - paint_noise(x - vec2<f32>(0.0, e / sc));
+        v += vec2<f32>(dy, -dx) * select(1.0, 0.2, o == 1) * sc;
+    }
+    let l = length(v);
+    return select(vec2<f32>(1.0, 0.0), v / l, l > 1e-4);
+}
+
+fn vg_colour(c: vec3<f32>, h: vec4<f32>, lit: f32) -> vec3<f32> {
+    let l = max(luma(c), lit);
+    let sat = max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
+    var col = mix(vec3<f32>(l), c, 1.5);
+    if sat < 0.12 {
+        // Greys turn blue-grey.
+        col = mix(col, vec3<f32>(0.4, 0.5, 0.75) * (l * 1.3 + 0.08), 0.75);
+    }
+    if l > 0.5 {
+        let chrome = mix(vec3<f32>(1.0, 0.85, 0.15), vec3<f32>(1.0, 0.6, 0.12), h.z);
+        col = mix(col, chrome, clamp((l - 0.45) * 1.6, 0.0, 1.0) * (0.35 + 0.5 * h.w));
+    } else if l < 0.4 {
+        let deep = select(vec3<f32>(0.12, 0.2, 0.7), vec3<f32>(0.05, 0.45, 0.38), h.z > 0.65);
+        col = mix(col, deep * max(l * 1.8, 0.4), 0.35 + 0.3 * h.w);
+    }
+    col += (vec3<f32>(h.w, h.y, h.x) - 0.5) * 0.2;
+    return clamp(col, vec3<f32>(0.04), vec3<f32>(1.0));
+}
+
+fn vangogh_creature(p: vec2<f32>) -> vec4<f32> {
+    let cs = 7.0;
+    let lp = p - rig.body.xy;
+    let cell = floor(lp / cs);
+    var g = vec2<f32>(0.0);
+    var own = vec4<f32>(0.0);
+    var own_eye = false;
+    var line = false;
+    var best = -1.0;
+    var bc = vec3<f32>(0.0);
+    var tdir = vec2<f32>(0.0);
+    var tw = 0.0;
+    var flow = vec2<f32>(1.0, 0.0);
+    var lit = 0.0;
+    let rl = 2.0 + 1.6 * paint_noise(lp / 9.0);
+    // One `creature_at` call site in a loop the driver can't unroll (u.style.w is 0): the pixel,
+    // 8 ring samples (4 near for the contour, 4 far for the gradient), then 25 strokes.
+    for (var k = 0u; k < 34u + u32(u.style.w); k++) {
+        var q = p;
+        var h = vec4<f32>(0.0);
+        if k >= 1u && k <= 8u {
+            let a = f32(k & 3u) * 1.5707963;
+            q = p + vec2<f32>(cos(a), sin(a)) * select(rl, 7.0, k > 4u);
+        } else if k > 8u {
+            let j = i32(k) - 9;
+            let ci = cell + vec2<f32>(f32(j % 5 - 2), f32(j / 5 - 2));
+            h = paint_hash(ci, 0x76u);
+            q = rig.body.xy + (ci + 0.5 + (h.xy - 0.5) * 0.8) * cs;
+        }
+        eye_hit = false;
+        let s = creature_at(q);
+        if k == 0u {
+            own = s;
+            own_eye = eye_hit;
+            continue;
+        }
+        if k <= 4u {
+            let inside = s.a >= 0.5;
+            if inside != (own.a >= 0.5) {
+                line = true;
+            } else if inside && !own_eye && !eye_hit && abs(luma(unpremul(s)) - luma(unpremul(own))) > 0.2 && luma(unpremul(own)) > luma(unpremul(s)) {
+                line = true;
+            }
+            continue;
+        }
+        if k <= 8u {
+            let a = f32(k & 3u) * 1.5707963;
+            g += vec2<f32>(cos(a), sin(a)) * s.a;
+            if k == 8u {
+                let gl = length(g);
+                tw = smoothstep(0.1, 0.6, gl);
+                tdir = select(vec2<f32>(0.0), vec2<f32>(-g.y, g.x) / gl, gl > 1e-3);
+                // Near an edge facing the top-left light, strokes are pushed into the lights.
+                lit = select(0.0, 0.75 * tw * max(dot(-g / gl, vec2<f32>(-0.6, -0.8)), 0.0), gl > 1e-3);
+            }
+            continue;
+        }
+        if s.a < 0.5 {
+            continue;
+        }
+        if k == 9u {
+            // The flow at this pixel (strokes bend along it, so neighbouring strokes run in
+            // parallel bands): the swirl, turned to the contour near the edge.
+            flow = vg_flow(lp);
+            let t = select(tdir, -tdir, dot(tdir, flow) < 0.0);
+            flow = normalize(mix(flow, t, 0.8 * tw) + vec2<f32>(1e-4, 0.0));
+        }
+        let sd = rot(flow, (h.z - 0.5) * 0.16);
+        let st = paint_stroke(p - q, sd, 15.0 + 8.0 * h.w, 5.5 + 2.0 * h.x);
+        if st.x < 0.0 && h.y > best {
+            best = h.y;
+            var c = vg_colour(unpremul(s) * paint_lift(), h, lit);
+            // Ridge lighting: the edge facing the top-left light catches it.
+            let up = select(1.0, -1.0, dot(vec2<f32>(-sd.y, sd.x), vec2<f32>(-0.6, -0.8)) < 0.0);
+            let e = st.y * up;
+            c = select(c, c * 1.2 + 0.1, e > 0.62);
+            c = select(c, c * 0.68, e < -0.62);
+            c *= 0.93 + 0.08 * sin(st.y * 4.0 + h.z * 6.0);
+            // A stroke stops at a colour region's edge: past it, the region's own colour.
+            let oc = unpremul(own);
+            if own.a >= 0.5 && length(unpremul(s) - oc) > 0.22 {
+                c = vg_colour(oc * paint_lift(), h, lit) * select(1.0, 1.1, e > 0.6);
+            }
+            bc = c;
+        }
+    }
+    let a = u.opacity;
+    if own_eye && own.a > 0.5 {
+        let c = unpremul(own);
+        return vec4<f32>(c * a, a);
+    }
+    if line {
+        return vec4<f32>(VG_PRUSSIAN * a, a);
+    }
+    if own.a < 0.5 {
+        return vec4<f32>(0.0);
+    }
+    var col = bc;
+    if best < 0.0 {
+        col = vg_colour(unpremul(own) * paint_lift(), vec4<f32>(0.5), lit) * 0.9;
+    }
+    if luma(unpremul(own)) < 0.1 {
+        col = VG_PRUSSIAN;
+    }
+    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
+}
+
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -2096,6 +2249,9 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     if m == STYLE_DECO && o.heart == 0u {
         o.col = DECO_GOLD;
         o.heart = select(0u, 3u, (n & 1u) == 1u);
+    }
+    if m == STYLE_VANGOGH && o.heart == 0u {
+        o.col = vg_colour(o.col, paint_hash(vec2<f32>(f32(n), 3.0), 9u), 0.0);
     }
     if m == STYLE_CRT {
         o.col = crt_shade(select(max(crt_level(o.col), 1u), 3u, pt.v < 0x100u));
@@ -2184,11 +2340,17 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
         let a = select(0.0, u.opacity, on);
         return vec4<f32>(in.col * a, a);
     }
-    if m == STYLE_MONET && in.heart != 1u {
-        // Monet: one soft paint dab.
+    if (m == STYLE_MONET || m == STYLE_VANGOGH) && in.heart != 1u {
+        // Monet: one soft paint dab; vangogh: a short thick stroke with a ridge highlight.
         let q = rot(in.uv, 0.6);
-        let a = (1.0 - smoothstep(0.75, 1.0, length(q / vec2<f32>(1.0, 0.5)))) * u.opacity;
-        return vec4<f32>(in.col * a, a);
+        if m == STYLE_MONET {
+            let a = (1.0 - smoothstep(0.75, 1.0, length(q / vec2<f32>(1.0, 0.5)))) * u.opacity;
+            return vec4<f32>(in.col * a, a);
+        }
+        let st = paint_stroke(q, vec2<f32>(1.0, 0.0), 1.9, 0.9);
+        let c = select(select(in.col, in.col * 0.62, st.y < -0.5), in.col * 1.25 + 0.1, st.y > 0.5);
+        let a = select(0.0, u.opacity, st.x < 0.0);
+        return vec4<f32>(min(c, vec3<f32>(1.0)) * a, a);
     }
     if in.heart == 1u {
         let a = clamp(0.5 - d / aa, 0.0, 1.0) * in.alpha;
