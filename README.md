@@ -361,6 +361,7 @@ stops being redrawn, and switching back to `normal` gives exactly the normal loo
 | `constellation` | a still star field: tiny stars over a faint haze, denser and brighter toward the surface, a line of brighter stars along the dune edge; loose grains are single stars; fainter over windows | tint their stars and the haze |
 | `deco` | Art Deco: overlapping gold fan motifs on a dark ground and a bold double gold line along the surface | fill the fans in their own colours |
 | `monet` | Impressionist brush dabs: warm sand broken with violet-blue shadow strokes, bright warm highlights along the surface, level strokes like light on water, a faint canvas weave | vivid dabs of their colour |
+| `vangogh` | thick impasto strokes following the slope and curling into swirls deeper in, ochre and gold with blue-violet shadows, a bright dashed yellow line along the surface | vivid strokes of their colour |
 
 ## Running
 
