@@ -693,12 +693,12 @@ impl Creature for Pug {
             None => [f * 0.4, if self.head_dip > 0.5 { 0.5 } else { 0.0 }],
         };
         rig.tusk = [look[0] * EYE[2] * s * 0.32, look[1] * EYE[2] * s * 0.32, self.happy, self.tongue];
-        // Legs: hip to paw with a joint, front knees bending forward, hind hocks back.
+        // Legs: hip to paw with a joint that points backward on all four.
         let paws = self.paws();
         for (i, hip) in HIPS.iter().enumerate() {
             let hw = self.world(self.pitched(*hip));
             rig.legs[i] = [hw[0], hw[1], paws[i][0], paws[i][1]];
-            let toward = if i % 2 == 1 { self.facing } else { -self.facing };
+            let toward = -self.facing;
             rig.set_knee(i, leg_joint(hw, paws[i], -hip[1] * LEG_SLACK * s, toward));
         }
         rig.leg_r = [17.0 * s, 15.0 * s, 0.0, 0.0];
