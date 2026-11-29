@@ -24,10 +24,11 @@ pub struct Gpu {
     suck_pipeline: wgpu::ComputePipeline,
     ops_pipeline: wgpu::ComputePipeline,
     extract_pipeline: wgpu::ComputePipeline,
-    /// Sand, creature and particle pipelines for the current surface format.
-    render_pipelines: Option<(wgpu::TextureFormat, [wgpu::RenderPipeline; 4])>,
+    /// Sand, creature and particle pipelines for the current surface format and visitor style.
+    render_pipelines: Option<(wgpu::TextureFormat, crate::config::VisitorStyle, [wgpu::RenderPipeline; 4])>,
     render_layout: wgpu::PipelineLayout,
-    render_module: wgpu::ShaderModule,
+    /// The visitor style the render pipelines are built for (set with the render params).
+    visitor_style: std::cell::Cell<crate::config::VisitorStyle>,
     sampler: wgpu::Sampler,
 }
 
@@ -201,11 +202,6 @@ impl Gpu {
         let sim_module = module("sim", include_str!("sim.wgsl"));
         let hop_module = module("hop", include_str!("hop.wgsl"));
         let prep_module = module("prep", include_str!("prep.wgsl"));
-        // The shared render shader plus every creature's drawing and the dispatch entry point.
-        let render_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("render"),
-            source: wgpu::ShaderSource::Wgsl(crate::creatures::shader_source(include_str!("render.wgsl")).into()),
-        });
         let suck_module = module("suck", include_str!("suck.wgsl"));
         let cells_module = module("cells", include_str!("cells.wgsl"));
         let layout = |label, l: &wgpu::BindGroupLayout| {
@@ -262,21 +258,28 @@ impl Gpu {
             ops_pipeline,
             extract_pipeline,
             render_pipelines: None,
+            visitor_style: Default::default(),
             render_layout,
-            render_module,
             sampler,
         }
     }
 
-    /// Sand (opaque write), creature and particle (premultiplied blend) pipelines.
+    /// Sand (opaque write), creature and particle (premultiplied blend) pipelines, from the
+    /// render shader for the visitor style last given to `set_render_params` (rebuilt when it
+    /// changes: each style's shader holds only its own drawing path).
     fn render_pipelines(&mut self, format: wgpu::TextureFormat) -> [wgpu::RenderPipeline; 4] {
-        if self.render_pipelines.as_ref().map(|p| p.0) != Some(format) {
+        let style = self.visitor_style.get();
+        if self.render_pipelines.as_ref().map(|p| (p.0, p.1)) != Some((format, style)) {
+            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("render"),
+                source: wgpu::ShaderSource::Wgsl(crate::creatures::shader_source(include_str!("render.wgsl"), style).into()),
+            });
             let make = |vs: &str, fs: &str, blend: Option<wgpu::BlendState>| {
                 self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(fs),
                     layout: Some(&self.render_layout),
                     vertex: wgpu::VertexState {
-                        module: &self.render_module,
+                        module: &module,
                         entry_point: Some(vs),
                         compilation_options: Default::default(),
                         buffers: &[],
@@ -285,7 +288,7 @@ impl Gpu {
                     depth_stencil: None,
                     multisample: wgpu::MultisampleState::default(),
                     fragment: Some(wgpu::FragmentState {
-                        module: &self.render_module,
+                        module: &module,
                         entry_point: Some(fs),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
@@ -305,9 +308,9 @@ impl Gpu {
                 make("vs_particle", "fs_particle", pre),
                 make("vs_ant", "fs_ant", pre),
             ];
-            self.render_pipelines = Some((format, p));
+            self.render_pipelines = Some((format, style, p));
         }
-        self.render_pipelines.as_ref().unwrap().1.clone()
+        self.render_pipelines.as_ref().unwrap().2.clone()
     }
 }
 
@@ -619,8 +622,9 @@ impl Sim {
         };
         gpu.queue.write_buffer(&self.render_params, 0, bytemuck::bytes_of(&p));
         gpu.queue.write_buffer(&self.pane_params, 0, bytemuck::bytes_of(&p));
+        gpu.visitor_style.set(cfg.visitor_style);
         let block = cell_phys * cfg.visitor_pixel as f32;
-        let mut style = [cfg.visitor_style as u32 as f32, block, 3.0 * block, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut style = [0.0, block, 3.0 * block, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         style[4..8].copy_from_slice(&pal.foreground);
         style[8..].copy_from_slice(&pal.background);
         let off = std::mem::size_of::<RenderParams>() as u64 + 48;

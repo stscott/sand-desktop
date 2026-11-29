@@ -19,7 +19,7 @@ struct U {
     cut: vec4<i32>,
     // Target origin and size in pixels: the full surface, or the colony pane's sub-rect.
     view: vec4<f32>,
-    // Visitors: x = style (0 smooth, 1 pixel, 2 ascii, 3 mono), y = pixel/mono block size in
+    // Visitors: x unused (the style is the shader's `STYLE`), y = pixel/mono block size in
     // pixels (a whole number of cells), z = ascii character cell width in pixels.
     style: vec4<f32>,
     // Theme foreground and background: mono ink and paper, ascii text shade.
@@ -356,24 +356,9 @@ fn sd_heart(q: vec2<f32>) -> f32 {
 
 // Each creature's `fn fs_<name>(p: vec2<f32>) -> vec4<f32>` (src/creatures/<name>.wgsl) is
 // appended after this file, followed by the generated `creature_at(p)` that switches on rig.on
-// (the creature's id in the registry).
-
-@fragment
-fn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {
-    // One call site per path: every `creature_at` call inlines all the creatures.
-    let m = u32(u.style.x + 0.5);
-    if m == 0u {
-        return creature_at(in.px);
-    }
-    if m == 2u {
-        return ascii_creature(in.px);
-    }
-    let s = pixel_creature(in.px);
-    if m == 3u {
-        return mono_creature(in.px, s);
-    }
-    return s;
-}
+// (the creature's id in the registry), and `fs_creature`, which calls the path for `STYLE`
+// (0 smooth, 1 pixel, 2 ascii, 3 mono; prepended to this file): every `creature_at` call
+// inlines all the creatures, so each style's shader holds only its own.
 
 fn luma(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.299, 0.587, 0.114));
@@ -395,11 +380,12 @@ fn posterize(c: vec3<f32>) -> vec3<f32> {
     return clamp(c * q / l, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// For creature shaders: whether visitors draw in pixel style, and its block size in pixels.
-// Creatures use them to simplify for the coarse grid: features sized and snapped to whole
-// blocks, fine textures replaced by flat tone, no drawn rims of their own.
+// For creature shaders: whether visitors draw in pixel style (or ascii and mono, which build on
+// the same simplified drawing), and its block size in pixels. Creatures use them to simplify
+// for the coarse grid: features sized and snapped to whole blocks, fine textures replaced by
+// flat tone, no drawn rims of their own.
 fn pixel_style() -> bool {
-    return u.style.x > 0.5;
+    return STYLE != 0u;
 }
 
 fn px_block() -> f32 {
@@ -458,26 +444,42 @@ fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>,
 // sub-samples per block keep small features: inside, a sub-sample that contrasts strongly with
 // the centre (a pupil, a tooth) wins; outside, one covered away from the body (a whisker, a
 // thin leg) fills the block with its colour.
+// Set by `pixel_creature`: the block and its four neighbours are all covered (mono uses it).
+var<private> px_inside: bool;
+
 fn pixel_creature(p: vec2<f32>) -> vec4<f32> {
     let b = max(u.style.y, 1.0);
     let cell = floor(p / b);
     let c = (cell + 0.5) * b;
-    let s = creature_at(c);
-    // Neighbour centres: left, right, up, down.
-    let nl = creature_at(c - vec2<f32>(b, 0.0)).a >= 0.5;
-    let nr = creature_at(c + vec2<f32>(b, 0.0)).a >= 0.5;
-    let nu = creature_at(c - vec2<f32>(0.0, b)).a >= 0.5;
-    let nd = creature_at(c + vec2<f32>(0.0, b)).a >= 0.5;
+    let h = 0.27 * b;
+    // Every sample from one call site in a loop the driver can't unroll (u.style.w is 0): each
+    // `creature_at` call inlines all the creatures. 0: the centre; 1-4: the neighbour centres
+    // left, right, up, down; 5-8: sub-samples (-,-) (+,-) (-,+) (+,+); 9-12: the diagonal
+    // neighbours in the same order.
+    let offs = array<vec2<f32>, 13>(
+        vec2<f32>(0.0), vec2<f32>(-b, 0.0), vec2<f32>(b, 0.0), vec2<f32>(0.0, -b), vec2<f32>(0.0, b),
+        vec2<f32>(-h, -h), vec2<f32>(h, -h), vec2<f32>(-h, h), vec2<f32>(h, h),
+        vec2<f32>(-b, -b), vec2<f32>(b, -b), vec2<f32>(-b, b), vec2<f32>(b, b),
+    );
+    var smp: array<vec4<f32>, 13>;
+    for (var k = 0u; k < 13u + u32(u.style.w); k++) {
+        smp[k] = creature_at(c + offs[k]);
+    }
+    let s = smp[0];
+    let nl = smp[1].a >= 0.5;
+    let nr = smp[2].a >= 0.5;
+    let nu = smp[3].a >= 0.5;
+    let nd = smp[4].a >= 0.5;
     let covered = s.a >= 0.5;
+    px_inside = covered && nl && nr && nu && nd;
     let lc = luma(unpremul(s));
     var best = unpremul(s);
     var contrast = 0.38;
     var thin = false;
-    let h = 0.27 * b;
     for (var k = 0u; k < 4u; k++) {
         let right = (k & 1u) == 1u;
         let down = k >= 2u;
-        let t = creature_at(c + vec2<f32>(select(-h, h, right), select(-h, h, down)));
+        let t = smp[5u + k];
         if t.a < 0.5 {
             continue;
         }
@@ -499,10 +501,10 @@ fn pixel_creature(p: vec2<f32>) -> vec4<f32> {
     if !(nl && nr && nu && nd) {
         // Thin: no fully covered 2x2 square holds this block (a one-block line, straight or
         // stepping diagonally), so it keeps its colour instead of turning into outline.
-        let thick = (nl && nu && creature_at(c + vec2<f32>(-b, -b)).a >= 0.5)
-            || (nr && nu && creature_at(c + vec2<f32>(b, -b)).a >= 0.5)
-            || (nl && nd && creature_at(c + vec2<f32>(-b, b)).a >= 0.5)
-            || (nr && nd && creature_at(c + vec2<f32>(b, b)).a >= 0.5);
+        let thick = (nl && nu && smp[9].a >= 0.5)
+            || (nr && nu && smp[10].a >= 0.5)
+            || (nl && nd && smp[11].a >= 0.5)
+            || (nr && nd && smp[12].a >= 0.5);
         if !thick {
             return vec4<f32>(posterize(unpremul(s)), 1.0);
         }
@@ -623,7 +625,7 @@ fn ascii_creature(p: vec2<f32>) -> vec4<f32> {
 
 var<private> BAYER: array<f32, 16> = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
 
-// Mono style (`s`: the pixel-style block): the pixel-art blocks in two theme colours. The outline and thin features are
+// Mono style (`s`: `pixel_creature` just run for this pixel): the pixel-art blocks in two theme colours. The outline and thin features are
 // solid ink; inside, brightness is ordered-dithered (Bayer 4x4) between ink and paper, and
 // near-black features (pupils) stay paper.
 fn mono_creature(p: vec2<f32>, s: vec4<f32>) -> vec4<f32> {
@@ -632,14 +634,7 @@ fn mono_creature(p: vec2<f32>, s: vec4<f32>) -> vec4<f32> {
     }
     let b = max(u.style.y, 1.0);
     let cell = floor(p / b);
-    let c = (cell + 0.5) * b;
-    // The block and its four neighbours all covered: inside the outline.
-    var inside = true;
-    for (var k = 0u; k < 5u + u32(u.style.w) && inside; k++) {
-        let d = array<vec2<f32>, 5>(vec2<f32>(0.0), vec2<f32>(-b, 0.0), vec2<f32>(b, 0.0), vec2<f32>(0.0, -b), vec2<f32>(0.0, b));
-        inside = creature_at(c + d[k]).a >= 0.5;
-    }
-    if !inside {
+    if !px_inside {
         return vec4<f32>(u.ink.rgb, 1.0);
     }
     let l = luma(s.rgb);
@@ -670,7 +665,7 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     let c = corners[i];
     var o: ParticleOut;
     // Pixel and mono style: centred on a block, spanning whole blocks. Ascii: one character cell.
-    let m = u32(u.style.x + 0.5);
+    let m = STYLE;
     let b = max(u.style.y, 1.0);
     let px = m == 1u || m == 3u;
     let p0 = vec2<f32>(pt.x, pt.y);
@@ -704,7 +699,7 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
     // uv spans -1..1 over the quad; a heart fills it (y up). Derivatives before branching.
     let d = sd_heart(vec2<f32>(in.uv.x * 0.62, 0.55 - in.uv.y * 0.62)) / 0.62;
     let aa = max(fwidth(d), 1e-3);
-    let m = u32(u.style.x + 0.5);
+    let m = STYLE;
     if m == 2u {
         // Ascii: a heart or grain glyph filling the character cell.
         let cs = vec2<f32>(2.0 * in.half, 4.0 * in.half);

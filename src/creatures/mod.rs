@@ -96,10 +96,20 @@ pub fn spec(name: &str) -> Option<&'static Spec> {
     REGISTRY.iter().find(|s| s.name == name)
 }
 
-/// The render shader: the shared part plus every creature's drawing and `creature_at`, which
-/// picks one by `rig.on` (the shared `fs_creature` calls it, directly or per pixel-art block).
-pub fn shader_source(base: &str) -> String {
-    let mut s = String::from(base);
+/// The render shader for one visitor style: the shared part plus every creature's drawing,
+/// `creature_at` (picks one by `rig.on`) and an `fs_creature` with only that style's path, so
+/// the driver compiles just what is drawn. `STYLE` is the style for the shared code too.
+pub fn shader_source(base: &str, style: crate::config::VisitorStyle) -> String {
+    use crate::config::VisitorStyle as V;
+    let mut s = format!("const STYLE: u32 = {}u;\n", style as u32);
+    s.push_str(base);
+    let body = match style {
+        V::Smooth => "creature_at(in.px)",
+        V::Pixel => "pixel_creature(in.px)",
+        V::Ascii => "ascii_creature(in.px)",
+        V::Mono => "mono_creature(in.px, pixel_creature(in.px))",
+    };
+    s += &format!("\n@fragment\nfn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {{\n    return {body};\n}}\n");
     let mut dispatch = String::from("fn creature_at(p: vec2<f32>) -> vec4<f32> {\n    switch rig.on {\n");
     for (i, c) in REGISTRY.iter().enumerate() {
         s.push('\n');
