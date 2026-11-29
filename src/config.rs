@@ -18,11 +18,12 @@ pub enum VisitorStyle {
     Woodcut,
     Clay,
     Sand,
+    Constellation,
 }
 
 impl VisitorStyle {
     /// Every style, in `ctl visitors toggle` order; the index is the shader's style number.
-    pub const ALL: [VisitorStyle; 12] = [
+    pub const ALL: [VisitorStyle; 13] = [
         VisitorStyle::Smooth,
         VisitorStyle::Pixel,
         VisitorStyle::Ascii,
@@ -35,6 +36,7 @@ impl VisitorStyle {
         VisitorStyle::Woodcut,
         VisitorStyle::Clay,
         VisitorStyle::Sand,
+        VisitorStyle::Constellation,
     ];
 
     pub fn name(self) -> &'static str {
@@ -51,6 +53,7 @@ impl VisitorStyle {
             VisitorStyle::Woodcut => "woodcut",
             VisitorStyle::Clay => "clay",
             VisitorStyle::Sand => "sand",
+            VisitorStyle::Constellation => "constellation",
         }
     }
 
@@ -60,7 +63,7 @@ impl VisitorStyle {
 
     /// Whether creatures draw their simplified pixel-art shapes (`pixel_style()` in the shaders).
     pub fn pixel_based(self) -> bool {
-        !matches!(self, VisitorStyle::Smooth | VisitorStyle::Blueprint | VisitorStyle::Woodcut | VisitorStyle::Clay)
+        !matches!(self, VisitorStyle::Smooth | VisitorStyle::Blueprint | VisitorStyle::Woodcut | VisitorStyle::Clay | VisitorStyle::Constellation)
     }
 
     /// The next style in `ALL`, wrapping around.

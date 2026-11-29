@@ -28,6 +28,7 @@ pub mod sandworm;
 pub mod anteater;
 pub mod camel;
 pub mod rake;
+pub mod stars;
 
 /// Every creature. Ids (the `rig.on` value its shader is selected by) are the index + 1.
 pub const REGISTRY: &[Spec] = &[elephant::SPEC, pug::SPEC, cat::SPEC, ostrich::SPEC, beetle::SPEC, anteater::SPEC, camel::SPEC, sandworm::SPEC, rake::SPEC];
@@ -119,6 +120,7 @@ pub fn shader_source(base: &str, style: crate::config::VisitorStyle) -> String {
         V::Woodcut => "woodcut_creature(in.px)",
         V::Clay => "clay_creature(in.px)",
         V::Sand => "sand_creature(in.px, pixel_creature(in.px))",
+        V::Constellation => "constellation_creature(in.px)",
     };
     s += &format!("\n@fragment\nfn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {{\n    return {body};\n}}\n");
     let mut dispatch = String::from("fn creature_at(p: vec2<f32>) -> vec4<f32> {\n    switch rig.on {\n");
@@ -253,6 +255,9 @@ pub struct Rig {
     /// Leg joints (knee or hock), pixels: legs 0, 1 in `knees[0]` (xy, zw), legs 2, 3 in
     /// `knees[1]`. Left zero, the shader draws the leg straight.
     pub knees: [[f32; 4]; 2],
+    /// Constellation style: the visitor's stars (see [`stars`]) and the twinkle clock.
+    pub stars: [[f32; 4]; stars::STARS],
+    pub twinkle: [f32; 4],
 }
 
 impl Rig {
@@ -510,6 +515,8 @@ pub struct Zoo {
     printed: Vec<f32>,
     /// Footprints made this frame (pixels: x, ground y, width).
     prints: Vec<(f32, f32, f32)>,
+    /// Seconds the current visitor has been around (the constellation twinkle).
+    age: f32,
 }
 
 /// Rotate a creature-relative offset (pixels) by the ground slope `a` about its root.
@@ -619,7 +626,7 @@ impl<const N: usize> Dangle<N> {
 
 impl Zoo {
     pub fn new(cfg: &Config) -> Zoo {
-        Zoo { cfg: cfg.clone(), current: None, wanted: 0, visits: 0, pets: 0, objects: Vec::new(), poop_news: false, printed: Vec::new(), prints: Vec::new() }
+        Zoo { cfg: cfg.clone(), current: None, wanted: 0, visits: 0, pets: 0, objects: Vec::new(), poop_news: false, printed: Vec::new(), prints: Vec::new(), age: 0.0 }
     }
 
     /// Before an ant tick: show a hunting visitor the colony and apply its hunt. `heights`
@@ -710,6 +717,7 @@ impl Zoo {
             let g = env.ground(o.x);
             o.y = if o.buried { o.y.max(g) } else { g };
         }
+        self.age = if self.current.is_some() { self.age + dt } else { 0.0 };
         let c = self.current.as_mut()?;
         let poops = |v: &[WorldObject]| v.iter().filter(|o| o.kind == ObjectKind::Poop).count();
         let before = poops(&self.objects);
@@ -834,6 +842,7 @@ impl Zoo {
         particles.clear();
         if let Some(c) = &self.current {
             c.draw(rig, particles, pal);
+            stars::chart(rig, self.age);
         }
         particles.truncate(MAX_PARTICLES);
     }

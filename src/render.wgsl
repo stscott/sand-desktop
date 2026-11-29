@@ -237,6 +237,9 @@ struct Rig {
     // Leg joints (knee or hock) for legs 0..3: knees[0].xy, knees[0].zw, knees[1].xy, knees[1].zw.
     // All zero: the legs are drawn straight.
     knees: array<vec4<f32>, 2>,
+    // Constellation style: stars (xy, magnitude, joined star + 1) and the twinkle clock (x, s).
+    stars: array<vec4<f32>, 24>,
+    twinkle: vec4<f32>,
 };
 
 struct Particle {
@@ -1302,6 +1305,106 @@ fn sand_creature(p: vec2<f32>, s: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
 }
 
+// ---- constellation style ----------------------------------------------------------------
+// A star-atlas plate: stars at the visitor's joints (rig.stars, filled per creature in
+// src/creatures/stars.rs) with a soft glow, diffraction spikes on the brightest and a slow
+// twinkle; thin lines joining them that stop short of each star; behind them a much fainter
+// blueprint-style outline of the animal (eyes and mouth included) and a fainter tint.
+
+// A star's colour: the accent family, a little warmer or cooler per star (fixed by index).
+fn star_colour(i: u32) -> vec3<f32> {
+    let h = f32(hash(i * 2654435761u + 17u) & 255u) / 255.0;
+    let warm = vec3<f32>(1.0, 0.86, 0.68);
+    let cool = vec3<f32>(0.72, 0.84, 1.0);
+    let tint = mix(cool, warm, h);
+    return mix(u.accent.rgb, vec3<f32>(1.0), 0.35) * mix(vec3<f32>(1.0), tint, 0.45);
+}
+
+fn constellation_creature(p: vec2<f32>) -> vec4<f32> {
+    // The atlas illustration: blueprint's edge rings, much fainter.
+    var c0 = vec3<f32>(0.0);
+    var in0 = false;
+    var line = 0.0;
+    var glow = 0.0;
+    // One `creature_at` call site in a loop the driver can't unroll (u.style.w is 0).
+    for (var k = 0u; k < 17u + u32(u.style.w); k++) {
+        let s = creature_at(p + ring_off(k, 1.1, 3.2));
+        let inside = s.a >= 0.5;
+        let c = unpremul(s);
+        if k == 0u {
+            c0 = c;
+            in0 = inside;
+            continue;
+        }
+        var e = select(0.0, 1.0, inside != in0);
+        if inside && in0 {
+            e = max(e, 0.85 * smoothstep(0.12, 0.26, length(c - c0)));
+        }
+        if k <= 8u {
+            line += e;
+        } else {
+            glow += e;
+        }
+    }
+    let core = clamp(line / 2.0, 0.0, 1.0);
+    let halo = clamp(glow / 3.0, 0.0, 1.0);
+    // Lines and stars; faces (a radius around some stars) get a clearer outline.
+    let t = rig.twinkle.x;
+    var face = 0.0;
+    var lines = 0.0;
+    var light = vec3<f32>(0.0);
+    var cover = 0.0;
+    for (var i = 0u; i < 24u + u32(u.style.w); i++) {
+        let st = rig.stars[i];
+        let m = st.z;
+        if m <= 0.0 {
+            break;
+        }
+        let r = 1.2 + 2.4 * m;
+        let j = u32(st.w) % 100u;
+        let fr = floor(st.w / 100.0);
+        if fr > 0.0 {
+            face = max(face, 1.0 - smoothstep(0.75 * fr, fr, length(p - st.xy)));
+        }
+        if j > 0u && j <= 24u {
+            let o = rig.stars[j - 1u];
+            let ab = o.xy - st.xy;
+            let l = length(ab);
+            let ga = r + 3.5;
+            let gb = 1.2 + 2.4 * o.z + 3.5;
+            if l > ga + gb {
+                let dir = ab / l;
+                let h = clamp(dot(p - st.xy, dir), ga, l - gb);
+                let d = length(p - st.xy - dir * h);
+                lines = max(lines, 1.0 - smoothstep(0.35, 1.25, d));
+            }
+        }
+        let fi = f32(i);
+        let tw = 0.82 + 0.18 * sin(t * (0.9 + 0.13 * fi) + fi * 2.39) * sin(t * 0.37 + fi * 1.7);
+        let q = p - st.xy;
+        let d = length(q);
+        let disc = 1.0 - smoothstep(r - 0.6, r + 0.6, d);
+        let halo_s = exp(-d / (2.0 + 3.5 * m)) * 0.6 * m;
+        var spike = 0.0;
+        if m > 0.7 {
+            let a = abs(q);
+            let len = 6.0 + 12.0 * m;
+            spike = (exp(-a.y / 0.45) * max(1.0 - a.x / len, 0.0) + exp(-a.x / 0.45) * max(1.0 - a.y / len, 0.0)) * 0.45 * (m - 0.55);
+        }
+        let k = (disc + halo_s + spike) * tw;
+        let sc = star_colour(i);
+        light += mix(sc, vec3<f32>(1.0), 0.6 * disc) * k;
+        cover = max(cover, min(k, 1.0));
+    }
+    let fig = max(max(mix(0.17, 0.6, face) * core, mix(0.045, 0.12, face) * halo), select(0.0, 0.08, in0));
+    var col = vec4<f32>(u.accent.rgb * fig, fig);
+    col = over(col, mix(u.accent.rgb, vec3<f32>(1.0), 0.15), 0.5 * lines);
+    let a = max(col.a, cover);
+    let rgb = col.rgb * (1.0 - cover) + min(light, vec3<f32>(1.0));
+    let o = u.opacity;
+    return vec4<f32>(min(rgb, vec3<f32>(a)) * o, a * o);
+}
+
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -1337,7 +1440,8 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
         halfv = 0.5 * cs;
     }
     // Cutout: room down-right for the paper bit's shadow (uv still -1..1 over the bit).
-    let grow = select(1.0, 1.5, m == STYLE_CUTOUT);
+    // Constellation: room for a sparkle's spikes.
+    let grow = select(select(1.0, 1.5, m == STYLE_CUTOUT), 2.5, m == STYLE_CONSTELLATION);
     o.pos = to_ndc(centre + c * halfv * grow);
     o.uv = c * grow;
     o.half = halfv.x;
@@ -1366,6 +1470,9 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     if m == STYLE_WOODCUT {
         let lighter = luma(u.ink.rgb) > luma(u.paper.rgb);
         o.col = select(u.accent.rgb, select(u.ink.rgb, u.paper.rgb, lighter) * 0.6, pt.v >= 0x100u);
+    }
+    if m == STYLE_CONSTELLATION {
+        o.col = select(mix(o.col, vec3<f32>(1.0), 0.5), mix(u.accent.rgb, vec3<f32>(1.0), 0.3), pt.v < 0x100u);
     }
     if m == STYLE_CRT {
         o.col = crt_shade(select(max(crt_level(o.col), 1u), 3u, pt.v < 0x100u));
@@ -1406,6 +1513,22 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
         let a = select(0.0, select(u.opacity, in.alpha, in.heart == 1u), sd < 0.0);
         let c = select(in.col, vec3<f32>(0.02, 0.02, 0.03), sd > -max(0.25, 1.5 / max(in.half, 1.0)));
         return vec4<f32>(c * a, a);
+    }
+    if m == STYLE_CONSTELLATION {
+        // Constellation: a heart as a thin outlined glyph with a star on its lobe; a grain as a
+        // tiny star sparkle (a core and four faint spikes).
+        if in.heart == 1u {
+            let ring = 1.0 - smoothstep(0.5 * aa, 1.5 * aa, abs(d + 0.06));
+            let sq = in.uv - vec2<f32>(-0.42, 0.42);
+            let star = exp(-length(sq) * 9.0) + (exp(-abs(sq.y) * 30.0) * max(1.0 - abs(sq.x) * 2.5, 0.0) + exp(-abs(sq.x) * 30.0) * max(1.0 - abs(sq.y) * 2.5, 0.0)) * 0.5;
+            let a = clamp(0.7 * ring + star, 0.0, 1.0) * in.alpha;
+            return vec4<f32>(mix(in.col, vec3<f32>(1.0), 0.5 * clamp(star, 0.0, 1.0)) * a, a);
+        }
+        let q = abs(in.uv);
+        let core = 1.0 - smoothstep(0.25, 0.6, length(in.uv));
+        let spike = (exp(-q.y * in.half * 1.6) * max(1.0 - q.x / 2.4, 0.0) + exp(-q.x * in.half * 1.6) * max(1.0 - q.y / 2.4, 0.0)) * 0.5;
+        let a = clamp(core + spike, 0.0, 1.0) * u.opacity;
+        return vec4<f32>(mix(in.col, vec3<f32>(1.0), core * 0.5) * a, a);
     }
     if m == 1u || m == 3u || m == STYLE_TERM || m == STYLE_CRT {
         // Pixel, mono, term and crt style: one flat sample per block, hard edges.
