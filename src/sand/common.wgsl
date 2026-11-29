@@ -88,3 +88,23 @@ fn fs_sand(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     return sand;
 }
+
+// A grain's colour from a few flat tones: theme grains pick brown, orange or yellow (or the
+// accent for strongly tinted ones) without the per-grain brightness jitter; own-coloured
+// grains (dissolved windows, poured colours) keep their colour.
+fn sand_flat_colour(v: u32) -> vec3<f32> {
+    if (v & 0x40000000u) == 0u {
+        return sand_colour(v);
+    }
+    let h = hash(v & 0xffffffu);
+    let t = f32(h & 255u) / 255.0;
+    var col = select(select(u.yellow.rgb, u.orange.rgb, t < 0.62), u.brown.rgb, t < 0.3);
+    let acc = f32((h >> 16u) & 255u) / 255.0;
+    if u.accent_strength * acc * acc > 0.12 {
+        col = mix(col, u.accent.rgb, 0.5);
+    }
+    if v >= 0x80000000u {
+        col *= 0.8;
+    }
+    return col;
+}

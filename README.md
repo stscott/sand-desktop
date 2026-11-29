@@ -348,6 +348,7 @@ stops being redrawn, and switching back to `normal` gives exactly the normal loo
 | style | look | dissolved windows and coloured layers |
 |---|---|---|
 | `normal` | soft lit sand with grain speckle (the default) | keep their colours |
+| `pixel` | flat blocks `sand_pixel` cells wide in one sand tone with a few lighter and darker blocks, three flat light bands, a stepped dune edge with a one-block dark surface line | keep their colours, one grain per block |
 
 ## Running
 

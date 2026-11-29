@@ -329,15 +329,17 @@ impl Palette {
 pub enum SandStyle {
     #[default]
     Normal,
+    Pixel,
 }
 
 impl SandStyle {
     /// Every style, in `ctl sand toggle` order.
-    pub const ALL: [SandStyle; 1] = [SandStyle::Normal];
+    pub const ALL: [SandStyle; 2] = [SandStyle::Normal, SandStyle::Pixel];
 
     pub fn name(self) -> &'static str {
         match self {
             SandStyle::Normal => "normal",
+            SandStyle::Pixel => "pixel",
         }
     }
 

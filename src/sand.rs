@@ -21,7 +21,9 @@ pub fn shader_addendum(cfg: &Config, pal: &Palette) -> String {
 }
 
 /// Each non-normal style's drawing.
-const STYLES: &[(SandStyle, &str)] = &[];
+const STYLES: &[(SandStyle, &str)] = &[
+    (SandStyle::Pixel, include_str!("sand/pixel.wgsl")),
+];
 
 /// The sand fragment entry point for an addendum from `shader_addendum`.
 pub fn entry_point(addendum: &str) -> &'static str {
