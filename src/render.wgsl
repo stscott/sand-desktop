@@ -359,7 +359,8 @@ fn sd_heart(q: vec2<f32>) -> f32 {
 // Each creature's `fn fs_<name>(p: vec2<f32>) -> vec4<f32>` (src/creatures/<name>.wgsl) is
 // appended after this file, followed by the generated `creature_at(p)` that switches on rig.on
 // (the creature's id in the registry), and `fs_creature`, which calls the path for `STYLE`
-// (0 smooth, 1 pixel, 2 ascii, 3 mono, 4 term, 5 cutout, 6 comic; prepended to this file): every `creature_at` call
+// (0 smooth, 1 pixel, 2 ascii, 3 mono, ...; prepended to this file with a `STYLE_<NAME>`
+// constant for each and `PIXEL_STYLE`): every `creature_at` call
 // inlines all the creatures, so each style's shader holds only its own.
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -388,17 +389,17 @@ fn posterize(c: vec3<f32>) -> vec3<f32> {
 // replaced by flat tone, no drawn rims of their own. Cutout's grid is 1 px: the simplified
 // drawing at full resolution.
 fn pixel_style() -> bool {
-    return STYLE != 0u;
+    return PIXEL_STYLE;
 }
 
 // For creature shaders: whether visitors draw as paper cutouts (`px_eye` then draws a cutout eye).
 fn cutout_style() -> bool {
-    return STYLE == 5u;
+    return STYLE == STYLE_CUTOUT;
 }
 
 // For creature shaders: whether visitors draw as a printed comic (`px_eye` then draws a comic eye).
 fn comic_style() -> bool {
-    return STYLE == 6u;
+    return STYLE == STYLE_COMIC;
 }
 
 // A comic-style eye for the eye `px_eye` would draw at `c` with radius `r`: clean white in a
@@ -526,6 +527,9 @@ fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>,
 // and the block is the dark outline (term uses it).
 var<private> px_inside: bool;
 var<private> px_outline: bool;
+// Set by `pixel_creature`: which of the 8 neighbour blocks are covered (bit k: smp[1 + k], so
+// left, right, up, down, then the diagonals (-,-) (+,-) (-,+) (+,+)).
+var<private> px_nb: u32;
 
 fn pixel_creature(p: vec2<f32>) -> vec4<f32> {
     let b = max(u.style.y, 1.0);
@@ -552,6 +556,10 @@ fn pixel_creature(p: vec2<f32>) -> vec4<f32> {
     let nd = smp[4].a >= 0.5;
     let covered = s.a >= 0.5;
     px_inside = covered && nl && nr && nu && nd;
+    px_nb = 0u;
+    for (var k = 0u; k < 4u; k++) {
+        px_nb |= select(0u, 1u << k, smp[1u + k].a >= 0.5) | select(0u, 16u << k, smp[9u + k].a >= 0.5);
+    }
     let lc = luma(unpremul(s));
     var best = unpremul(s);
     var contrast = 0.38;
@@ -924,6 +932,65 @@ fn comic_creature(p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(select(fill, dot_col, length(g) < rad), 1.0);
 }
 
+// ---- crt style --------------------------------------------------------------------------
+// The pixel-art blocks on an old handheld screen: four shades of the theme accent ramped from
+// the darker theme colour (Game Boy-like), an LCD cell grid and scanlines at the block scale,
+// and a soft glow spilling from lit blocks onto their surroundings.
+
+// Shade `k` (0 darkest .. 3 lightest) of the crt ramp.
+fn crt_shade(k: u32) -> vec3<f32> {
+    let dark = select(u.ink.rgb, u.paper.rgb, luma(u.paper.rgb) < luma(u.ink.rgb));
+    let light = select(u.paper.rgb, u.ink.rgb, luma(u.paper.rgb) < luma(u.ink.rgb));
+    let a = u.accent.rgb;
+    switch k {
+        case 0u: { return mix(dark, a, 0.12) * 0.7; }
+        case 1u: { return mix(dark, a, 0.5); }
+        case 2u: { return a; }
+        default: { return mix(a, light, 0.45); }
+    }
+}
+
+// The ramp shade for a pixel-art colour: near-black outlines darkest, the rest by brightness.
+fn crt_level(c: vec3<f32>) -> u32 {
+    let l = luma(c);
+    if l < 0.12 {
+        return 0u;
+    }
+    return 1u + u32(clamp((l - 0.12) / 0.62, 0.0, 0.999) * 3.0);
+}
+
+// `s`: `pixel_creature` just run for this pixel (it also left `px_nb`).
+fn crt_creature(p: vec2<f32>, s: vec4<f32>) -> vec4<f32> {
+    let b = max(u.style.y, 1.0);
+    let f = fract(p / b);
+    let scan = select(1.0, 0.82, (u32(floor(p.y)) & 1u) == 1u);
+    if s.a < 0.5 {
+        // Glow from the covered neighbour blocks, fading over about a block.
+        let dirs = array<vec2<f32>, 8>(
+            vec2<f32>(-1.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, -1.0), vec2<f32>(0.0, 1.0),
+            vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0), vec2<f32>(1.0, 1.0),
+        );
+        var g = 0.0;
+        for (var k = 0u; k < 8u; k++) {
+            if (px_nb & (1u << k)) != 0u {
+                // Distance (blocks) from this pixel to the neighbour block's square.
+                let q = max(abs(f - 0.5 - dirs[k]) - 0.5, vec2<f32>(0.0));
+                g = max(g, exp(-3.0 * length(q)));
+            }
+        }
+        let a = 0.45 * g * scan * u.opacity;
+        return vec4<f32>(crt_shade(2u) * a, a);
+    }
+    let k = crt_level(s.rgb);
+    var col = crt_shade(k);
+    // Lit blocks bloom at their centre; the LCD cell gap and scanlines darken.
+    let r = length(f - 0.5) * 2.0;
+    col *= 1.0 + 0.22 * f32(k) / 3.0 * (1.0 - r);
+    let gap = b >= 3.0 && (f.x * b >= b - 1.0 || f.y * b >= b - 1.0);
+    col *= select(1.0, 0.72, gap) * scan;
+    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -947,7 +1014,7 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     // Pixel, mono and term style: centred on a block, spanning whole blocks. Ascii: one character cell.
     let m = STYLE;
     let b = max(u.style.y, 1.0);
-    let px = m == 1u || m == 3u || m == 4u;
+    let px = m == 1u || m == 3u || m == STYLE_TERM || m == STYLE_CRT;
     let p0 = vec2<f32>(pt.x, pt.y);
     var centre = select(p0, (floor(p0 / b) + 0.5) * b, px);
     let half = select(pt.size, (max(round(pt.size / b - 0.5), 0.0) + 0.5) * b, px);
@@ -959,7 +1026,7 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
         halfv = 0.5 * cs;
     }
     // Cutout: room down-right for the paper bit's shadow (uv still -1..1 over the bit).
-    let grow = select(1.0, 1.5, m == 5u);
+    let grow = select(1.0, 1.5, m == STYLE_CUTOUT);
     o.pos = to_ndc(centre + c * halfv * grow);
     o.uv = c * grow;
     o.half = halfv.x;
@@ -973,14 +1040,17 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
         o.col = select(grain_colour(pt.v), u.ink.rgb, m == 3u);
         o.alpha = 1.0;
     }
-    if m == 4u {
+    if m == STYLE_TERM {
         o.col = term_snap(o.col);
     }
-    if m == 5u {
+    if m == STYLE_CUTOUT {
         o.col = paper_tone(o.col);
     }
-    if m == 6u && o.heart == 0u {
+    if m == STYLE_COMIC && o.heart == 0u {
         o.col = comic_flat(o.col) * 0.8;
+    }
+    if m == STYLE_CRT {
+        o.col = crt_shade(select(max(crt_level(o.col), 1u), 3u, pt.v < 0x100u));
     }
     return o;
 }
@@ -998,7 +1068,7 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
         let a = select(0.0, select(u.opacity, in.alpha, in.heart == 1u), glyph_on(gl, (in.uv * 0.5 + 0.5) * cs, cs.x / 6.0));
         return vec4<f32>(in.col * a, a);
     }
-    if m == 5u {
+    if m == STYLE_CUTOUT {
         // Cutout: a flat paper bit with a hard edge over a small shadow down-right.
         let sh = vec2<f32>(0.3, -0.35);
         let a = select(u.opacity, in.alpha, in.heart == 1u);
@@ -1008,7 +1078,7 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
         let s = select(0.0, 0.3 * a, paper_bit(in.uv - sh, in.heart == 1u));
         return vec4<f32>(0.0, 0.0, 0.0, s);
     }
-    if m == 6u {
+    if m == STYLE_COMIC {
         // Comic: a heart or a dust puff (three overlapping circles), flat colour in an ink outline.
         let q = in.uv;
         var sd = d;
@@ -1019,8 +1089,8 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
         let c = select(in.col, vec3<f32>(0.02, 0.02, 0.03), sd > -max(0.25, 1.5 / max(in.half, 1.0)));
         return vec4<f32>(c * a, a);
     }
-    if m == 1u || m == 3u || m == 4u {
-        // Pixel, mono and term style: one flat sample per block, hard edges.
+    if m == 1u || m == 3u || m == STYLE_TERM || m == STYLE_CRT {
+        // Pixel, mono, term and crt style: one flat sample per block, hard edges.
         let b = max(u.style.y, 1.0);
         let q = (floor(in.uv * in.half / b) + 0.5) * b / in.half;
         if in.heart == 1u {

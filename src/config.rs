@@ -13,11 +13,21 @@ pub enum VisitorStyle {
     Term,
     Cutout,
     Comic,
+    Crt,
 }
 
 impl VisitorStyle {
     /// Every style, in `ctl visitors toggle` order; the index is the shader's style number.
-    pub const ALL: [VisitorStyle; 7] = [VisitorStyle::Smooth, VisitorStyle::Pixel, VisitorStyle::Ascii, VisitorStyle::Mono, VisitorStyle::Term, VisitorStyle::Cutout, VisitorStyle::Comic];
+    pub const ALL: [VisitorStyle; 8] = [
+        VisitorStyle::Smooth,
+        VisitorStyle::Pixel,
+        VisitorStyle::Ascii,
+        VisitorStyle::Mono,
+        VisitorStyle::Term,
+        VisitorStyle::Cutout,
+        VisitorStyle::Comic,
+        VisitorStyle::Crt,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -28,11 +38,17 @@ impl VisitorStyle {
             VisitorStyle::Term => "term",
             VisitorStyle::Cutout => "cutout",
             VisitorStyle::Comic => "comic",
+            VisitorStyle::Crt => "crt",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|v| v.name() == s)
+    }
+
+    /// Whether creatures draw their simplified pixel-art shapes (`pixel_style()` in the shaders).
+    pub fn pixel_based(self) -> bool {
+        !matches!(self, VisitorStyle::Smooth)
     }
 
     /// The next style in `ALL`, wrapping around.
@@ -104,9 +120,9 @@ pub struct Config {
     pub trunk_reach_px: f32,
     /// How visitors are drawn: smooth shapes, or pixel art on the sand grid.
     pub visitor_style: VisitorStyle,
-    /// Pixel and mono style: block size in sand cells; ascii character cells are 3 blocks wide.
+    /// Pixel, mono, term and crt style: block size in sand cells; ascii character cells are 3 blocks wide.
     pub visitor_pixel: u32,
-    /// Pixel, ascii and mono style: visitor poses step at this rate for a sprite feel (0 = every frame).
+    /// Every style but smooth: visitor poses step at this rate for a sprite feel (0 = every frame; cutout then steps at 10 fps).
     pub visitor_fps: f32,
     // Visitor creatures read their own keys (`<name>_scale`, `<name>_visits_per_hour`, ...)
     // from the raw table via `Config::num`.

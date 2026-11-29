@@ -101,7 +101,10 @@ pub fn spec(name: &str) -> Option<&'static Spec> {
 /// the driver compiles just what is drawn. `STYLE` is the style for the shared code too.
 pub fn shader_source(base: &str, style: crate::config::VisitorStyle) -> String {
     use crate::config::VisitorStyle as V;
-    let mut s = format!("const STYLE: u32 = {}u;\n", style as u32);
+    let mut s = format!("const STYLE: u32 = {}u;\nconst PIXEL_STYLE: bool = {};\n", style as u32, style.pixel_based());
+    for v in V::ALL {
+        s += &format!("const STYLE_{}: u32 = {}u;\n", v.name().to_uppercase(), v as u32);
+    }
     s.push_str(base);
     let body = match style {
         V::Smooth => "creature_at(in.px)",
@@ -111,6 +114,7 @@ pub fn shader_source(base: &str, style: crate::config::VisitorStyle) -> String {
         V::Term => "term_creature(pixel_creature(in.px))",
         V::Cutout => "cutout_creature(in.px)",
         V::Comic => "comic_creature(in.px)",
+        V::Crt => "crt_creature(in.px, pixel_creature(in.px))",
     };
     s += &format!("\n@fragment\nfn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {{\n    return {body};\n}}\n");
     let mut dispatch = String::from("fn creature_at(p: vec2<f32>) -> vec4<f32> {\n    switch rig.on {\n");
