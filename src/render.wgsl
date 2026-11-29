@@ -1900,20 +1900,17 @@ fn paint_stroke(d: vec2<f32>, dir: vec2<f32>, len: f32, wid: f32) -> vec2<f32> {
     return vec2<f32>(length(vec2<f32>(du, across)) - 0.5 * wid, across / (0.5 * wid));
 }
 
-// A painted eye (monet; `bold` for vangogh): a light dab for the white in a dark stroke ring
-// (vangogh only), a dark blue-violet pupil dab toward `look` with a light glint, the lid in
-// `lid_col` from the top (shut: a dark stroke). Beady eyes are one dark dab with a glint.
+// A painted eye (monet; `bold` for vangogh): a light dab for the white (brighter for vangogh),
+// a dark blue-violet pupil dab toward `look` with a light glint, the lid in
+// `lid_col` from the top (shut: a dark stroke). Beady eyes are one dark dab with a glint (a pale
+// rim round it for vangogh).
 fn paint_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>, pupil: vec3<f32>, lid: f32, lid_col: vec3<f32>, bold: bool) -> vec4<f32> {
     let rr = max(r, 2.5) * 1.15;
     let q = (p - c) / (rr * vec2<f32>(1.25, 0.95));
     let d = length(q);
-    let dark = select(vec3<f32>(0.16, 0.12, 0.3), vec3<f32>(0.05, 0.1, 0.3), bold);
-    let ring = select(0.0, max(0.25, 1.4 / rr), bold);
-    if d > 1.0 + ring {
-        return vec4<f32>(0.0);
-    }
+    let dark = select(vec3<f32>(0.16, 0.12, 0.3), vec3<f32>(0.1, 0.2, 0.48), bold);
     if d > 1.0 {
-        return vec4<f32>(dark, 1.0);
+        return vec4<f32>(0.0);
     }
     if lid > 0.85 {
         return select(vec4<f32>(lid_col, 1.0), vec4<f32>(dark, 1.0), abs(q.y - 0.1) < 0.3);
@@ -1925,6 +1922,9 @@ fn paint_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f3
     let pc = clamp(look, vec2<f32>(-1.0), vec2<f32>(1.0)) * 0.35;
     if length(q - pc - vec2<f32>(-0.22, -0.25)) < 0.2 {
         return vec4<f32>(0.98, 0.96, 0.86, 1.0);
+    }
+    if beady && bold && d > 0.7 {
+        return vec4<f32>(white * 0.5 + 0.5, 1.0);
     }
     if beady || length(q - pc) < 0.55 {
         return vec4<f32>(dark, 1.0);
@@ -2038,29 +2038,49 @@ fn monet_creature(p: vec2<f32>) -> vec4<f32> {
 }
 
 // ---- vangogh style ----------------------------------------------------------------------
-// Post-Impressionist impasto: long thick strokes (7 px cells, 15-23 px strokes) laid along a
-// swirling flow field fixed to the body (curl of value noise) blended with the contour
-// direction near edges, so bodies turn like currents. Each stroke takes the colour under its
-// centre pushed to complementary extremes (lights to chrome yellow and orange, shadows to
-// ultramarine or viridian; greys to blue-grey), with a ridge highlight on one edge and shadow
-// on the other. A slightly uneven Prussian-blue contour round the silhouette and main
-// internal boundaries; eyes as a few bold strokes (`paint_eye`).
+// Post-Impressionist oil paint laid with a loaded brush: flat, broad strokes (7 px cells; short
+// stabs to long drags, squared ragged ends, tapering as the brush lifts, slightly bent) along
+// a large, sweeping flow field fixed to the body (curl of value noise) turned to the contour
+// near edges, so bodies turn like currents. Three passes: a dark complementary underpainting
+// showing through gaps, main strokes, a few bright impasto accents; an upper stroke casts a
+// soft shadow on what it overlaps. Each stroke takes the colour under its centre pushed to
+// complementary extremes (lights to chrome yellow and orange, shadows to ultramarine or
+// viridian; greys to blue-grey), varied in value and temperature, with bristle streaks
+// dragging two or three hues together and small speculars on the ridges. The silhouette and
+// main internal boundaries get a few dark blue brush lines of varying thickness; eyes are
+// light, clear dabs (`paint_eye`).
 
 const VG_PRUSSIAN: vec3<f32> = vec3<f32>(0.05, 0.11, 0.3);
 
-// The swirl direction at body point `lp`: curl of noise at two scales.
+// The current at body point `lp`: curl of noise at two large scales plus a steady drift.
 fn vg_flow(lp: vec2<f32>) -> vec2<f32> {
     let e = 1.0;
     var v = vec2<f32>(0.0);
     for (var o = 0; o < 2; o++) {
-        let sc = select(30.0, 13.0, o == 1);
+        let sc = select(70.0, 30.0, o == 1);
         let x = lp / sc;
         let dx = paint_noise(x + vec2<f32>(e / sc, 0.0)) - paint_noise(x - vec2<f32>(e / sc, 0.0));
         let dy = paint_noise(x + vec2<f32>(0.0, e / sc)) - paint_noise(x - vec2<f32>(0.0, e / sc));
-        v += vec2<f32>(dy, -dx) * select(1.0, 0.2, o == 1) * sc;
+        v += vec2<f32>(dy, -dx) * select(1.0, 0.3, o == 1) * sc;
     }
+    v += vec2<f32>(0.25, 0.0);
     let l = length(v);
     return select(vec2<f32>(1.0, 0.0), v / l, l > 1e-4);
+}
+
+// One brush stroke at `d` from its centre along `dir`: x the signed distance (px, < 0 inside),
+// y the position across (-1..1), z how far along (0 at the loaded start), w the bristle's hash.
+fn vg_brush(d: vec2<f32>, dir: vec2<f32>, h: vec4<f32>, len: f32, wid: f32) -> vec4<f32> {
+    let al = dot(d, dir);
+    let ac = dot(d, vec2<f32>(-dir.y, dir.x)) - (h.z - 0.5) * 0.016 * al * al;
+    let t = clamp(al / len + 0.5, 0.0, 1.0);
+    let w = 0.5 * wid * (1.0 - 0.45 * t * t);
+    let v = ac / w;
+    let nb = 5.0 + floor(h.w * 4.0);
+    let bi = floor((clamp(v, -0.999, 0.999) + 1.0) * 0.5 * nb);
+    let bh = fract(sin(bi * 12.9898 + h.x * 78.233) * 43758.5453);
+    let de = abs(al) - (0.5 * len + (bh - 0.5) * 3.0);
+    return vec4<f32>(max(de, abs(ac) - w), v, t, bh);
 }
 
 fn vg_colour(c: vec3<f32>, h: vec4<f32>, lit: f32) -> vec3<f32> {
@@ -2078,7 +2098,9 @@ fn vg_colour(c: vec3<f32>, h: vec4<f32>, lit: f32) -> vec3<f32> {
         let deep = select(vec3<f32>(0.12, 0.2, 0.7), vec3<f32>(0.05, 0.45, 0.38), h.z > 0.65);
         col = mix(col, deep * max(l * 1.8, 0.4), 0.35 + 0.3 * h.w);
     }
-    col += (vec3<f32>(h.w, h.y, h.x) - 0.5) * 0.2;
+    // Value and temperature vary between neighbouring strokes.
+    col *= 0.86 + 0.26 * h.w;
+    col += vec3<f32>(0.06, 0.02, -0.06) * (h.z * 2.0 - 1.0);
     return clamp(col, vec3<f32>(0.04), vec3<f32>(1.0));
 }
 
@@ -2091,25 +2113,30 @@ fn vangogh_creature(p: vec2<f32>) -> vec4<f32> {
     var own_eye = false;
     var line = false;
     var best = -1.0;
+    var shadow = -1.0;
     var bc = vec3<f32>(0.0);
     var tdir = vec2<f32>(0.0);
     var tw = 0.0;
     var flow = vec2<f32>(1.0, 0.0);
     var lit = 0.0;
-    let rl = 2.0 + 1.6 * paint_noise(lp / 9.0);
+    // Contour width swells and lifts along the edge like a few separate brush lines.
+    let rl = 0.5 + 3.7 * smoothstep(0.35, 0.65, paint_noise(lp / 24.0));
     // One `creature_at` call site in a loop the driver can't unroll (u.style.w is 0): the pixel,
-    // 8 ring samples (4 near for the contour, 4 far for the gradient), then 25 strokes.
-    for (var k = 0u; k < 34u + u32(u.style.w); k++) {
+    // 8 ring samples (4 near for the contour, 4 far for the gradient), then 21 strokes (the 5x5
+    // cells round the pixel without the corners).
+    for (var k = 0u; k < 30u + u32(u.style.w); k++) {
         var q = p;
         var h = vec4<f32>(0.0);
         if k >= 1u && k <= 8u {
             let a = f32(k & 3u) * 1.5707963;
             q = p + vec2<f32>(cos(a), sin(a)) * select(rl, 7.0, k > 4u);
         } else if k > 8u {
-            let j = i32(k) - 9;
+            var j = i32(k) - 8;
+            j += select(0, 1, j >= 4);
+            j += select(0, 1, j >= 20);
             let ci = cell + vec2<f32>(f32(j % 5 - 2), f32(j / 5 - 2));
             h = paint_hash(ci, 0x76u);
-            q = rig.body.xy + (ci + 0.5 + (h.xy - 0.5) * 0.8) * cs;
+            q = rig.body.xy + (ci + 0.5 + (h.xy - 0.5) * 0.9) * cs;
         }
         eye_hit = false;
         let s = creature_at(q);
@@ -2144,28 +2171,51 @@ fn vangogh_creature(p: vec2<f32>) -> vec4<f32> {
         }
         if k == 9u {
             // The flow at this pixel (strokes bend along it, so neighbouring strokes run in
-            // parallel bands): the swirl, turned to the contour near the edge.
+            // parallel bands): the current, turned to the contour near the edge.
             flow = vg_flow(lp);
             let t = select(tdir, -tdir, dot(tdir, flow) < 0.0);
             flow = normalize(mix(flow, t, 0.8 * tw) + vec2<f32>(1e-4, 0.0));
         }
-        let sd = rot(flow, (h.z - 0.5) * 0.16);
-        let st = paint_stroke(p - q, sd, 15.0 + 8.0 * h.w, 5.5 + 2.0 * h.x);
-        if st.x < 0.0 && h.y > best {
-            best = h.y;
-            var c = vg_colour(unpremul(s) * paint_lift(), h, lit);
-            // Ridge lighting: the edge facing the top-left light catches it.
-            let up = select(1.0, -1.0, dot(vec2<f32>(-sd.y, sd.x), vec2<f32>(-0.6, -0.8)) < 0.0);
-            let e = st.y * up;
-            c = select(c, c * 1.2 + 0.1, e > 0.62);
-            c = select(c, c * 0.68, e < -0.62);
-            c *= 0.93 + 0.08 * sin(st.y * 4.0 + h.z * 6.0);
+        // Layer: underpainting, main strokes, impasto accents.
+        let layer = select(select(1.0, 0.0, h.y < 0.15), 2.0, h.y > 0.94);
+        let pri = layer + h.x * 0.99;
+        let sd = rot(flow, (h.z - 0.5) * 0.3);
+        var len = select(13.0 + 15.0 * h.w * h.w, 6.0 + 5.0 * h.w, fract(h.z * 9.7) < 0.2);
+        var wid = 4.0 + 4.0 * fract(h.x * 7.13);
+        if layer > 1.5 {
+            len *= 0.6;
+        }
+        let d = p - q;
+        if pri > shadow && vg_brush(d - vec2<f32>(1.0, 1.4), sd, h, len, wid).x < 0.0 {
+            shadow = pri;
+        }
+        let st = vg_brush(d, sd, h, len, wid);
+        if st.x < 0.0 && pri > best {
+            best = pri;
             // A stroke stops at a colour region's edge: past it, the region's own colour.
+            var src = unpremul(s);
             let oc = unpremul(own);
-            if own.a >= 0.5 && length(unpremul(s) - oc) > 0.22 {
-                c = vg_colour(oc * paint_lift(), h, lit) * select(1.0, 1.1, e > 0.6);
+            if own.a >= 0.5 && length(src - oc) > 0.22 {
+                src = oc;
             }
-            bc = c;
+            var c = vg_colour(src * paint_lift(), h, lit);
+            var c2 = c * vec3<f32>(1.08, 1.0, 0.86) + vec3<f32>(0.0, 0.02, 0.0);
+            if layer < 0.5 {
+                // Underpainting in a darker complementary tone.
+                c = mix(c * 0.7, vec3<f32>(0.9) - c, 0.25) * 0.85;
+                c2 = c * vec3<f32>(0.85, 0.95, 1.15);
+            } else if layer > 1.5 {
+                c = mix(c, vec3<f32>(1.0, 0.95, 0.75), 0.4);
+                c2 = mix(c, vec3<f32>(1.0, 0.75, 0.25), 0.4);
+            }
+            // Broken colour along the bristles, grooves, a faint streak, speculars on ridges.
+            var kc = select(c, c2, st.w > 0.6);
+            kc = select(kc, mix(c, vec3<f32>(1.0, 0.95, 0.78), 0.3), st.w > 0.9);
+            let nb = 5.0 + floor(h.w * 4.0);
+            let bf = fract((st.y + 1.0) * 0.5 * nb);
+            let ridge = smoothstep(0.0, 0.3, bf) * smoothstep(1.0, 0.7, bf);
+            kc *= 0.84 + 0.14 * ridge + (st.w - 0.5) * 0.1 + 0.03 * sin(dot(d, sd) * 0.8 + st.w * 6.0);
+            bc = select(kc, kc + 0.1, ridge > 0.9 && st.w > 0.7 && st.z < 0.6);
         }
     }
     let a = u.opacity;
@@ -2174,17 +2224,20 @@ fn vangogh_creature(p: vec2<f32>) -> vec4<f32> {
         return vec4<f32>(c * a, a);
     }
     if line {
-        return vec4<f32>(VG_PRUSSIAN * a, a);
+        let lc = mix(VG_PRUSSIAN, vec3<f32>(0.1, 0.18, 0.5), paint_noise(lp / 6.0));
+        return vec4<f32>(lc * a, a);
     }
     if own.a < 0.5 {
         return vec4<f32>(0.0);
     }
     var col = bc;
     if best < 0.0 {
-        col = vg_colour(unpremul(own) * paint_lift(), vec4<f32>(0.5), lit) * 0.9;
+        col = vg_colour(unpremul(own) * paint_lift(), vec4<f32>(0.5), lit) * 0.55;
+    } else if shadow > best {
+        col *= 0.85;
     }
     if luma(unpremul(own)) < 0.1 {
-        col = VG_PRUSSIAN;
+        col = mix(VG_PRUSSIAN, vec3<f32>(0.14, 0.22, 0.6), clamp(luma(col) * 1.5, 0.0, 1.0));
     }
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
 }
