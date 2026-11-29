@@ -50,6 +50,8 @@ const STYLES: &[(SandStyle, &str)] = &[
     (SandStyle::Vangogh, include_str!("sand/vangogh.wgsl")),
 
     (SandStyle::Dali, include_str!("sand/dali.wgsl")),
+
+    (SandStyle::Psychedelic, include_str!("sand/psychedelic.wgsl")),
 ];
 
 /// The sand fragment entry point for an addendum from `shader_addendum`.
@@ -63,5 +65,6 @@ pub fn keeps_colours(style: SandStyle) -> bool {
     !LIMITED.contains(&style)
 }
 
-/// Styles that draw every grain from a few fixed colours.
-const LIMITED: &[SandStyle] = &[SandStyle::Mono, SandStyle::Crt, SandStyle::Blueprint];
+/// Styles that draw every grain from a few fixed colours (psychedelic: theme sand is rainbow
+/// too, so grain colours can't be told apart by hue).
+const LIMITED: &[SandStyle] = &[SandStyle::Mono, SandStyle::Crt, SandStyle::Blueprint, SandStyle::Psychedelic];
