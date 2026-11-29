@@ -1039,6 +1039,89 @@ fn blueprint_creature(p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(col * a, a);
 }
 
+// ---- woodcut style ----------------------------------------------------------------------
+// A two-ink print on paper (the lighter theme colour): a bold key-ink outline (the darker
+// theme colour) and lines along strong colour boundaries, a flat accent block under the mid
+// and dark tones, and carved parallel hatching whose line width grows with darkness. The hatch
+// runs along the form: across the coverage and brightness gradient (so lines wrap round
+// bodies), turning to a fixed 45 degree hatch where the gradient is flat. Darkest areas are
+// solid key ink, the lightest bare paper.
+fn woodcut_creature(p: vec2<f32>) -> vec4<f32> {
+    var c0 = vec3<f32>(0.0);
+    var in0 = false;
+    var edge = 0.0;
+    // Outside: whether the silhouette is within the inner ring (the paper halo).
+    var near = false;
+    // Coverage-and-brightness gradient over the outer ring, and the mean brightness there.
+    var g = vec2<f32>(0.0);
+    var lsum = 0.0;
+    var n = 0.0;
+    for (var k = 0u; k < 17u + u32(u.style.w); k++) {
+        let o = ring_off(k, 1.6, 9.0);
+        let s = creature_at(p + o);
+        let inside = s.a >= 0.5;
+        let c = unpremul(s);
+        if k == 0u {
+            c0 = c;
+            in0 = inside;
+            continue;
+        }
+        if !in0 {
+            near = near || (k <= 8u && inside);
+            if k == 8u {
+                break;
+            }
+            continue;
+        }
+        if k <= 8u {
+            if !inside {
+                edge = 1.0;
+            } else if abs(luma(c) - luma(c0)) > 0.3 {
+                edge = max(edge, 0.5);
+            }
+        } else {
+            let h = select(0.0, 0.6 + 0.4 * luma(c), inside);
+            g += o * h;
+            if inside {
+                lsum += luma(c);
+                n += 1.0;
+            }
+        }
+    }
+    let lighter = luma(u.ink.rgb) > luma(u.paper.rgb);
+    let key = select(u.ink.rgb, u.paper.rgb, lighter) * 0.6;
+    let paper = mix(select(u.paper.rgb, u.ink.rgb, lighter), vec3<f32>(0.96, 0.93, 0.85), 0.35);
+    let a = u.opacity;
+    if !in0 {
+        // A thin paper halo outside the key outline, so it reads on a dark desktop too.
+        return select(vec4<f32>(0.0), vec4<f32>(paper * a, a), near);
+    }
+    // Outline: a whole-ring silhouette edge, or a strong brightness boundary (eyes, mouths).
+    if edge >= 1.0 || (edge > 0.0 && luma(c0) < 0.45) {
+        return vec4<f32>(key * a, a);
+    }
+    // Darkness, from this pixel and a little of its neighbourhood so tones read as areas; a
+    // dark-bodied visitor (a beetle) is lifted so its body is a mid tone, not solid ink.
+    let lift = clamp(0.4 / max(luma(rig.body_col.rgb), 0.01), 1.0, 3.5);
+    let l = mix(luma(c0), lsum / max(n, 1.0), 0.3) * lift;
+    let d = clamp((0.85 - l) / 0.65, 0.0, 1.0);
+    // Hatch orientation as a doubled angle so the gradient's sign does not matter.
+    let gl = length(g);
+    let gd = select(vec2<f32>(0.0), g / gl, gl > 1e-4);
+    let o2 = vec2<f32>(gd.x * gd.x - gd.y * gd.y, 2.0 * gd.x * gd.y);
+    let w = smoothstep(3.0, 14.0, gl);
+    let m2 = mix(vec2<f32>(0.0, 1.0), o2, w);
+    let ang = 0.5 * atan2(m2.y, m2.x);
+    let nrm = vec2<f32>(cos(ang), sin(ang));
+    let spacing = 4.0;
+    let t = abs(fract(dot(p, nrm) / spacing) - 0.5) * 2.0;
+    var col = select(paper, u.accent.rgb, d > 0.4);
+    if d > 0.88 || t < (d - 0.12) * 0.9 {
+        col = key;
+    }
+    return vec4<f32>(col * a, a);
+}
+
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -1099,6 +1182,10 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     }
     if m == STYLE_BLUEPRINT {
         o.col = u.accent.rgb;
+    }
+    if m == STYLE_WOODCUT {
+        let lighter = luma(u.ink.rgb) > luma(u.paper.rgb);
+        o.col = select(u.accent.rgb, select(u.ink.rgb, u.paper.rgb, lighter) * 0.6, pt.v >= 0x100u);
     }
     if m == STYLE_CRT {
         o.col = crt_shade(select(max(crt_level(o.col), 1u), 3u, pt.v < 0x100u));
