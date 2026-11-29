@@ -131,7 +131,7 @@ fn fs_pug(p: vec2<f32>) -> vec4<f32> {
     } else {
         let ry = max(er * (1.0 - 0.92 * rig.misc.z), 0.7);
         let dey = sd_ellipse(p, rig.eye.xy, vec2<f32>(er, ry));
-        if clay_style() {
+        if styled_eyes() && !pixel_style() {
             let e = px_eye(p, rig.eye.xy, er, rig.tusk.xy, vec3<f32>(0.22, 0.13, 0.08), vec3<f32>(0.03, 0.02, 0.02), rig.misc.z, rig.body_col.rgb * 0.8);
             col = select(col, e, e.a > 0.0);
         } else if dey < 2.0 {
