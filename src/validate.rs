@@ -1057,7 +1057,7 @@ pub fn main(args: &[String]) -> i32 {
                     let _ = STYLE.set(v);
                 }
                 None => {
-                    eprintln!("validate: --style smooth|pixel|ascii|mono|term|cutout|comic|crt|blueprint|woodcut|clay|sand|constellation|deco|monet|vangogh|dali");
+                    eprintln!("validate: --style smooth|pixel|ascii|mono|term|cutout|comic|crt|blueprint|woodcut|clay|sand|constellation|deco|monet|vangogh|dali|psychedelic");
                     return 2;
                 }
             },
@@ -1073,7 +1073,7 @@ pub fn main(args: &[String]) -> i32 {
             },
             // --- end sand style ---
             _ => {
-                eprintln!("usage: sand-desktop validate [--live] [--vision] [--only SUBSTRING] [--style smooth|pixel|ascii|mono|term|cutout|comic|crt|blueprint|woodcut|clay|sand|constellation|deco|monet|vangogh|dali] [--out DIR]");
+                eprintln!("usage: sand-desktop validate [--live] [--vision] [--only SUBSTRING] [--style smooth|pixel|ascii|mono|term|cutout|comic|crt|blueprint|woodcut|clay|sand|constellation|deco|monet|vangogh|dali|psychedelic] [--out DIR]");
                 return 2;
             }
         }

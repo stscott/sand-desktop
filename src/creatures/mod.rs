@@ -126,6 +126,7 @@ pub fn shader_source(base: &str, style: crate::config::VisitorStyle) -> String {
         V::Monet => "monet_creature(in.px)",
         V::Vangogh => "vangogh_creature(in.px)",
         V::Dali => "dali_creature(in.px)",
+        V::Psychedelic => "psy_creature(in.px)",
     };
     s += &format!("\n@fragment\nfn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {{\n    return {body};\n}}\n");
     let mut dispatch = String::from("fn creature_at(p: vec2<f32>) -> vec4<f32> {\n    switch rig.on {\n");
