@@ -528,11 +528,23 @@ pub fn main(args: &[String]) -> i32 {
             // colony grows in the heap first and ants tick at the live rate during the visits
             // (and for a while after, to show the repair).
             let names: Vec<&str> = v["visit:".len()..].split(',').collect();
-            // SAND_HEAP_X: where the heap is poured (px; default 1900, a bit left of centre).
-            let heap_x: f32 = std::env::var("SAND_HEAP_X").ok().and_then(|v| v.parse().ok()).unwrap_or(1900.0);
+            // SAND_HEAP_X: where heaps are poured, a comma list of `x` or `x:grains` (px; default
+            // one heap of 25000 at 1900, a bit left of centre).
+            let heaps: Vec<(f32, usize)> = std::env::var("SAND_HEAP_X")
+                .unwrap_or_else(|_| "1900".into())
+                .split(',')
+                .filter_map(|h| {
+                    let mut it = h.split(':');
+                    let x = it.next()?.trim().parse().ok()?;
+                    let n = it.next().and_then(|n| n.trim().parse().ok()).unwrap_or(25_000);
+                    Some((x, n))
+                })
+                .collect();
             rig.run(600);
             rig.edit(|g| {
-                g.pour(heap_x / c as f32, 1500.0 / c as f32, 25_000, &mut rng);
+                for &(x, n) in &heaps {
+                    g.pour(x / c as f32, 1500.0 / c as f32, n, &mut rng);
+                }
             });
             // A colony needs settled sand (an avalanche would cave its tunnels in).
             let need = names.iter().map(|n| crate::creatures::min_ants(n)).max().unwrap_or(0);
@@ -568,6 +580,20 @@ pub fn main(args: &[String]) -> i32 {
             let ant_every = (60.0 / rig.cfg.ants_fps).round().max(1.0) as u32;
             let every: u32 = std::env::var("SAND_SNAP_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
             let mut shot = 0;
+            // SAND_POUR_AT=secs:x[:grains]: pour onto the sand during the (first) visit, to
+            // disturb it. The surface profile and its roughness are written before and after.
+            let pour_at: Option<(f32, f32, usize)> = std::env::var("SAND_POUR_AT").ok().and_then(|v| {
+                let p: Vec<&str> = v.split(':').collect();
+                Some((p.first()?.parse().ok()?, p.get(1)?.parse().ok()?, p.get(2).and_then(|n| n.parse().ok()).unwrap_or(3000)))
+            });
+            let profile = |rig: &Rig, tag: &str| {
+                let path = format!("{}-{}-heights-{tag}.txt", o.out, o.scenario);
+                let txt: String = rig.heights.iter().map(|h| format!("{h}\n")).collect();
+                let _ = std::fs::write(&path, txt);
+                eprintln!("surface roughness {tag}: {:.2} ({path})", crate::creatures::rake::roughness(&rig.heights));
+            };
+            profile(&rig, "before");
+            let mut poured = false;
             for (n, name) in names.iter().enumerate() {
                 if n > 0 {
                     rig.run(300);
@@ -588,6 +614,13 @@ pub fn main(args: &[String]) -> i32 {
                         rig.ant_tick(col, &mut view, &mut rng, flee);
                     }
                     let t = f as f32 / 60.0;
+                    if let Some((_, x, amount)) = pour_at.filter(|p| n == 0 && !poured && t >= p.0) {
+                        poured = true;
+                        rig.edit(|g| {
+                            g.pour(x / c as f32, 1500.0 / c as f32, amount, &mut rng);
+                        });
+                        eprintln!("poured {amount} grains at x {x} (t={t:.1} s)");
+                    }
                     for (k, at) in [4.0f32, 9.0, 9.3, 9.6].iter().enumerate() {
                         if !petted[k] && t >= *at {
                             petted[k] = true;
@@ -613,6 +646,8 @@ pub fn main(args: &[String]) -> i32 {
                 }
             }
             rig.run(200);
+            rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+            profile(&rig, "after");
             rig.snapshot(&p("after"));
             if let Some(col) = colony.as_mut() {
                 // The survivors come back and repair (accelerated: 10 ticks = 1 s).

@@ -1425,6 +1425,11 @@ impl App {
             if o.grains < 3000 {
                 return "skipped: no sand to eat\n".into();
             }
+            let sc = o.scale as f32;
+            let env = Env { heights: &o.heights, colored: &o.colored, cell: self.cfg.cell_px as f32 * sc, w_px: o.width as f32 * sc, h_px: o.height as f32 * sc };
+            if !creatures::wants_visit(name, &env, &self.cfg) {
+                return format!("skipped: the sand doesn't need the {name}\n");
+            }
             if screen_off_or_locked() {
                 return "skipped: screen locked or off\n".into();
             }

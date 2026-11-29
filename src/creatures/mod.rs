@@ -27,9 +27,10 @@ pub mod pug;
 pub mod sandworm;
 pub mod anteater;
 pub mod camel;
+pub mod rake;
 
 /// Every creature. Ids (the `rig.on` value its shader is selected by) are the index + 1.
-pub const REGISTRY: &[Spec] = &[elephant::SPEC, pug::SPEC, cat::SPEC, ostrich::SPEC, beetle::SPEC, anteater::SPEC, camel::SPEC, sandworm::SPEC];
+pub const REGISTRY: &[Spec] = &[elephant::SPEC, pug::SPEC, cat::SPEC, ostrich::SPEC, beetle::SPEC, anteater::SPEC, camel::SPEC, sandworm::SPEC, rake::SPEC];
 
 /// Visitors that only come to an ant colony with at least this many ants.
 const NEEDS_ANTS: &[(&str, usize)] = &[("anteater", anteater::MIN_ANTS)];
@@ -37,6 +38,14 @@ const NEEDS_ANTS: &[(&str, usize)] = &[("anteater", anteater::MIN_ANTS)];
 /// Ants a colony needs before `name` visits (0 = it comes anyway).
 pub fn min_ants(name: &str) -> usize {
     NEEDS_ANTS.iter().find(|n| n.0 == name).map_or(0, |n| n.1)
+}
+
+/// Visitors that only come on their own when the sand suits them (`ctl visit` always works).
+const GATES: &[(&str, fn(&Env, &Config) -> bool)] = &[("rake", rake::wants)];
+
+/// Whether `name` wants a surprise visit to this sand.
+pub fn wants_visit(name: &str, env: &Env, cfg: &Config) -> bool {
+    GATES.iter().find(|g| g.0 == name).is_none_or(|g| (g.1)(env, cfg))
 }
 
 /// What a creature sees of the ant colony each ant tick ([`Creature::ants`]).
