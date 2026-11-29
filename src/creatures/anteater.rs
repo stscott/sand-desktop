@@ -15,7 +15,7 @@
 //! [`Creature::ants`]. Rig in local pixels for a right-facing anteater standing on y = 0
 //! (y down), scaled by `s`.
 
-use super::{AntHunt, AntSight, Creature, Env, Flyers, Particle, Rig, Spec, Suck, id_of, leg_joint};
+use super::{AntHunt, AntSight, Creature, Dangle, Env, Flyers, Particle, Rig, Spec, Suck, id_of, leg_joint};
 use crate::config::{Config, Palette};
 use crate::grid::Rng;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -177,6 +177,9 @@ pub struct Anteater {
     hit: [f32; 4],
     /// Snout joints as of the last update (draw and the hunt hook have no Env).
     sj: [V2; SNOUT_J],
+    /// Plume tail physics and its joints (world) for this frame.
+    tail_dangle: Dangle<TAIL_J>,
+    tj: [V2; TAIL_J],
 }
 
 impl Anteater {
@@ -235,7 +238,10 @@ impl Anteater {
             collapse_i: 0,
             hit: [0.0; 4],
             sj: [[0.0; 2]; SNOUT_J],
+            tail_dangle: Dangle::default(),
+            tj: [[0.0; 2]; TAIL_J],
         };
+        a.tj = a.tail_rest().1;
         a.update_hit();
         a
     }
@@ -397,7 +403,8 @@ impl Anteater {
         j
     }
 
-    fn tail(&self) -> (V2, [V2; TAIL_J]) {
+    /// The tail's posed joints (world): the muscle's target before gravity and lag.
+    fn tail_rest(&self) -> (V2, [V2; TAIL_J]) {
         let st = self.state_t;
         let base = self.world(TAIL_BASE);
         let swish = match self.state {
@@ -421,6 +428,25 @@ impl Anteater {
             *p = add(base, [l[0] * self.s * self.facing, l[1] * self.s]);
         }
         (base, j)
+    }
+
+    /// The tail as drawn: the posed plume drooping and lagging through [`Dangle`].
+    fn tail(&self) -> (V2, [V2; TAIL_J]) {
+        (self.world(TAIL_BASE), self.tj)
+    }
+
+    fn step_tail(&mut self, dt: f32) {
+        let (base, rest) = self.tail_rest();
+        let mut off = [[0.0; 2]; TAIL_J];
+        let mut prev = base;
+        for i in 0..TAIL_J {
+            off[i] = sub(rest[i], prev);
+            prev = rest[i];
+        }
+        // Firmer when puffed or flopping on purpose; a prop on the ground while rearing.
+        let firm = self.tail_puff.max(self.tail_flop).max(if self.state == State::Rear { 1.0 } else { 0.0 });
+        let hold = 300.0 + 500.0 * firm;
+        self.tj = self.tail_dangle.step(base, &off, hold, dt);
     }
 
     fn update_hit(&mut self) {
@@ -872,6 +898,7 @@ impl Creature for Anteater {
         self.sj = self.snout(ground);
         let tip = self.sj[SNOUT_J - 1];
         self.flyers.update(dt, env, tip, 400.0 * sc, 900.0 * sc);
+        self.step_tail(dt);
         self.update_hit();
         suck
     }

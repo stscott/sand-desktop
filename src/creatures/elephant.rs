@@ -7,7 +7,7 @@
 //! y = 0 (y grows downward) and scaled by `scale`; the render shader draws it as smooth SDF
 //! shapes from the world-space positions computed here.
 
-use super::{Creature, Env, Particle, Rig, Spec, Suck, TRUNK_JOINTS, id_of, leg_joint, tilt};
+use super::{Creature, Dangle, Env, Particle, Rig, Spec, Suck, TRUNK_JOINTS, id_of, leg_joint, tilt};
 use crate::config::{Config, Palette};
 use crate::grid::Rng;
 
@@ -79,6 +79,9 @@ fn leg_len(i: usize) -> f32 {
 /// Walk-cycle phase offsets (lateral sequence).
 const LEG_PHASE: [f32; 4] = [0.5, 0.75, 0.0, 0.25];
 const TAIL_BASE: V2 = [-158.0, -238.0];
+/// The tail: a limp rope of this many links, each this long (local px).
+const TAIL_LINKS: usize = 3;
+const TAIL_LINK: f32 = 24.0;
 const STRIDE: f32 = 72.0;
 /// Trunk tip sits this far in front of the root when vacuuming.
 const REACH_X: f32 = 235.0;
@@ -145,6 +148,9 @@ pub struct Elephant {
     chew: f32,
     recent: Vec<u32>,
     parts: Vec<P>,
+    /// Sucked grains not yet released: each readback brings a mouthful at once, fed out a
+    /// few particles per frame so the trunk draws a steady stream rather than clumps.
+    queue: Vec<P>,
     shot_left: u32,
     after_turn: State,
     // Pose (world pixels), recomputed every update.
@@ -156,6 +162,11 @@ pub struct Elephant {
     wrists: [V2; 4],
     tip_target: V2,
     w_px: f32,
+    /// The tail rope (world pixels): it hangs straight down and swings with the body's motion.
+    tail_rope: Dangle<TAIL_LINKS>,
+    tail: [V2; TAIL_LINKS],
+    /// Pixels per sand cell (sucked grains are drawn one cell wide).
+    cell: f32,
 }
 
 impl Elephant {
@@ -197,6 +208,7 @@ impl Elephant {
             chew: 0.0,
             recent: Vec::new(),
             parts: Vec::new(),
+            queue: Vec::new(),
             shot_left: 0,
             after_turn: State::Walk,
             joints: [[0.0; 2]; TRUNK_JOINTS],
@@ -206,6 +218,9 @@ impl Elephant {
             wrists: [[0.0; 2]; 4],
             tip_target: [0.0; 2],
             w_px: env.w_px,
+            tail_rope: Dangle::default(),
+            tail: [[0.0; 2]; TAIL_LINKS],
+            cell: env.cell,
         };
         e.pose(env);
         e.ik_joints = e.joints;
@@ -464,7 +479,7 @@ impl Creature for Elephant {
                         stepping = true;
                     }
                 }
-                let full = self.belly >= 60000 || self.eaten >= self.wanted;
+                let full = (self.belly >= 60000 || self.eaten >= self.wanted) && self.queue.is_empty();
                 let dry = self.since_suck > 1.2 && self.state_t > 1.5;
                 if !stepping && (full || dry || self.state_t > 14.0 || self.visit > 68.0) {
                     if self.belly > 0 {
@@ -550,34 +565,55 @@ impl Creature for Elephant {
         self.tip_x = approach(self.tip_x, self.aim, 120.0 * s * dt);
         let tx = self.tip_x + if self.state == State::Vacuum { 90.0 * s * (self.t * 1.7).sin() } else { 0.0 };
         let tx = if matches!(self.state, State::Vacuum | State::Lower) { self.x + self.facing * (self.facing * (tx - self.x)).clamp(170.0 * s, 400.0 * s) } else { tx };
-        // The opening rests right on the surface.
-        self.tip_target = [tx, env.ground(tx) + 2.0 * s];
+        // The opening hovers just above the surface, so the stream of grains shows below it.
+        self.tip_target = [tx, env.ground(tx) - 10.0 * s];
         self.pose(env);
+        // The tail hangs from the rump (where `draw` puts it, bob included) and swings.
+        let tb = tilt([TAIL_BASE[0] * s * self.face(), TAIL_BASE[1] * s + self.bob()], self.slope);
+        self.tail = self.tail_rope.step([self.x + tb[0], self.root_y + tb[1]], &[[0.0, TAIL_LINK * s]; TAIL_LINKS], 0.0, dt);
 
-        // Particles.
+        // Particles. Release the queued grains steadily (each mouthful over about 0.4 s),
+        // into the parts while there is room, else straight to the belly.
+        if !self.queue.is_empty() {
+            let n = ((self.queue.len() as f32 * dt / 0.4).ceil() as usize).clamp(1, self.queue.len());
+            for p in self.queue.drain(..n) {
+                if self.parts.len() < 4000 {
+                    self.parts.push(p);
+                } else {
+                    self.belly += p.w;
+                }
+            }
+        }
         let tip = self.tip();
         let mouth = self.mouth();
+        // The trunk's axis at the opening (pointing out of the trunk, into the sand).
+        let axis = {
+            let d = sub(tip, self.joints[TRUNK_JOINTS - 2]);
+            mul(d, 1.0 / len(d).max(1e-3))
+        };
         let mut absorbed = 0u32;
         for p in &mut self.parts {
             p.life += dt;
             match p.kind {
                 0 => {
-                    // Straight into the nozzle: the velocity blends quickly toward the tip
-                    // direction (the initial lift gives at most a slight upward arc), faster
-                    // the closer the grain is; no tangential component at all.
-                    let d = sub(tip, p.pos);
-                    let dl = len(d).max(0.5);
-                    let toward = mul(d, 1.0 / dl);
-                    let speed = (500.0 + 2600.0 * 120.0 / (dl / s + 120.0)) * s;
-                    let k = (22.0 * dt).min(1.0);
-                    p.vel = add(mul(p.vel, 1.0 - k), mul(toward, speed * k));
-                    let step = len(p.vel) * dt;
-                    if step >= dl || dl < 6.0 * s || p.life > 1.4 {
-                        // Vanish exactly at the opening.
+                    // A funnel into the nozzle, in the opening's frame: the distance along the
+                    // axis shrinks steadily (faster further out) while the sideways offset
+                    // shrinks with its cube, so each grain first slides in toward the axis and
+                    // then rises along it: the grains form a narrow stream into the tip.
+                    // Grains level with or behind the opening start just in front of it (the
+                    // last few pixels of the path are hidden inside the trunk).
+                    let o = 8.0 * s;
+                    let rel = sub(p.pos, tip);
+                    let a = (rel[0] * axis[0] + rel[1] * axis[1]).max(0.0) + o;
+                    let lat = sub(rel, mul(axis, a - o));
+                    let a2 = a - (90.0 * s + 3.0 * a) * dt;
+                    if a2 <= 0.4 * o || p.life > 1.4 {
+                        // Vanish inside the opening.
                         p.life = -1.0;
                         absorbed += p.w;
                     } else {
-                        p.pos = add(p.pos, mul(p.vel, dt));
+                        let k = a2 / a;
+                        p.pos = add(tip, add(mul(axis, a2 - o), mul(lat, k * k * k)));
                     }
                 }
                 1 => {
@@ -606,15 +642,14 @@ impl Creature for Elephant {
         }
         self.since_suck = 0.0;
         self.eaten += grains.len() as u64;
-        // At most ~250 particles per mouthful; each stands for `stride` grains.
-        let stride = grains.len().div_ceil(250);
+        // One particle per grain where possible (a few grains each for a huge mouthful),
+        // starting where the grain lay; queued and released a few per frame (see `update`).
+        let stride = grains.len().div_ceil(2000);
         for chunk in grains.chunks(stride) {
             let g = chunk[rng.next() as usize % chunk.len()];
             let pos = [(g[0] as f32 + 0.5) * cell, (g[1] as f32 + 0.5) * cell];
-            // A small straight lift off the surface; the pull takes over within a few frames.
-            let up = [0.0, -(40.0 + rng.f() * 50.0) * self.s];
-            if self.parts.len() < 4000 {
-                self.parts.push(P { pos, vel: up, v: g[2], kind: 0, life: 0.0, w: chunk.len() as u32 });
+            if self.queue.len() < 8000 {
+                self.queue.push(P { pos, vel: [0.0; 2], v: g[2], kind: 0, life: 0.0, w: chunk.len() as u32 });
             } else {
                 self.belly += chunk.len() as u32;
             }
@@ -672,18 +707,22 @@ impl Creature for Elephant {
                 rig.trunk[k][3] = self.wrists[i][0];
                 rig.trunk[k + 1][3] = self.wrists[i][1];
             } else {
-                // Hind: a near-straight column whatever the sand under the foot, with only a
-                // slight forward knee.
+                // Hind: a straight column whatever the sand under the foot, with only the
+                // faintest forward knee; the flank skin (shader) runs down to it.
                 let (dx, dy) = (self.feet[i][0] - self.hips[i][0], self.feet[i][1] - self.hips[i][1]);
-                let len = (dx * dx + dy * dy).sqrt() * 1.03;
+                let len = (dx * dx + dy * dy).sqrt() * 1.006;
                 rig.set_knee(i, leg_joint(self.hips[i], self.feet[i], len * 0.5, len * 0.5, f));
             }
         }
         rig.leg_r = [33.0 * s, 31.0 * s, 0.0, 0.0];
+        // Tail: base and tip in `tail`, the middle joints in leg_r.zw and _p[1..3] (f32 bits).
         let tb_ = w(TAIL_BASE);
-        let a = 0.22 + 0.16 * (self.t * 2.9).sin();
-        let tt = [tb_[0] - a.sin() * 72.0 * s * f, tb_[1] + a.cos() * 72.0 * s];
+        let [t1, t2, tt] = self.tail;
         rig.tail = [tb_[0], tb_[1], tt[0], tt[1]];
+        rig.leg_r[2] = t1[0];
+        rig.leg_r[3] = t1[1];
+        rig._p[1] = t2[0].to_bits();
+        rig._p[2] = t2[1].to_bits();
         for i in 0..TRUNK_JOINTS {
             let k = i as f32 / (TRUNK_JOINTS - 1) as f32;
             let base_r = (25.0 - 13.0 * k) * s;
@@ -723,15 +762,18 @@ impl Creature for Elephant {
             grow([l[0], l[1]], 36.0 * s);
             grow([l[2], l[3]], 36.0 * s);
         }
-        grow([rig.tail[2], rig.tail[3]], 20.0 * s);
+        for j in &self.tail {
+            grow(*j, 20.0 * s);
+        }
         for j in &rig.trunk {
             grow([j[0], j[1]], j[2] + 4.0);
         }
         rig.bbox = [lo[0] - 4.0, lo[1] - 4.0, hi[0] + 4.0, hi[1] + 4.0];
         for p in &self.parts {
             let size = match p.kind {
-                // A particle standing for many grains is drawn as a small clump.
-                0 => 3.6 * s.max(0.7) * (p.w.max(1) as f32).sqrt().min(1.5),
+                // A sucked grain is one sand cell across (the quad's half-width; the dot's
+                // soft edge fades from 0.55 of it).
+                0 => 0.65 * self.cell,
                 1 => 3.4 * s.max(0.7),
                 _ => 2.0 * s.max(0.7),
             };

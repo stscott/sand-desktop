@@ -118,17 +118,19 @@ fn fs_rake(p: vec2<f32>) -> vec4<f32> {
     let rh = rig.trunk[9];
 
     // Treads: a rubber loop round three wheels, the tread blocks moving with the roll.
-    let dtr = rb_box(p, base.xy, vec2<f32>(base.z, 12.5 * s), 12.0 * s, 0.0);
+    // The tread unit lies along the sand (slope in atip.w); everything above rides on it.
+    let sl = atip.w;
+    let dtr = rb_box(p, base.xy, vec2<f32>(base.z, 12.5 * s), 12.0 * s, sl);
     if dtr < 2.0 {
         var c = vec3<f32>(0.16, 0.16, 0.18);
         // Blocks on the outside of the loop.
-        let along = (p.x - base.x) * f / (6.0 * s) + body.w * 1.5;
+        let along = rot(p - base.xy, -sl).x * f / (6.0 * s) + body.w * 1.5;
         let blk = step(0.5, fract(along)) * smoothstep(-4.0 * s, -1.0 * s, dtr);
         c = mix(c, vec3<f32>(0.3, 0.3, 0.33), blk);
         c = mix(c, ink, smoothstep(-ol, -0.3, dtr));
         col = over(col, c, cov(dtr));
         for (var k = -1; k < 2; k++) {
-            let wc = base.xy + vec2<f32>(f32(k) * 23.0 * s, 0.0);
+            let wc = base.xy + rot(vec2<f32>(f32(k) * 23.0 * s, 0.0), sl);
             let dw = sd_circle(p, wc, 7.5 * s);
             let spoke = rot(p - wc, body.w * 1.2 * f);
             var cw = metal * (0.85 + 0.15 * step(0.0, spoke.x * spoke.y));
@@ -139,7 +141,7 @@ fn fs_rake(p: vec2<f32>) -> vec4<f32> {
     }
 
     // Exhaust pipe at the back.
-    let dex = rb_seg(p, ex.xy + vec2<f32>(0.0, 8.0 * s), ex.xy, 3.2 * s);
+    let dex = rb_seg(p, ex.xy + rot(vec2<f32>(0.0, 8.0 * s), tilt), ex.xy, 3.2 * s);
     if dex < 2.0 {
         col = over(col, mix(metal * 0.8, ink, smoothstep(-1.4, -0.3, dex)), cov(dex));
     }

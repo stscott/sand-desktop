@@ -1,13 +1,23 @@
 // The elephant's drawing (appended to render.wgsl; called by the generated fs_creature
 // dispatch). Rig fields as named: body, head, cheek, ear, misc = (ear angle, facing, blink,
-// outline), eye, tusk, legs, leg_r, tail, trunk joints, mouth, colours.
+// outline), eye, tusk, legs, leg_r (hip, foot radius, tail joint 1), tail (base, tip; joint 2
+// in _p1, _p2 as f32 bits), trunk joints, mouth, colours.
+// The flank skin of hind leg `i`: a fold from the belly line ahead of the thigh down to the
+// front of the knee, so the belly meets the leg without a gap.
+fn el_fold(p: vec2<f32>, i: u32, r_hip: f32) -> f32 {
+    let facing = select(-1.0, 1.0, rig.misc.y >= 0.0);
+    let knee = leg_knee(i);
+    let belly = knee + vec2<f32>(facing * 1.9 * r_hip, -1.1 * r_hip);
+    return sd_cone(p, belly, knee + vec2<f32>(facing * 0.2 * r_hip, 0.0), 0.75 * r_hip, 0.6 * r_hip);
+}
+
 // An elephant leg. Hind: hip, knee, foot. Front: hip (high in the shoulder), elbow, wrist
 // (rig.trunk[0..1].w for leg 1, [2..3].w for leg 3), foot. Thick columns that barely taper;
 // the foot pad is a little wider than the wrist.
 fn el_leg(p: vec2<f32>, i: u32, r_hip: f32, r_foot: f32) -> f32 {
     if i % 2u == 0u {
-        // Hind: a broad thigh, the flank skin running down to the knee.
-        return sd_leg(p, i, r_hip * 1.35, r_foot);
+        // Hind: a broad thigh with the flank skin running down to the knee.
+        return smin(sd_leg(p, i, r_hip * 1.35, r_foot), el_fold(p, i, r_hip), 0.5 * r_hip);
     }
     let hip = rig.legs[i].xy;
     let foot = rig.legs[i].zw;
@@ -40,11 +50,16 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
         col = over(col, c, cov(dfar));
     }
 
-    // Tail with a tuft.
-    let dtail = min(
-        sd_cone(p, rig.tail.xy, rig.tail.zw, 6.5 * s, 3.5 * s),
-        sd_ellipse(p, rig.tail.zw + normalize(rig.tail.zw - rig.tail.xy) * 8.0 * s, vec2<f32>(7.0 * s, 11.0 * s)),
-    );
+    // Tail: a rope through its joints, thinning to a tuft along the last link.
+    let t0 = rig.tail.xy;
+    let t1 = rig.leg_r.zw;
+    let t2 = vec2<f32>(bitcast<f32>(rig._p1), bitcast<f32>(rig._p2));
+    let t3 = rig.tail.zw;
+    let tdir = normalize(t3 - t2 + vec2<f32>(0.0, 1e-4));
+    let tq = p - (t3 + tdir * 8.0 * s);
+    var dtail = smin(sd_cone(p, t0, t1, 6.5 * s, 5.5 * s), sd_cone(p, t1, t2, 5.5 * s, 4.5 * s), 2.0 * s);
+    dtail = smin(dtail, sd_cone(p, t2, t3, 4.5 * s, 3.5 * s), 2.0 * s);
+    dtail = min(dtail, sd_ellipse(vec2<f32>(dot(tq, vec2<f32>(-tdir.y, tdir.x)), dot(tq, tdir)), vec2<f32>(0.0), vec2<f32>(7.0 * s, 11.0 * s)));
     if dtail < 2.0 {
         col = over(col, mix(dark, dark * 0.7, smoothstep(-outline, 0.0, dtail)), cov(dtail));
     }
@@ -86,10 +101,15 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
             c *= 1.0 - 0.12 * (1.0 - smoothstep(0.0, 0.18, band)) * smoothstep(-6.0 * s, -1.0, -abs(dtr + 4.0 * s));
             c = mix(c, rig.tip_col.rgb, smoothstep(8.5, 10.8, seg) * 0.8);
         }
-        // Leg creases where the near legs meet the body, and shading low on the legs.
-        let dleg = min(dl2, dl3);
-        if dleg < 0.0 {
-            c *= 1.0 - 0.10 * smoothstep(-2.0 * s, 0.0, dleg);
+        // Leg creases where the near legs meet the body, and shading low on the legs. The
+        // hind crease follows the thigh only and fades out over the flank fold, which is the
+        // same skin as the belly (no seam).
+        if dl3 < 0.0 {
+            c *= 1.0 - 0.10 * smoothstep(-2.0 * s, 0.0, dl3);
+        }
+        let dthigh = sd_leg(p, 2u, lr.x * 1.35, lr.y);
+        if dthigh < 0.0 {
+            c *= 1.0 - 0.10 * smoothstep(-2.0 * s, 0.0, dthigh) * smoothstep(-2.0 * s, 8.0 * s, el_fold(p, 2u, lr.x));
         }
         // Rosy cheek.
         let dch = sd_circle(p, rig.cheek.xy + vec2<f32>(-4.0 * s * facing, -2.0 * s), rig.cheek.z * 0.55);

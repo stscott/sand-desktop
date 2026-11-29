@@ -6,7 +6,8 @@
 //! with the pointer (or click it) and it turns its head to you, holds a judgemental stare,
 //! puffs its cheeks and spits a glob of real sand at the pointer, then chews on as if nothing
 //! happened (6 s cooldown; with nobody around it spits once at a random spot anyway). Then it
-//! gets up back end first, pitching forward, shakes and plods off.
+//! gets up back end first, pitching forward, shakes, walks round in a small arc (head leading,
+//! through facing you) and plods off the way it came.
 //!
 //! Petting: the first click gets the spit. A held press or another click during the cooldown:
 //! eyes closed, a contented grumble (little notes) and a lean into the hand.
@@ -14,7 +15,7 @@
 //! The rig is in local pixels for a right-facing camel standing on y = 0 (y down), scaled by
 //! `s`; the body pitches about its hips as the legs fold.
 
-use super::{Creature, Env, Flyers, Particle, Rig, Spec, Suck, id_of, tilt};
+use super::{Creature, Dangle, Env, Flyers, Particle, Rig, Spec, Suck, id_of, tilt};
 use crate::config::{Config, Palette};
 use crate::grid::{PACKED, Rng};
 use std::f32::consts::PI;
@@ -75,9 +76,15 @@ const HIND_HIP: V2 = [-78.0, 22.0];
 const HIP_SPAN: f32 = 158.0;
 const SHOULDER: V2 = [98.0, -18.0];
 const HUMP: [f32; 3] = [-12.0, -56.0, 58.0];
-const TAIL_BASE: V2 = [-122.0, -16.0];
+const TAIL_BASE: V2 = [-120.0, -6.0];
+/// Tail length to the tuft (local px).
+const TAIL_LEN: f32 = 78.0;
 /// Saddle blanket: centre x, bottom y, half width, top y (body frame).
 const BLANKET: [f32; 4] = [-14.0, 14.0, 50.0, -46.0];
+/// Leg depth across the body (local px, + = toward the viewer): far, far, near, near.
+const LEG_Z: [f32; 4] = [-26.0, -26.0, 26.0, 26.0];
+/// Seconds for the walk-round turn before it leaves the way it came.
+const TURN_T: f32 = 2.6;
 /// Leg segment lengths: front (upper, lower), hind (upper, lower).
 const FRONT_LEG: V2 = [100.0, 112.0];
 const HIND_LEG: V2 = [104.0, 112.0];
@@ -108,6 +115,8 @@ enum State {
     RiseFront,
     Shake,
     Exit,
+    /// Walking round in a small arc to face the other way (before Exit).
+    Turn,
     Gone,
 }
 
@@ -138,6 +147,10 @@ pub struct Camel {
     /// Ground slope under it (radians): the whole body tilts with the sand.
     slope: f32,
     facing: f32,
+    /// Body yaw during the turn (0 = facing `facing`, pi/2 = toward you, pi = turned round).
+    turn: f32,
+    /// x where the turn started (it walks a small arc out and back).
+    turn_x0: f32,
     phase: f32,
     walk: f32,
     t: f32,
@@ -199,6 +212,9 @@ pub struct Camel {
     core: [f32; 4],
     /// Ground under each foot relative to the root (local px).
     foot_g: [f32; 4],
+    /// Tail: a limp rope off the rump (world px), its joints after the root (last = tip).
+    dangle: Dangle<3>,
+    tail: [V2; 3],
 }
 
 impl Camel {
@@ -260,6 +276,8 @@ impl Camel {
             pets: 0,
             eaten: 0,
             spat: 0,
+            turn: 0.0,
+            turn_x0: 0.0,
             hurry: false,
             w_px: env.w_px,
             drops: Vec::new(),
@@ -267,6 +285,8 @@ impl Camel {
             hit: [0.0; 4],
             core: [0.0; 4],
             foot_g: [0.0; 4],
+            dangle: Dangle::default(),
+            tail: [[0.0; 2]; 3],
         };
         c.skull = c.head_target(None).0;
         c.update_hit();
@@ -288,13 +308,20 @@ impl Camel {
         [d[0] / (self.s * self.facing), d[1] / self.s]
     }
 
+    /// Projects a body-local point at depth `z` (+ toward the viewer) through the turn yaw: the
+    /// result is in the flat local frame `world` takes. Identity when not turning.
+    fn pj(&self, l: V2, z: f32) -> V2 {
+        let (sn, c) = self.turn.sin_cos();
+        [l[0] * c - z * sn, l[1]]
+    }
+
     /// Feet (world), never below the sand under them.
     fn feet_world(&self) -> [V2; 4] {
         let (_, feet) = self.legs();
         let mut out = [[0.0; 2]; 4];
         for i in 0..4 {
-            let mut fw = self.world(feet[i]);
-            fw[1] = fw[1].min(self.world([feet[i][0], self.foot_g[i] + 1.0])[1]);
+            let mut fw = self.world(self.pj(feet[i], LEG_Z[i]));
+            fw[1] = fw[1].min(self.world(self.pj([feet[i][0], self.foot_g[i] + 1.0], LEG_Z[i]))[1]);
             out[i] = fw;
         }
         out
@@ -333,10 +360,19 @@ impl Camel {
         add(c, rot(l, th))
     }
 
-    /// Hips (local): far hind, far front, near hind, near front.
+    /// Hips (local): far hind, far front, near hind, near front. Each pair is set a little
+    /// apart from the other; through the turn a leg slides to the other side's offset as it
+    /// goes from near to far, so nothing jumps when the frame flips at the end.
     fn hips(&self) -> [V2; 4] {
+        const OFF: [V2; 4] = [[-4.0, 0.0], [-6.0, 0.0], [6.0, 2.0], [4.0, 2.0]];
         let front = [HIND_HIP[0] + HIP_SPAN, HIND_HIP[1]];
-        [self.bpt(add(HIND_HIP, [-4.0, 0.0])), self.bpt(add(front, [-6.0, 0.0])), self.bpt(add(HIND_HIP, [6.0, 2.0])), self.bpt(add(front, [4.0, 2.0]))]
+        let w = 0.5 - 0.5 * self.turn.cos();
+        let mut out = [[0.0; 2]; 4];
+        for i in 0..4 {
+            let o = lerp(OFF[i], OFF[(i + 2) % 4], w);
+            out[i] = self.bpt(add(if i % 2 == 1 { front } else { HIND_HIP }, o));
+        }
+        out
     }
 
     /// Knees and feet (local) for the four legs.
@@ -382,7 +418,7 @@ impl Camel {
 
     /// Where the head wants to be: skull (local), pitch, yaw, and how fast to get there.
     fn head_target(&self, ground_l: Option<f32>) -> (V2, f32, f32, f32) {
-        let sh = self.shoulder();
+        let sh = self.pj(self.shoulder(), 0.0);
         let off = |yaw: f32| [30.0 + 85.0 * yaw, -135.0 - 20.0 * (1.0 - yaw.abs()) - 35.0 * (-yaw).max(0.0)];
         let a = 2.0 * PI * self.phase;
         let bob = [(2.0 * a).sin() * 6.0 * self.walk, (2.0 * a).cos() * 10.0 * self.walk];
@@ -429,12 +465,19 @@ impl Camel {
             State::Fold => ([sh[0] + 95.0, sh[1] - 70.0], 0.6, 1.0, 2.5),
             State::RiseBack => ([sh[0] + 110.0, sh[1] - 40.0], 0.9, 1.0, 4.0),
             State::RiseFront | State::Shake => (add(sh, off(1.0)), 0.3, 1.0, 3.0),
+            State::Turn => {
+                // The head leads the turn: round toward you, then ahead on the other side (yaw
+                // here is in the projected frame, so it runs 1 -> 0 -> -1).
+                let yaw = (PI * smooth(self.state_t / TURN_T / 0.7)).cos();
+                (add(add(sh, off(yaw)), bob), 0.25, yaw, 7.0)
+            }
             _ => (add(sh, [100.0, -118.0]), 0.3 + content_tilt, 1.0, 2.5),
         }
     }
 
     fn update_hit(&mut self) {
         let (c, _) = self.body();
+        let c = self.pj(c, 0.0);
         let pts = [
             self.world([c[0] - BODY_R[0], c[1] - BODY_R[1] - 60.0]),
             self.world([c[0] + BODY_R[0], c[1]]),
@@ -465,7 +508,7 @@ impl Camel {
 
     /// Start the spit routine at a point (pixels), if it can spit now.
     fn want_spit(&mut self, at: V2) -> bool {
-        if self.spit != Spit::None || self.t < self.spit_ready_at || self.hurry || matches!(self.state, State::Exit | State::Gone) {
+        if self.spit != Spit::None || self.t < self.spit_ready_at || self.hurry || matches!(self.state, State::Turn | State::Exit | State::Gone) {
             return false;
         }
         self.spit_at = self.aim(at);
@@ -529,11 +572,16 @@ impl Creature for Camel {
         let mut suck = None;
 
         // Walking.
-        let moving = matches!(self.state, State::Enter | State::Exit) && !busy;
+        let moving = matches!(self.state, State::Enter | State::Exit | State::Turn) && !busy;
         self.walk = approach(self.walk, moving as i32 as f32, dt * 2.5);
-        if moving {
+        if self.state == State::Turn {
+            // Walking round on the spot; the arc itself is set from the turn below.
+            self.phase += dt * WALK_SPEED * 0.6 / (STRIDE * 2.0) * if self.hurry { 3.0 } else { 1.0 };
+        } else if moving {
             let goal = if self.state == State::Exit { self.x + self.facing * 1e6 } else { self.stand_x };
             let sp = if self.hurry { 700.0 } else if self.state == State::Exit { EXIT_SPEED } else { WALK_SPEED };
+            // Setting off from a standstill (after the turn) picks up pace over the first steps.
+            let sp = if self.state == State::Exit { sp * (0.25 + self.state_t / 1.2).min(1.0) } else { sp };
             let step = (sp * s * dt).min((goal - self.x).abs());
             self.x += step * (goal - self.x).signum();
             self.phase += step / (STRIDE * s * 2.0);
@@ -631,6 +679,26 @@ impl Creature for Camel {
                     }
                 }
                 if self.state_t > 1.2 {
+                    self.turn_x0 = self.x;
+                    self.set(State::Turn);
+                }
+            }
+            State::Turn => {
+                // Head leads, the body follows: out in a small arc, round through facing you,
+                // and back on the other side.
+                let u = self.state_t / TURN_T;
+                self.turn = PI * smooth((u - 0.2) / 0.75);
+                self.x = self.turn_x0 + self.facing * 70.0 * s * self.turn.sin();
+                if u >= 1.0 {
+                    // Now really facing the other way: same pose in the flipped frame (near
+                    // and far legs swap, so their gait phase and ground swap with them).
+                    self.facing = -self.facing;
+                    self.turn = 0.0;
+                    self.x = self.turn_x0;
+                    self.skull[0] = -self.skull[0];
+                    self.yaw = -self.yaw;
+                    self.phase += 0.5;
+                    self.foot_g = [self.foot_g[2], self.foot_g[3], self.foot_g[0], self.foot_g[1]];
                     self.set(State::Exit);
                 }
             }
@@ -800,18 +868,28 @@ impl Creature for Camel {
 
         // Stand on the sand: the body follows the ground under its hips.
         let hips = self.hips();
-        let gx0 = self.world([hips[2][0], 0.0])[0].clamp(0.0, env.w_px - 1.0);
-        let gx1 = self.world([hips[3][0], 0.0])[0].clamp(0.0, env.w_px - 1.0);
+        let gx0 = self.world(self.pj([hips[2][0], 0.0], 0.0))[0].clamp(0.0, env.w_px - 1.0);
+        let gx1 = self.world(self.pj([hips[3][0], 0.0], 0.0))[0].clamp(0.0, env.w_px - 1.0);
         let gnd = 0.5 * (env.ground(gx0) + env.ground(gx1));
         self.root_y = approach(self.root_y, gnd, 500.0 * s * dt);
         self.slope = approach(self.slope, env.slope(gx0.min(gx1), gx0.max(gx1)), 2.5 * dt);
         // Each foot on the sand under it (its height in the tilted body frame).
         let (_, feet) = self.legs();
         for (i, ft) in feet.iter().enumerate() {
-            let fx = self.world([ft[0], 0.0])[0].clamp(0.0, env.w_px - 1.0);
+            let fx = self.world(self.pj([ft[0], 0.0], LEG_Z[i]))[0].clamp(0.0, env.w_px - 1.0);
             let want = self.to_local([fx, env.ground(fx)])[1].clamp(-40.0, 40.0);
             self.foot_g[i] += (want - self.foot_g[i]) * ease(20.0, dt);
         }
+
+        // Tail: hangs straight down from the rump under gravity, swinging as the body moves;
+        // lying on the sand when the rump is down.
+        let root = self.world(self.pj(self.bpt(TAIL_BASE), 0.0));
+        let link = TAIL_LEN / 3.0 * s;
+        let mut joints = self.dangle.step(root, &[[0.0, link]; 3], 0.0, dt);
+        for j in &mut joints {
+            j[1] = j[1].min(env.ground(j[0].clamp(0.0, env.w_px - 1.0)) - 4.0 * s);
+        }
+        self.tail = joints;
 
         self.flyers.update(dt, env, self.mouth(), 400.0 * s, 900.0 * s);
         self.update_hit();
@@ -859,25 +937,32 @@ impl Creature for Camel {
         let f = self.facing;
         rig.on = id_of("camel");
         let (c, th) = self.body();
-        let cw = self.world(c);
-        rig.body = [cw[0], cw[1], BODY_R[0] * s, BODY_R[1] * s];
-        rig._p = [(th * f).to_bits(), self.yaw.to_bits(), BLANKET[3].to_bits()];
-        let hump = self.world(self.bpt([HUMP[0], HUMP[1]]));
+        let (tsn, tc) = self.turn.sin_cos();
+        let cw = self.world(self.pj(c, 0.0));
+        // Foreshortened through the turn: the barrel seen end-on is about as wide as it is deep.
+        let rx = ((BODY_R[0] * tc).powi(2) + (58.0 * tsn).powi(2)).sqrt();
+        rig.body = [cw[0], cw[1], rx * s, BODY_R[1] * s];
+        // Shader frame: sign(tc) mirrors it once the body is past facing you; the head yaw is
+        // kept relative to that so the snout and eyes never jump.
+        let tsg = if tc < 0.0 { -1.0 } else { 1.0 };
+        rig._p = [(th * f * tc + self.slope).to_bits(), (self.yaw * tsg).to_bits(), BLANKET[3].to_bits()];
+        let hump = self.world(self.pj(self.bpt([HUMP[0], HUMP[1]]), 0.0));
         rig.trunk[11] = [hump[0], hump[1], HUMP[2] * s, 0.0];
-        // Legs.
+        // Legs (past facing you the other side's pair is the near one).
         let hips = self.hips();
         let (knees, _) = self.legs();
         let feet = self.feet_world();
         for i in 0..4 {
-            let hw = self.world(hips[i]);
-            let kw = self.world(knees[i]);
+            let hw = self.world(self.pj(hips[i], LEG_Z[i]));
+            let kw = self.world(self.pj(knees[i], LEG_Z[i]));
             let fw = feet[i];
-            rig.legs[i] = [hw[0], hw[1], fw[0], fw[1]];
-            rig.trunk[7 + i] = [kw[0], kw[1].min(fw[1] - 6.0 * s), 0.0, 0.0];
+            let j = if tc < 0.0 { (i + 2) % 4 } else { i };
+            rig.legs[j] = [hw[0], hw[1], fw[0], fw[1]];
+            rig.trunk[7 + j] = [kw[0], kw[1].min(fw[1] - 6.0 * s), 0.0, 0.0];
         }
         rig.leg_r = [21.0 * s, 10.0 * s, 13.0 * s, 15.0 * s];
         // Neck: a curve from the shoulder forward and down, then up to the head.
-        let sh = self.shoulder();
+        let sh = self.pj(self.shoulder(), 0.0);
         let sk = self.skull;
         let p0 = sh;
         let p1 = add(sh, [70.0 * self.yaw.max(0.25), 22.0]);
@@ -901,7 +986,7 @@ impl Creature for Camel {
         rig.mouth = [m[0], m[1], 17.0 * s, open];
         let cheek = self.world(add(lerp(sk, self.mouth_of(sk, self.pitch, self.yaw), 0.55), [0.0, 15.0]));
         rig.cheek = [cheek[0], cheek[1], 21.0 * s * self.puff, self.chew.sin() * self.chewing];
-        rig.misc = [self.lid, f, self.blink.max(if self.content > 0.0 { 1.0 } else { 0.0 }), 2.4];
+        rig.misc = [self.lid, f * if tc.abs() < 1e-3 { 1e-3 * tsg } else { tc }, self.blink.max(if self.content > 0.0 { 1.0 } else { 0.0 }), 2.4];
         // Eyes look at the pointer or the spit target.
         let look_dx = match (self.spit, self.look_at) {
             (Spit::Turn | Spit::Stare | Spit::Puff | Spit::Shoot, _) => (self.spit_at[0] - skw[0]).signum(),
@@ -913,13 +998,15 @@ impl Creature for Camel {
             _ => 0.0,
         };
         rig.eye = [judge, 0.0, 10.0 * s, look_dx * 2.5 * s];
-        // Tail: hangs from the rump, swishing lazily.
-        let tb = self.bpt(TAIL_BASE);
-        let sw = (self.t * 1.3).sin() * 0.25 + if self.state == State::Shake { (self.state_t * 30.0).sin() * 0.5 } else { 0.0 };
-        let tip = add(tb, rot([-8.0, 78.0], sw));
-        let tbw = self.world(tb);
-        let tw = self.world(tip);
-        rig.tail = [tbw[0], tbw[1], tw[0], tw[1]];
+        // Tail: root (rump, in the body frame) and the rope's joints (tail.zw, trunk[9].zw,
+        // trunk[10].zw = tip).
+        let tbw = self.world(self.pj(self.bpt(TAIL_BASE), 0.0));
+        let [j1, j2, tw] = self.tail;
+        rig.tail = [tbw[0], tbw[1], j1[0], j1[1]];
+        rig.trunk[9][2] = j2[0];
+        rig.trunk[9][3] = j2[1];
+        rig.trunk[10][2] = tw[0];
+        rig.trunk[10][3] = tw[1];
         // Blanket (body frame) and tassel swing.
         rig.tusk = [BLANKET[0], BLANKET[1], BLANKET[2], (self.t * 3.0).sin() * 0.25 * (0.3 + self.walk) + if self.state == State::Shake { (self.state_t * 40.0).sin() * 0.6 } else { 0.0 }];
         // Notes: the newest two.
@@ -959,7 +1046,9 @@ impl Creature for Camel {
             grow([l[0], l[1]], 24.0 * s);
             grow([l[2], l[3]], 26.0 * s);
         }
-        grow(tw, 16.0 * s);
+        for j in self.tail {
+            grow(j, 16.0 * s);
+        }
         for n in &self.notes {
             grow(n.0, 24.0 * s);
         }

@@ -396,7 +396,8 @@ impl Ostrich {
             let (fl, kneeup) = match self.state {
                 State::Enter | State::Bolt => self.gait_foot(leg),
                 State::Skid => ([HIP[0] + 70.0 + 26.0 * leg as f32, 0.0], 0.0),
-                _ => ([HIP[0] + side * 2.2 + if squat { -6.0 } else { 0.0 }, 0.0], 0.0),
+                // Squatting: feet planted back under the rump so the head goes down well ahead of them.
+                _ => ([HIP[0] + side * 2.2 + if squat { -26.0 } else { 0.0 }, 0.0], 0.0),
             };
             let mut foot = self.flat(fl);
             foot[1] = foot[1].min(self.sand_line(fl[0]));
@@ -498,7 +499,12 @@ impl Creature for Ostrich {
                     self.set(State::Eep);
                     self.turn_to = 1.0;
                     self.peek_to = [0.0, 0.0];
-                    self.hole = [self.flat(HEAD_UP)[0] + self.facing * 70.0 * s, 0.0];
+                    // Straight down under the base of the neck as it will be with the body tipped,
+                    // and clear ahead of the feet (on a slope the legs lean with the body).
+                    let under_neck = self.flat(add(rot(sub(NECK_BASE, HIP), 0.55), HIP))[0] + self.facing * 6.0 * s;
+                    let toes = self.flat([HIP[0] + HIP_SPREAD * 2.2 - 26.0, 0.0])[0] + self.facing * 55.0 * s;
+                    let hx = if self.facing > 0.0 { under_neck.max(toes) } else { under_neck.min(toes) };
+                    self.hole = [hx, 0.0];
                     self.hole[0] = self.hole[0].clamp(10.0, env.w_px - 10.0);
                     self.hole[1] = env.ground(self.hole[0]);
                 }
@@ -746,7 +752,7 @@ impl Creature for Ostrich {
         let nb = self.world(NECK_BASE);
         let l = len(sub(h, nb)).max(1.0);
         let up_fwd = [f * 0.25, -1.0];
-        let p1 = add(nb, mul(lerp(up_fwd, [f * 0.9, -0.3], dive), l * 0.4));
+        let p1 = add(nb, mul(lerp(up_fwd, [0.0, 1.0], dive), l * 0.4));
         let p2 = add(h, mul(lerp([-hd * 0.15, 1.0], [0.0, -1.0], dive), l * 0.4));
         for i in 0..NECK_J {
             let t = i as f32 / (NECK_J - 1) as f32;

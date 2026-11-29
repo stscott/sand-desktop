@@ -14,7 +14,7 @@
 //! The rig is defined in local pixels for a right-facing cat standing on y = 0 (y down),
 //! scaled by `scale`; `fx` is the displayed facing (squashes through 0 while turning).
 
-use super::{Creature, Env, Flyers, ObjectKind, Particle, Rig, Spec, Suck, TRUNK_JOINTS, WorldObject, id_of, leg_joint, tilt};
+use super::{Creature, Dangle, Env, Flyers, ObjectKind, Particle, Rig, Spec, Suck, TRUNK_JOINTS, WorldObject, id_of, leg_joint, tilt};
 use crate::config::{Config, Palette};
 use crate::grid::Rng;
 use std::f32::consts::PI;
@@ -93,6 +93,9 @@ const FRONT_UPPER: f32 = 0.35;
 /// Lateral gait: far hind, far front, near hind, near front.
 const LEG_PHASE: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
 const WALK_SPEED: f32 = 390.0;
+/// How firmly the tail holds its pose against gravity and the body's moves (see `Dangle`);
+/// puffed up it holds firmer.
+const TAIL_HOLD: f32 = 1200.0;
 
 /// Tail shape: base angle (from +x, right-facing; -π/2 is straight up), curl along it, tip
 /// hook, sway amplitude and frequency, puff (fluffed up).
@@ -186,6 +189,9 @@ pub struct Cat {
     flyers: Flyers,
     hit: [f32; 4],
     poop: Option<Poop>,
+    /// The tail as it hangs and swings, and its joints after the root (world px).
+    tail_dangle: Dangle<{ TRUNK_JOINTS - 1 }>,
+    tail_j: [V2; TRUNK_JOINTS - 1],
 }
 
 /// The poop it leaves: registered as a world object, then buried by the kicks.
@@ -257,8 +263,12 @@ impl Cat {
             flyers: Flyers::default(),
             hit: [0.0; 4],
             poop: None,
+            tail_dangle: Dangle::default(),
+            tail_j: [[0.0; 2]; TRUNK_JOINTS - 1],
         };
         c.update_hit();
+        let pose = c.tail_pose();
+        c.tail_j = std::array::from_fn(|i| pose[i + 1]);
         c
     }
 
@@ -299,6 +309,27 @@ impl Cat {
     fn muzzle_l(&self) -> V2 {
         let h = self.pose.head;
         [h[0] + 22.0, h[1] + 12.0 + 6.0 * self.pose.tilt]
+    }
+
+    /// Where the tail leaves the rump (world px).
+    fn tail_root(&self) -> V2 {
+        self.world(add(self.pose.haunch, [-24.0, -18.0]))
+    }
+
+    /// The tail as posed (world px joints from the root): its shape for the state, swaying,
+    /// the tip twitching in the squat.
+    fn tail_pose(&self) -> [V2; TRUNK_JOINTS] {
+        let tl = self.tail;
+        let seg = TAIL_LEN / (TRUNK_JOINTS - 1) as f32;
+        let twitch_tip = if self.state == State::Squat { (self.t * 7.0).sin() * 0.5 } else { 0.0 };
+        let mut at = add(self.pose.haunch, [-24.0, -18.0]);
+        std::array::from_fn(|i| {
+            let u = i as f32 / (TRUNK_JOINTS - 1) as f32;
+            let w = self.world(at);
+            let a = tl.a0 + tl.curl * u + tl.hook * u.powi(4) * 2.0 + tl.wave * (self.t * tl.freq - u * 3.0).sin() * u + twitch_tip * u.powi(5);
+            at = add(at, [a.cos() * seg, a.sin() * seg]);
+            w
+        })
     }
 
     /// Hips (local): far hind, far front, near hind, near front.
@@ -660,6 +691,11 @@ impl Creature for Cat {
                 pp.buried = true;
             }
         }
+        // The tail: its posed shape, held by muscle against gravity (firmer puffed up), lagging
+        // and swinging with the body's moves.
+        let pose = self.tail_pose();
+        let rest: [V2; TRUNK_JOINTS - 1] = std::array::from_fn(|i| sub(pose[i + 1], pose[i]));
+        self.tail_j = self.tail_dangle.step(pose[0], &rest, TAIL_HOLD + 1500.0 * self.tail.puff, dt);
         self.update_hit();
         suck
     }
@@ -721,14 +757,19 @@ impl Creature for Cat {
         rig.on = id_of("cat");
         // Lean into a pet: the head tilts toward the hand.
         let melt_k = if self.melt < 0.0 { 0.0 } else { (self.melt / MELT * PI).sin() };
-        let hc = self.world(p.head);
+        let hc = self.head_pt(0.0, 0.0);
         let ha = self.world(p.haunch);
         let ch = self.world(p.chest);
         rig.body = [ha[0], ha[1], ch[0], ch[1]];
         rig.leg_r = [HAUNCH_R * s, CHEST_R * s, 8.5 * s, 9.5 * s];
-        rig.head = [hc[0], hc[1], HEAD_R * s, p.tilt * self.fx.signum() + 0.22 * melt_k * self.melt_dir * self.fx.signum()];
-        let mz = self.world(self.muzzle_l());
-        rig.cheek = [mz[0], mz[1], 14.0 * s, self.sniff_tw];
+        // Head facing on screen (±1 in the usual 3/4 profile, 0 face-on) and how much of the face
+        // shows (none facing away, mid-circle).
+        let psi = self.psi();
+        let hs = (self.facing * psi.cos() / PHI0.cos()).clamp(-1.0, 1.0);
+        let face = smooth((psi.sin() + 0.1) / 0.4);
+        rig.head = [hc[0], hc[1], HEAD_R * s, (p.tilt + 0.22 * melt_k * self.melt_dir) * hs];
+        let mz = self.muzzle_w();
+        rig.cheek = [mz[0], mz[1], 14.0 * s * (0.35 + 0.65 * face), self.sniff_tw];
         // Ears: near ear flicks when petted, either may twitch idly; perk when alert, a bit
         // back while digging and burying.
         let flick = if self.ear_flick < 0.5 { (self.ear_flick * 40.0).sin() * 0.55 * (1.0 - self.ear_flick / 0.5) } else { 0.0 };
@@ -739,14 +780,23 @@ impl Creature for Cat {
             _ => 0.0,
         } + 0.15 * self.widen;
         rig.ear = [-flick + back, twitch * 0.6 + back * 0.7, 30.0 * s * (1.0 + 0.12 * self.widen), 0.0];
-        rig.misc = [self.head_turn, self.fx, self.blink.max(self.slow_blink()), 2.2];
-        // Eyes: near and far (3/4 view), widened on noticing.
+        rig.misc = [self.head_turn, hs, self.blink.max(self.slow_blink()), 2.2];
+        // Eyes: placed on the head by azimuth (3/4 view side-on), the nearer one in the near
+        // slot, smaller as they go round the side, hidden facing away; widened on noticing.
         let er = 8.5 * s * (1.0 + 0.4 * self.widen);
         let tilt_y = 6.0 * p.tilt;
-        let ne = self.world(add(p.head, [9.0, -4.0 + tilt_y]));
-        let fe = self.world(add(p.head, [27.0, -5.0 + tilt_y]));
-        rig.eye = [ne[0], ne[1], er, self.dilate];
-        rig.tail = [fe[0], fe[1], er * 0.82, 0.0];
+        let eye = |a: f32| {
+            let d = a.sin();
+            let r = er * (0.82 + 0.18 * (d - 0.43) / 0.525).min(1.0) * smooth(d / 0.3);
+            (self.head_pt(self.facing * EYE_R * a.cos(), -4.5 + tilt_y), r, d)
+        };
+        let (mut near, mut far) = (eye(psi + EYE_SPREAD), eye(psi - EYE_SPREAD));
+        if far.2 > near.2 {
+            std::mem::swap(&mut near, &mut far);
+        }
+        let (ne, fe) = (near.0, far.0);
+        rig.eye = [ne[0], ne[1], near.1, self.dilate];
+        rig.tail = [fe[0], fe[1], far.1, 0.0];
         // Pupils: the pointer, or blank at you while ignoring a pet, or at you in the squat,
         // or ahead (down at the sand when the head is low).
         let look = if self.t < self.stare_until {
@@ -755,44 +805,68 @@ impl Creature for Cat {
             let d = sub(t, ne);
             mul(d, 1.0 / len(d).max(1.0))
         } else if self.head_turn > 0.01 {
-            lerp([self.fx * 0.5, 0.0], [-self.fx * 0.15, 0.05], smooth(self.head_turn))
+            lerp([hs * 0.5, 0.0], [-hs * 0.15, 0.05], smooth(self.head_turn))
         } else {
-            [self.fx * 0.5, if p.tilt > 0.2 { 0.5 } else { 0.0 }]
+            [hs * 0.5, if p.tilt > 0.2 { 0.5 } else { 0.0 }]
         };
         rig.tusk = [look[0] * er * 0.35, look[1] * er * 0.3, self.smug, self.widen];
         let (feet, hocks) = self.feet();
         let hips = self.hips();
         // Paws never below the (tilted) sand line under them.
         let floor = |l: V2| self.world([l[0], 1.0])[1];
+        // Near legs toward the viewer, far legs away; past end-on in a turn they swap sides.
+        let side = |i: usize| if i >= 2 { LEG_SIDE } else { -LEG_SIDE };
+        let mut legs = [[0.0; 4]; 4];
+        let mut knees = [[0.0; 2]; 4];
         for i in 0..4 {
-            let hw = self.world(hips[i]);
-            let mut fw = self.world(feet[i]);
+            let hw = self.world_side(hips[i], side(i));
+            let mut fw = self.world_side(feet[i], side(i));
             fw[1] = fw[1].min(floor(feet[i]));
-            rig.legs[i] = [hw[0], hw[1], fw[0], fw[1]];
+            legs[i] = [hw[0], hw[1], fw[0], fw[1]];
             // Front legs: nearly straight standing, folding backward as the paw lifts, the
             // joint close to the body (a short upper leg). The hind legs have their hocks.
             if i % 2 == 1 {
-                let len = -hips[i][1] * FRONT_SLACK * s;
-                rig.set_knee(i, leg_joint(hw, fw, len * FRONT_UPPER, len * (1.0 - FRONT_UPPER), -self.fx.signum()));
+                let len = -hips[i][1] * FRONT_SLACK;
+                knees[i] = self.world_side(leg_joint(hips[i], feet[i], len * FRONT_UPPER, len * (1.0 - FRONT_UPPER), -1.0), side(i));
             }
         }
-        let h0 = self.world(hocks[0]);
-        let h1 = self.world(hocks[1]);
-        rig.mouth = [h0[0], h0[1].min(floor(hocks[0])), h1[0], h1[1].min(floor(hocks[1]))];
-        // Tail: a chain of joints from the top of the rump.
-        let base = add(p.haunch, [-24.0, -18.0]);
-        let mut at = base;
+        let mut h0 = self.world_side(hocks[0], -LEG_SIDE);
+        let mut h1 = self.world_side(hocks[1], LEG_SIDE);
+        h0[1] = h0[1].min(floor(hocks[0]));
+        h1[1] = h1[1].min(floor(hocks[1]));
+        if self.yaw_b.cos() < 0.0 {
+            legs.swap(0, 2);
+            legs.swap(1, 3);
+            knees.swap(1, 3);
+            std::mem::swap(&mut h0, &mut h1);
+        }
+        rig.legs = legs;
+        rig.set_knee(1, knees[1]);
+        rig.set_knee(3, knees[3]);
+        rig.mouth = [h0[0], h0[1], h1[0], h1[1]];
+        // Tail: the posed root, then the joints as they hang and swing (see `update`).
         let tl = self.tail;
-        let seg = TAIL_LEN / (TRUNK_JOINTS - 1) as f32;
-        let twitch_tip = if self.state == State::Squat { (self.t * 7.0).sin() * 0.5 } else { 0.0 };
+        let root = self.tail_root();
         for i in 0..TRUNK_JOINTS {
             let u = i as f32 / (TRUNK_JOINTS - 1) as f32;
             let r = (8.5 - 2.5 * u) * (1.0 + 0.9 * tl.puff) * s;
-            let w = self.world(at);
+            let w = if i == 0 { root } else { self.tail_j[i - 1] };
             rig.trunk[i] = [w[0], w[1], r, tl.puff];
-            let a = tl.a0 + tl.curl * u + tl.hook * u.powi(4) * 2.0 + tl.wave * (self.t * tl.freq - u * 3.0).sin() * u + twitch_tip * u.powi(5);
-            at = add(at, [a.cos() * seg, a.sin() * seg]);
         }
+        // Spare tail-joint w's carry the turn to the shader: body facing, far and near ear
+        // directions (screen x), the two whisker clumps' screen x, how much face and chest bib
+        // show, tail in front (facing away).
+        let ear = |a: f32| self.facing * (0.68 * a.cos() - 0.39 * psi.cos());
+        let (ea, eb) = (psi - EAR_SPREAD, psi + EAR_SPREAD);
+        let (far_ear, near_ear) = if ea.sin() < eb.sin() { (ear(ea), ear(eb)) } else { (ear(eb), ear(ea)) };
+        rig.trunk[1][3] = self.fx;
+        rig.trunk[2][3] = far_ear;
+        rig.trunk[3][3] = near_ear;
+        rig.trunk[4][3] = self.facing * (psi - WHISKER_SPREAD).cos();
+        rig.trunk[5][3] = self.facing * (psi + WHISKER_SPREAD).cos();
+        rig.trunk[6][3] = face;
+        rig.trunk[7][3] = smooth((self.yaw_b.sin() + 0.5) / 0.4);
+        rig.trunk[8][3] = (self.yaw_b.sin() < -0.3) as i32 as f32;
         // Coat: a ginger tabby nudged toward the theme; white bib and muzzle; pink nose and inner
         // ears; green-gold eyes.
         let theme = [pal.orange[0], pal.orange[1], pal.orange[2]];

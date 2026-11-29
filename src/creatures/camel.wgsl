@@ -4,10 +4,11 @@
 // near hind, near front), legs = hip.xy foot.xy (same order), leg_r = (thigh r, shin r, knee
 // r, foot half-width), head = skull (xy, r, pitch), yaw = bitcast _p1 (1 ahead, 0 at you, -1
 // back), mouth = snout tip (xy, r, open), cheek = (xy, puff r, chew -1..1), misc = (lid,
-// facing, blink, outline), eye.zw = (eye r, pupil dx), tail = base xy, tip xy, tusk =
-// blanket (centre x, bottom y, half width in body frame; tassel swing), ear = note (xy,
-// alpha), second note = trunk[7].zw + alpha trunk[8].z. Colours: body coat, dark outline,
-// ear = blanket (accent), tip = tassels.
+// facing (sign; magnitude = turn foreshortening), blink, outline), eye.zw = (eye r, pupil dx),
+// tail = root xy, joint 1 xy (joint 2 = trunk[9].zw, tip = trunk[10].zw), tusk = blanket
+// (centre x, bottom y, half width in body frame; tassel swing), ear = note (xy, alpha), second
+// note = trunk[7].zw + alpha trunk[8].z. Colours: body coat, dark outline, ear = blanket
+// (accent), tip = tassels.
 
 // A musical note (an eighth note), about 24 px tall at scale s, at c (its head).
 fn camel_note(p: vec2<f32>, c: vec2<f32>, s: f32) -> f32 {
@@ -36,6 +37,8 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
     let lr = rig.leg_r;
     let s = lr.y / 10.0;
     let f = select(-1.0, 1.0, rig.misc.y >= 0.0);
+    // Body-frame x foreshortening through the turn (the body x radius over its profile radius).
+    let kb = max(rig.body.z / (125.0 * s), 0.05);
     let coat = rig.body_col.rgb;
     let dark = rig.dark_col.rgb;
     let ol = rig.misc.w;
@@ -45,10 +48,17 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
 
     // Tail with a tuft.
     let tb = rig.tail.xy;
-    let tt = rig.tail.zw;
-    let dtl = sd_cone(p, tb, tt, 6.0 * s, 3.0 * s);
-    let tuft = tt + normalize(tt - tb + vec2<f32>(1e-3)) * 6.0 * s;
-    let dtu = sd_ellipse(p, tuft, vec2<f32>(7.0 * s, 13.0 * s)) + 1.5 * s * sin(atan2(p.y - tuft.y, p.x - tuft.x) * 9.0);
+    let t1 = rig.tail.zw;
+    let t2 = rig.trunk[9].zw;
+    let tt = rig.trunk[10].zw;
+    // A hanging rope: tapering links smoothly joined so it bends, the tuft along the last one.
+    var dtl = sd_cone(p, tb, t1, 6.0 * s, 5.0 * s);
+    dtl = smin(dtl, sd_cone(p, t1, t2, 5.0 * s, 4.0 * s), 2.0 * s);
+    dtl = smin(dtl, sd_cone(p, t2, tt, 4.0 * s, 3.0 * s), 2.0 * s);
+    let td = normalize(tt - t2 + vec2<f32>(0.0, 1e-3));
+    let tuft = tt + td * 6.0 * s;
+    let tq = vec2<f32>(dot(p - tuft, vec2<f32>(td.y, -td.x)), dot(p - tuft, td));
+    let dtu = sd_ellipse(tq, vec2<f32>(0.0), vec2<f32>(7.0 * s, 13.0 * s)) + 1.5 * s * sin(atan2(tq.y, tq.x) * 9.0);
     if min(dtl, dtu) < 2.0 {
         col = over(col, mix(coat * 0.85, dark, smoothstep(-ol, -0.3, dtl)), cov(dtl));
         col = over(col, mix(dark * 1.6, dark, smoothstep(-ol, -0.3, dtu)), cov(dtu));
@@ -80,7 +90,10 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
     // Upper lip: split, overhanging, wobbling with the chew.
     let chew = rig.cheek.w;
     let fwd = normalize(mo - sk + vec2<f32>(1e-3));
-    let up = vec2<f32>(fwd.y, -fwd.x) * f;
+    // "Up" off the snout, following the head's own screen direction (not the body's facing) and
+    // straight up when it looks right at you, so nothing jumps as it turns.
+    let hx = f * yaw;
+    let up = normalize(mix(vec2<f32>(0.0, -1.0), vec2<f32>(fwd.y, -fwd.x) * select(-1.0, 1.0, hx >= 0.0), min(abs(hx), 1.0)));
     let lipc = mo + fwd * 4.0 * s + up * (3.0 + 1.5 * chew) * s;
     let dlip = sd_ellipse(p, lipc, vec2<f32>(rig.mouth.z * 0.95, rig.mouth.z * 0.7));
     // Lower lip, chewing sideways.
@@ -105,13 +118,34 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
             let dk = sd_circle(p, rig.trunk[7 + i].xy, lr.z * 0.7);
             c = mix(c, c * 0.72, (1.0 - smoothstep(-2.0 * s, 2.0 * s, dk)) * 0.8);
         }
-        // Saddle blanket over the back, in the body frame.
-        let bq = vec2<f32>(q.x * f, q.y);
+        // Saddle blanket over the back, in the body frame (x unforeshortened).
+        let bq = vec2<f32>(q.x * f / kb, q.y);
         let bl = rig.tusk;
         let wavy = (bl.y + 3.0 * sin(bq.x / (9.0 * s))) * s;
         let btop = bitcast<f32>(rig._p2) * s;
         let inb = step(abs(bq.x - bl.x * s), bl.z * s) * step(bq.y, wavy) * step(btop, bq.y);
         let blanket_mask = inb * step(dtorso, 0.5) * step(-0.5, dneck - 2.0 * s);
+        // Tied on: a girth strap from the blanket down round the belly behind the front legs,
+        // and a breast rope from its front corner across the chest (both under the blanket).
+        let gx = (bl.x + bl.z - 13.0) * s + 0.12 * (bq.y - wavy);
+        let dg = abs(bq.x - gx) - 4.5 * s;
+        let girth = (1.0 - smoothstep(-0.6, 0.6, dg)) * step(wavy - 3.0 * s, bq.y) * step(dtorso, 0.0) * step(0.0, dneck - 1.0 * s);
+        let cr0 = vec2<f32>((bl.x + bl.z - 6.0) * s, -26.0 * s);
+        let cr1 = vec2<f32>(121.0 * s, 9.0 * s);
+        let dr = sd_cone(bq, cr0, cr1, 3.4 * s, 3.4 * s);
+        let rope = (1.0 - smoothstep(-0.6, 0.6, dr)) * step(min(dtorso, dneck), 0.0);
+        if girth + rope > 0.0 {
+            let leather = mix(dark * 1.9, dark * 1.2, smoothstep(-2.0 * s, 0.0, dg));
+            var sc = mix(c, leather, girth);
+            // Brass buckle on the girth, low on the flank.
+            let bk = max(abs(bq.x - gx), abs(bq.y - (wavy + 22.0 * s))) - 5.5 * s;
+            sc = mix(sc, rig.tip_col.rgb * 0.85, girth * (1.0 - smoothstep(-0.6, 0.6, abs(bk) - 1.2 * s)));
+            // Twisted rope: diagonal light/dark bands.
+            let tw = 0.5 + 0.5 * sin((bq.x + bq.y) / (2.2 * s));
+            let rc = mix(mix(rig.tip_col.rgb, dark, 0.55), mix(rig.tip_col.rgb, dark, 0.25), tw);
+            sc = mix(sc, mix(rc, dark, smoothstep(-1.4 * s, 0.0, dr)), rope);
+            c = sc;
+        }
         if blanket_mask > 0.0 {
             var bc = rig.ear_col.rgb;
             let edge = min(bl.z * s - abs(bq.x - bl.x * s), wavy - bq.y);
@@ -162,7 +196,7 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
     for (var i = 0; i < 6; i++) {
         let bx = (bl.x - bl.z + 6.0 + f32(i) * (bl.z * 2.0 - 12.0) / 5.0) * s;
         let by = (bl.y + 3.0 * sin(bx / s / 9.0)) * s;
-        let a = rig.body.xy + rot(vec2<f32>(bx * f, by), th);
+        let a = rig.body.xy + rot(vec2<f32>(bx * f * kb, by), th);
         let sw = bl.w * sin(f32(i) * 1.7) + bl.w;
         let b = a + rot(vec2<f32>(0.0, 16.0 * s), sw * f + th);
         let dt = min(sd_cone(p, a, b, 1.6 * s, 1.4 * s), sd_circle(p, b + rot(vec2<f32>(0.0, 3.0 * s), sw * f + th), 4.2 * s));
@@ -206,7 +240,7 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
             o = over(o, vec3<f32>(0.95), cov(max(sd_circle(p, pc + vec2<f32>(-er * 0.25, -er * 0.25), er * 0.18), dey)) * vis);
             // Heavy upper lid down to `lid`, tilted down toward the nose when it judges you
             // (eye.x).
-            let inner = select(-side, f, abs(yaw) > 0.5);
+            let inner = select(-side, select(-1.0, 1.0, hx >= 0.0), abs(yaw) > 0.5);
             let ly0 = ec.y - er * 0.8 + 1.6 * er * lid;
             let lyp = ly0 + rig.eye.x * (p.x - ec.x) * inner;
             o = over(o, coat * 0.88, cov(max(dey - 1.0, p.y - lyp)) * vis);

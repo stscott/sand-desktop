@@ -497,6 +497,105 @@ pub fn tilt(d: [f32; 2], a: f32) -> [f32; 2] {
     [c * d[0] - s * d[1], s * d[0] + c * d[1]]
 }
 
+/// A tail as a hanging chain of `N` links (world pixels, y down). Gravity pulls it straight
+/// down and the motion of the point it hangs from swings it, so it trails a walk, swings on
+/// through a stop, follows the body round a turn and settles.
+#[derive(Clone, Copy)]
+pub struct Dangle<const N: usize> {
+    p: [[f32; 2]; N],
+    v: [[f32; 2]; N],
+    base: [f32; 2],
+    live: bool,
+}
+
+impl<const N: usize> Default for Dangle<N> {
+    fn default() -> Self {
+        Dangle { p: [[0.0; 2]; N], v: [[0.0; 2]; N], base: [0.0; 2], live: false }
+    }
+}
+
+impl<const N: usize> Dangle<N> {
+    /// Advance by `dt` and return the joints after `base` (the last is the tip).
+    ///
+    /// `rest[i]` is link i's posed offset from the joint before it; its length is the link's
+    /// length. `hold` is how firmly muscle keeps that pose: 0 is a limp rope that hangs
+    /// straight down whatever the pose (never swinging much past 67° from straight down,
+    /// trailing at most ~17° however fast the base moves), about 400 a held tail that droops a
+    /// tenth of its length and wags a little behind the body (no swing limit from 50 up).
+    pub fn step(&mut self, base: [f32; 2], rest: &[[f32; 2]; N], hold: f32, dt: f32) -> [[f32; 2]; N] {
+        let seg = rest.map(|r| (r[0] * r[0] + r[1] * r[1]).sqrt().max(1e-3));
+        let total: f32 = seg.iter().sum();
+        let jump = ((base[0] - self.base[0]).powi(2) + (base[1] - self.base[1]).powi(2)).sqrt();
+        if !self.live || jump > total * 4.0 {
+            // First frame, or it reappeared somewhere else: start at rest, not mid-swing.
+            let mut at = base;
+            for i in 0..N {
+                let d = if hold > 0.0 { rest[i] } else { [0.0, seg[i]] };
+                at = [at[0] + d[0], at[1] + d[1]];
+                self.p[i] = at;
+            }
+            self.v = [[0.0; 2]; N];
+            self.live = true;
+            self.base = base;
+        }
+        let from = std::mem::replace(&mut self.base, base);
+        // A pendulum as long as the whole tail swings about once a second, at any scale.
+        let g = total * 40.0;
+        // Swinging (motion relative to the base) dies away quickly. Air drag saturates with
+        // speed (full below a few tail lengths a second), so moving only trails it gently.
+        let damp = 6.0 + hold.sqrt();
+        let dtc = dt.min(0.05);
+        let bv = [(base[0] - from[0]) / dtc.max(1e-4), (base[1] - from[1]) / dtc.max(1e-4)];
+        let vref = total * 4.0;
+        let drag = 3.0 * vref / (vref + (bv[0] * bv[0] + bv[1] * bv[1]).sqrt());
+        let steps = (dtc * 240.0).ceil().max(1.0) as usize;
+        let h = dtc / steps as f32;
+        let keep = (-damp * h).exp();
+        let air = (-drag * h).exp();
+        // A limp rope can't be flung over its root: past 67° from straight down a link is eased
+        // back and loses its outward swing. Muscle-held tails are posed freely.
+        let limit = (1.0 - hold / 50.0).max(0.0);
+        let (lim_s, lim_c) = 67f32.to_radians().sin_cos();
+        for n in 1..=steps {
+            // The base moves smoothly through the frame, not in one jerk.
+            let t = n as f32 / steps as f32;
+            let mut prev = [from[0] + (base[0] - from[0]) * t, from[1] + (base[1] - from[1]) * t];
+            for i in 0..N {
+                let pull = [hold * (prev[0] + rest[i][0] - self.p[i][0]), hold * (prev[1] + rest[i][1] - self.p[i][1])];
+                let v0 = [self.v[i][0] + pull[0] * h, self.v[i][1] + (g + pull[1]) * h];
+                let v = [(bv[0] + (v0[0] - bv[0]) * keep) * air, (bv[1] + (v0[1] - bv[1]) * keep) * air];
+                let q = [self.p[i][0] + v[0] * h, self.p[i][1] + v[1] * h];
+                // Keep the link's length; the correction is part of its velocity.
+                let d = [q[0] - prev[0], q[1] - prev[1]];
+                let l = (d[0] * d[0] + d[1] * d[1]).sqrt().max(1e-3);
+                let mut d = [d[0] / l, d[1] / l];
+                let side = if d[0] >= 0.0 { 1.0 } else { -1.0 };
+                let over = limit > 0.0 && d[1] < lim_c;
+                if over {
+                    let m = 0.25 * limit;
+                    let e = [d[0] + (side * lim_s - d[0]) * m, d[1] + (lim_c - d[1]) * m];
+                    let el = (e[0] * e[0] + e[1] * e[1]).sqrt().max(1e-3);
+                    d = [e[0] / el, e[1] / el];
+                }
+                let fixed = [prev[0] + d[0] * seg[i], prev[1] + d[1] * seg[i]];
+                let mut v = [(fixed[0] - self.p[i][0]) / h, (fixed[1] - self.p[i][1]) / h];
+                if over {
+                    // Drop the part of its swing (relative to the base) still heading up and out.
+                    let t = [d[1] * side, -d[0] * side];
+                    let out = (v[0] - bv[0]) * t[0] + (v[1] - bv[1]) * t[1];
+                    if out > 0.0 {
+                        v = [v[0] - t[0] * out * limit, v[1] - t[1] * out * limit];
+                    }
+                }
+                self.v[i] = v;
+                self.p[i] = fixed;
+                prev = fixed;
+            }
+        }
+        self.p
+    }
+}
+
 impl Zoo {
     pub fn new(cfg: &Config) -> Zoo {
         Zoo { cfg: cfg.clone(), current: None, wanted: 0, visits: 0, pets: 0, objects: Vec::new(), poop_news: false, printed: Vec::new(), prints: Vec::new() }

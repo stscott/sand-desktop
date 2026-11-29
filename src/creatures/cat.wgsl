@@ -1,11 +1,15 @@
 // The cat's drawing (appended to render.wgsl; called by the generated fs_creature dispatch).
 // Rig fields: body = (haunch xy, chest xy), leg_r = (haunch r, chest r, leg r, paw r), head =
 // (xy, r, tilt), cheek = muzzle (xy, r, sniff twitch), ear = (near flick, far flick, length,
-// _), misc = (eyes-to-viewer 0..1, facing with turn squash, blink, outline), eye = near eye
+// _), misc = (eyes-to-viewer 0..1, head facing on screen (±1 3/4 profile, 0 face-on), blink,
+// outline), eye = near eye
 // (xy, r, pupil dilation), tail = far eye (xy, r, _), tusk = (pupil dx, dy, smug lid, widen),
 // legs = hip.xy foot.xy (far hind, far front, near hind, near front), mouth = hind hocks (far
 // xy, near xy), trunk = tail joints (xy, radius, puff). Colours: body coat, dark outline and
-// stripes, ear = pink nose and inner ear, tip = iris.
+// stripes, ear = pink nose and inner ear, tip = iris. Turn state in the spare trunk w's: [1] body
+// facing (foreshortened), [2] far ear and [3] near ear direction (screen x), [4], [5] whisker
+// clumps' screen x (±, length), [6] how much face shows (0 facing away), [7] how much of the
+// chest bib shows, [8] tail in front of the body (> 0.5: facing away).
 
 fn cat_tri(p: vec2<f32>, p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> f32 {
     let e0 = p1 - p0;
@@ -37,6 +41,9 @@ fn cat_ear(p: vec2<f32>, base: vec2<f32>, dir: vec2<f32>, l: f32) -> vec2<f32> {
 
 // One eye: almond white-less cat eye with iris, slit/round pupil, upper lid (blink or smug).
 fn cat_eye(col: vec4<f32>, p: vec2<f32>, c: vec2<f32>, r: f32, f: f32, coat: vec3<f32>, dark: vec3<f32>) -> vec4<f32> {
+    if r < 0.5 {
+        return col;
+    }
     let w = rig.tusk.w;
     let rx = r;
     let ry = r * (0.88 + 0.12 * w);
@@ -156,13 +163,16 @@ fn fs_cat(p: vec2<f32>) -> vec4<f32> {
     }
     let puff = rig.trunk[0].w;
     dt += puff * 2.5 * s * sin(atan2(p.y - hc.y, p.x - hc.x) * 60.0 + length(p - ha) * 0.8);
+    var tc = coat * 1.02;
+    let tail_front = rig.trunk[8].w > 0.5;
     if dt < 2.0 {
-        var c = coat * 1.02;
         let ring = smoothstep(0.55, 0.75, sin(tt * 34.0));
-        c = mix(c, stripe, ring * 0.85);
-        c = mix(c, stripe, smoothstep(0.88, 0.97, tt));
-        c = mix(c, dark, smoothstep(-ol, -0.3, dt));
-        col = over(col, c, cov(dt));
+        tc = mix(tc, stripe, ring * 0.85);
+        tc = mix(tc, stripe, smoothstep(0.88, 0.97, tt));
+        tc = mix(tc, dark, smoothstep(-ol, -0.3, dt));
+        if !tail_front {
+            col = over(col, tc, cov(dt));
+        }
     }
 
     // Far legs and far hind hock, in shadow.
@@ -174,14 +184,15 @@ fn fs_cat(p: vec2<f32>) -> vec4<f32> {
 
     // Far ear, behind the head.
     let tilt = rig.head.w;
-    let fdir = normalize(vec2<f32>(0.42 * fs, -0.9));
-    let ndir = normalize(vec2<f32>(-0.38 * fs, -0.92));
+    let face = rig.trunk[6].w;
+    let fdir = normalize(vec2<f32>(rig.trunk[2].w, -0.9));
+    let ndir = normalize(vec2<f32>(rig.trunk[3].w, -0.92));
     let fdir2 = rot(rot(fdir, tilt), -rig.ear.y * f);
     let ndir2 = rot(rot(ndir, tilt), -rig.ear.x * f);
     let fe = cat_ear(p, hc + rot(fdir, tilt) * hr * 0.72, fdir2, rig.ear.z * 0.92);
     if fe.x < 2.0 {
         var c = coat * 0.8;
-        c = mix(c, rig.ear_col.rgb * 0.75, 1.0 - smoothstep(-1.0, 1.0, fe.y));
+        c = mix(c, rig.ear_col.rgb * 0.75, (1.0 - smoothstep(-1.0, 1.0, fe.y)) * face);
         c = mix(c, dark, smoothstep(-ol, -0.3, fe.x));
         col = over(col, c, cov(fe.x));
     }
@@ -224,18 +235,18 @@ fn fs_cat(p: vec2<f32>) -> vec4<f32> {
         let leg_along = dot(p - hip, normalize(paw - hip + vec2<f32>(0.0, 1e-3)));
         c = mix(c, stripe, legs * smoothstep(0.6, 0.85, sin(leg_along / (6.0 * s))) * 0.6);
         // Cream bib and belly.
-        let bib = sd_ellipse(p, ch + vec2<f32>(lr.y * 0.55 * f, lr.y * 0.45), vec2<f32>(lr.y * 0.7, lr.y * 0.75));
-        c = mix(c, cream, (1.0 - smoothstep(-4.0 * s, 6.0 * s, bib)) * on_body);
+        let bib = sd_ellipse(p, ch + vec2<f32>(lr.y * 0.55 * rig.trunk[1].w, lr.y * 0.45), vec2<f32>(lr.y * 0.7, lr.y * 0.75));
+        c = mix(c, cream, (1.0 - smoothstep(-4.0 * s, 6.0 * s, bib)) * on_body * rig.trunk[7].w);
         // Head: forehead M stripes, cream muzzle and chin.
         let hq = rot(p - hc, -tilt);
         if dh < 4.0 * s {
             for (var i = -1; i <= 1; i++) {
-                let x0 = (f32(i) * 7.0 + 8.0 * f) * s;
+                let x0 = (f32(i) * 7.0 + 8.0 * fs) * s;
                 let ds = sd_cone(hq, vec2<f32>(x0, -hr * 0.92), vec2<f32>(x0 * 0.8, -hr * 0.45), 2.6 * s, 1.2 * s);
                 c = mix(c, stripe, (1.0 - smoothstep(-0.5, 1.0, ds)) * 0.9);
             }
         }
-        c = mix(c, cream, 1.0 - smoothstep(-4.0 * s, 3.0 * s, dmz + 2.0 * s));
+        c = mix(c, cream, (1.0 - smoothstep(-4.0 * s, 3.0 * s, dmz + 2.0 * s)) * face);
         // Edge shading and outline.
         c *= 1.0 - 0.1 * smoothstep(-14.0 * s, 0.0, d);
         c = mix(c, dark, smoothstep(-ol, -0.3, d));
@@ -245,45 +256,48 @@ fn fs_cat(p: vec2<f32>) -> vec4<f32> {
         col = over(col, c, cov(d));
     }
 
+    if tail_front && dt < 2.0 {
+        col = over(col, tc, cov(dt));
+    }
+
     // Near ear.
     let ne = cat_ear(p, hc + rot(ndir, tilt) * hr * 0.72, ndir2, rig.ear.z);
     if ne.x < 2.0 {
         var c = coat * 1.05;
-        c = mix(c, rig.ear_col.rgb, 1.0 - smoothstep(-1.0, 1.0, ne.y));
+        c = mix(c, rig.ear_col.rgb, (1.0 - smoothstep(-1.0, 1.0, ne.y)) * face);
         c = mix(c, dark, smoothstep(-ol, -0.3, ne.x));
         col = over(col, c, cov(ne.x));
     }
 
     // Eyes: far then near.
-    col = cat_eye(col, p, rig.tail.xy, rig.tail.z, f, coat, dark);
-    col = cat_eye(col, p, rig.eye.xy, rig.eye.z, f, coat, dark);
+    col = cat_eye(col, p, rig.tail.xy, rig.tail.z, fs, coat, dark);
+    col = cat_eye(col, p, rig.eye.xy, rig.eye.z, fs, coat, dark);
 
     // Nose (pink, twitching), mouth and whiskers.
     let mz = rig.cheek.xy;
     let mr = rig.cheek.z;
-    let nc = mz + rot(vec2<f32>(0.55 * mr * f + 1.2 * s * rig.cheek.w * f, -0.55 * mr), tilt);
+    let nc = mz + rot(vec2<f32>(0.55 * mr * fs + 1.2 * s * rig.cheek.w * fs, -0.55 * mr), tilt);
     let dn = cat_tri(p, nc + vec2<f32>(-4.5 * s, -2.5 * s), nc + vec2<f32>(4.5 * s, -2.5 * s), nc + vec2<f32>(0.0, 3.0 * s)) - 1.2 * s;
-    col = over(col, rig.ear_col.rgb * 0.85, cov(dn));
-    col = over(col, dark, cov(abs(dn) - 0.6) * 0.8);
+    col = over(col, rig.ear_col.rgb * 0.85, cov(dn) * face);
+    col = over(col, dark, cov(abs(dn) - 0.6) * 0.8 * face);
     let m0 = nc + vec2<f32>(0.0, 3.0 * s);
     let dmo = sd_cone(p, m0, m0 + vec2<f32>(0.0, 4.0 * s), 0.9 * s, 0.9 * s);
     let ac = m0 + vec2<f32>(0.0, 4.0 * s);
     let arcs = min(abs(length(p - ac - vec2<f32>(3.2 * s, -2.0 * s)) - 3.2 * s), abs(length(p - ac - vec2<f32>(-3.2 * s, -2.0 * s)) - 3.2 * s)) - 0.8 * s;
     let dm = min(dmo, max(arcs, ac.y - 1.0 * s - p.y));
-    col = over(col, dark, cov(dm));
-    // Whiskers: three a side from the muzzle, twitching while sniffing.
-    for (var i = 0; i < 3; i++) {
-        let a = (f32(i) - 1.0) * 0.22 + 0.06 + 0.05 * rig.cheek.w;
-        let o = mz + vec2<f32>(0.45 * mr * f, 0.1 * mr);
-        let dr = vec2<f32>(cos(a) * f, sin(a));
-        let e = o + dr * 46.0 * s + vec2<f32>(0.0, 4.0 * s);
-        let dw = sd_cone(p, o, e, 0.9 * s, 0.4 * s);
-        col = over(col, vec3<f32>(0.96, 0.95, 0.92), cov(dw) * 0.9);
-        let dr2 = vec2<f32>(-cos(a) * f * 0.6, sin(a));
-        let o2 = mz + vec2<f32>(-0.2 * mr * f, 0.15 * mr);
-        let dw2 = sd_cone(p, o2, o2 + dr2 * 22.0 * s, 0.8 * s, 0.4 * s);
-        if dhead < -1.0 {
-            col = over(col, vec3<f32>(0.96, 0.95, 0.92), cov(dw2) * 0.6);
+    col = over(col, dark, cov(dm) * face);
+    // Whiskers: three a clump from the muzzle, twitching while sniffing; each clump shortens as
+    // it turns toward or away from you.
+    for (var k = 0; k < 2; k++) {
+        let m = select(rig.trunk[5].w, rig.trunk[4].w, k == 0);
+        let sm = select(-1.0, 1.0, m >= 0.0);
+        for (var i = 0; i < 3; i++) {
+            let a = (f32(i) - 1.0) * 0.22 + 0.06 + 0.05 * rig.cheek.w;
+            let o = mz + vec2<f32>(0.45 * mr * m, 0.1 * mr);
+            let dr = vec2<f32>(cos(a) * sm, sin(a));
+            let e = o + dr * 46.0 * s * abs(m) + vec2<f32>(0.0, 4.0 * s * abs(m));
+            let dw = sd_cone(p, o, e, 0.9 * s, 0.4 * s);
+            col = over(col, vec3<f32>(0.96, 0.95, 0.92), cov(dw) * 0.9 * face);
         }
     }
     return col;

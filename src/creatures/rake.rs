@@ -1,5 +1,6 @@
 //! The groundskeeper bot: a little boxy robot on treads with a screen face, one antenna and
-//! a long wooden rake in its one arm. It rolls in, its screen sweeps a scan line over the sand,
+//! a long wooden rake in its one arm. It rolls in (treads hugging the slope, leaning into the
+//! way it is going), its screen sweeps a scan line over the sand,
 //! then shows a determined face, and it rakes the rough stretch of the dunes: the rake really
 //! moves sand. Each pass rakes toward a bed (a gentle least-squares curve through the stretch,
 //! easing into the surface at its ends): it trims whatever stands above the bed around the
@@ -245,6 +246,11 @@ pub struct Rake {
     touched: Vec<f32>,
     /// Body tilt (rad): the happy wiggle.
     tilt: f32,
+    /// Drive lean (rad, local: + = forward) on top of the slope, and the smoothed signed
+    /// ground speed (px/s) and acceleration it is eased from.
+    lean: f32,
+    vel: f32,
+    acc: f32,
     /// Antenna droop (sad) and wiggle (happy), 0..1.
     droop: f32,
     wiggle: f32,
@@ -344,6 +350,9 @@ impl Rake {
             sighs: 0,
             touched: vec![-10.0; n],
             tilt: 0.0,
+            lean: 0.0,
+            vel: 0.0,
+            acc: 0.0,
             droop: 0.0,
             wiggle: 0.0,
             dots: 0.0,
@@ -395,7 +404,7 @@ impl Rake {
     fn world(&self, l: V2, upper: bool) -> V2 {
         let mut q = l;
         if upper {
-            q = add(rot(sub(l, PIVOT), self.tilt), PIVOT);
+            q = add(rot(sub(l, PIVOT), self.tilt + self.lean), PIVOT);
         }
         let k = if self.turn.abs() < 0.2 { 0.2 * self.turn.signum() } else { self.turn };
         // A little rumble from the motor while it moves.
@@ -768,6 +777,7 @@ impl Creature for Rake {
             self.target.clear();
         }
         let st = self.state_t;
+        let x0 = self.x;
         let ground = |x: f32| env.ground(x.clamp(0.0, env.w_px - 1.0));
         if self.hurry && !matches!(self.state, State::Leave | State::Gone) {
             let (head, _, _) = self.rake_pose(&ground);
@@ -959,9 +969,24 @@ impl Creature for Rake {
         }
         // Treads (and the motor rumble) turn with the distance rolled.
         self.step += moving / (9.0 * s);
+        // Lean into the drive: forward while driving / speeding up, back when braking or
+        // reversing, eased back upright (relative to the treads) when stopped.
+        if dt > 0.0 {
+            let v = (self.x - x0) / dt;
+            let k = 1.0 - (-dt * 8.0).exp();
+            let nv = self.vel + (v - self.vel) * k;
+            self.acc += ((nv - self.vel) / dt - self.acc) * k;
+            self.vel = nv;
+            let fwd = self.turn.signum();
+            let want = (0.07 * self.vel * fwd / (180.0 * sc) + 0.04 * self.acc * fwd / (600.0 * sc)).clamp(-0.14, 0.14);
+            self.lean += (want - self.lean) * (1.0 - (-dt * 5.0).exp());
+        }
         let g = ground(self.x);
         self.root_y = if self.root_y == 0.0 { g } else { approach(self.root_y, g, 300.0 * sc * dt) };
-        self.slope = approach(self.slope, env.slope(self.x - BASE_W * s, self.x + BASE_W * s), 2.5 * dt);
+        // Treads lie along the sand: the slope between the ground under their front and back,
+        // eased so single grains don't jitter it.
+        let want = env.slope(self.x - BASE_W * s, self.x + BASE_W * s);
+        self.slope += (want - self.slope) * (1.0 - (-dt * 6.0).exp());
         self.next_blink -= dt;
         if self.next_blink <= 0.0 {
             self.blink = 1.0;
@@ -1011,8 +1036,8 @@ impl Creature for Rake {
         let elbow = if e1[1] > e2[1] { e1 } else { e2 };
         // Antenna: up from the head, drooping back when sad, wiggling when happy.
         let a_base = self.world([HEAD[0] - 8.0, HEAD[1] - HEAD[3]], true);
-        let ang = -1.9 * self.droop + 0.45 * self.wiggle * (self.t * 24.0).sin() + self.tilt;
-        let a_dir = rot([0.0, -1.0], ang * fb);
+        let ang = -1.9 * self.droop + 0.45 * self.wiggle * (self.t * 24.0).sin() + self.tilt + self.lean;
+        let a_dir = rot([0.0, -1.0], ang * fb + self.slope);
         let a_tip = add(a_base, mul(a_dir, 26.0 * s));
         let a_mid = add(add(a_base, mul(a_dir, 13.0 * s)), mul(rot(a_dir, PI * 0.5), 3.0 * s * self.droop * fb));
         let blink_light = if (self.t * 1.6).fract() < 0.18 { 1.0 } else { 0.25 };
@@ -1038,9 +1063,10 @@ impl Creature for Rake {
             _ => (0.0, 0.0),
         };
         rig.trunk[0] = [base[0], base[1], BASE_W * s, fb];
-        rig.trunk[1] = [body[0], body[1], self.tilt * fb, self.step];
+        // Body angle in world: the slope plus the local tilt/lean (mirrored with the facing).
+        rig.trunk[1] = [body[0], body[1], (self.tilt + self.lean) * fb + self.slope, self.step];
         rig.trunk[2] = [hd[0], hd[1], face, param];
-        rig.trunk[3] = [a_tip[0], a_tip[1], blink_light, 0.0];
+        rig.trunk[3] = [a_tip[0], a_tip[1], blink_light, self.slope];
         rig.trunk[4] = [a_base[0], a_base[1], a_mid[0], a_mid[1]];
         rig.trunk[5] = [sh[0], sh[1], elbow[0], elbow[1]];
         rig.trunk[6] = [hand[0], hand[1], self.blink, 0.0];
