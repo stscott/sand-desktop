@@ -12,7 +12,10 @@
 //! the pointer.
 //!
 //! The rig is defined in local pixels for a right-facing cat standing on y = 0 (y down),
-//! scaled by `scale`; `fx` is the displayed facing (squashes through 0 while turning).
+//! scaled by `scale`; `fx` is the body's displayed facing. Turns are walked round toward the
+//! viewer: `yaw_b`/`yaw_h` (body and head yaw, 0 = side-on, π/2 = face-on) swing the head
+//! round ahead of the body, which foreshortens (`fx` = facing × cos yaw) on a small forward arc,
+//! while the face features are placed on the head by azimuth so they stay coherent throughout.
 
 use super::{Creature, Dangle, Env, Flyers, ObjectKind, Particle, Rig, Spec, Suck, TRUNK_JOINTS, WorldObject, id_of, leg_joint, tilt};
 use crate::config::{Config, Palette};
@@ -93,6 +96,20 @@ const FRONT_UPPER: f32 = 0.35;
 /// Lateral gait: far hind, far front, near hind, near front.
 const LEG_PHASE: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
 const WALK_SPEED: f32 = 390.0;
+/// The side-on head is drawn in 3/4 view: its yaw toward the viewer (radians).
+const PHI0: f32 = 0.86;
+/// Face features on the head, by azimuth: eyes (radius, ± spread), muzzle radius, ears and
+/// whisker clumps (± spread).
+const EYE_R: f32 = 30.0;
+const EYE_SPREAD: f32 = 0.41;
+const MUZZLE_R: f32 = 34.0;
+const EAR_SPREAD: f32 = 0.9;
+const WHISKER_SPREAD: f32 = 0.86;
+/// How far the head leads the body in a turn (radians), the forward arc walked (local px), and
+/// the near and far legs' sideways offset (seen as the body swings end-on).
+const HEAD_LEAD: f32 = 0.6;
+const TURN_ARC: f32 = 24.0;
+const LEG_SIDE: f32 = 9.0;
 /// How firmly the tail holds its pose against gravity and the body's moves (see `Dangle`);
 /// puffed up it holds firmer.
 const TAIL_HOLD: f32 = 1200.0;
@@ -146,9 +163,12 @@ pub struct Cat {
     root_y: f32,
     /// Ground slope under it (radians): the whole body tilts with the sand.
     slope: f32,
-    /// Facing sign (+1 right) and displayed facing (squashes through 0 in turns).
+    /// Facing sign (+1 right; during a turn, the facing it started from), displayed body facing
+    /// (foreshortens through 0 in turns), and the body and head yaw in a turn (radians).
     facing: f32,
     fx: f32,
+    yaw_b: f32,
+    yaw_h: f32,
     phase: f32,
     walk: f32,
     t: f32,
@@ -224,6 +244,8 @@ impl Cat {
             slope: 0.0,
             facing,
             fx: facing,
+            yaw_b: 0.0,
+            yaw_h: 0.0,
             phase: rng.f(),
             walk: 1.0,
             t: 0.0,
@@ -301,14 +323,34 @@ impl Cat {
         if self.melt < 0.0 { 0.0 } else { (self.melt / MELT * PI).sin() * 9.0 * self.melt_dir }
     }
 
-    fn world(&self, l: V2) -> V2 {
-        let d = tilt([(l[0] + self.lean()) * self.s * self.fx, (l[1] + self.bob()) * self.s], self.slope);
-        [self.x + d[0], self.root_y + d[1]]
+    /// Local px with x already screen-signed (facing and turn applied) to world px.
+    fn place(&self, sx: f32, y: f32) -> V2 {
+        let d = tilt([sx * self.s, (y + self.bob()) * self.s], self.slope);
+        [self.x + self.facing * TURN_ARC * self.yaw_b.sin() * self.s + d[0], self.root_y + d[1]]
     }
 
-    fn muzzle_l(&self) -> V2 {
-        let h = self.pose.head;
-        [h[0] + 22.0, h[1] + 12.0 + 6.0 * self.pose.tilt]
+    fn world(&self, l: V2) -> V2 {
+        self.place((l[0] + self.lean()) * self.fx, l[1])
+    }
+
+    /// A body point `z` local px toward the viewer (side-on): spreads the near and far legs as
+    /// the body swings end-on in a turn.
+    fn world_side(&self, l: V2, z: f32) -> V2 {
+        self.place((l[0] + self.lean()) * self.fx - self.facing * self.yaw_b.sin() * z, l[1])
+    }
+
+    /// Head yaw for placing face features: PHI0 side-on (3/4 view), π/2 face-on, π - PHI0 side-on
+    /// the other way, 3π/2 facing away.
+    fn psi(&self) -> f32 {
+        self.yaw_h + PHI0 * self.yaw_h.cos()
+    }
+
+    /// A point on the head, offset (screen-signed px, local y) from its centre; the head swings
+    /// round on the neck ahead of the body.
+    fn head_pt(&self, dx: f32, dy: f32) -> V2 {
+        let (h, c) = (self.pose.head, self.pose.chest);
+        let sx = self.facing * ((c[0] + self.lean()) * self.yaw_b.cos() + (h[0] - c[0]) * self.yaw_h.cos());
+        self.place(sx + dx, h[1] + dy)
     }
 
     /// Where the tail leaves the rump (world px).
@@ -330,6 +372,10 @@ impl Cat {
             at = add(at, [a.cos() * seg, a.sin() * seg]);
             w
         })
+    }
+
+    fn muzzle_w(&self) -> V2 {
+        self.head_pt(self.facing * MUZZLE_R * self.psi().cos(), 12.0 + 6.0 * self.pose.tilt)
     }
 
     /// Hips (local): far hind, far front, near hind, near front.
@@ -439,11 +485,17 @@ impl Cat {
 
     fn turn(&mut self, dur: f32, halves: f32) -> bool {
         let u = (self.state_t / dur).min(1.0);
-        self.fx = self.facing * (PI * halves * smooth(u)).cos();
+        self.yaw_b = PI * halves * smooth(u);
+        self.yaw_h = self.yaw_b + HEAD_LEAD * (PI * u).sin();
+        self.fx = self.facing * self.yaw_b.cos();
         if u >= 1.0 {
             if (halves as i32) % 2 == 1 {
+                // Turned round: the far legs are now the near ones (keep their gait).
                 self.facing = -self.facing;
+                self.phase += 0.5;
             }
+            self.yaw_b = 0.0;
+            self.yaw_h = 0.0;
             self.fx = self.facing;
             true
         } else {
@@ -466,6 +518,8 @@ impl Creature for Cat {
         self.w_px = env.w_px;
         if self.hurry && !matches!(self.state, State::Exit | State::Gone) {
             self.fx = self.facing;
+            self.yaw_b = 0.0;
+            self.yaw_h = 0.0;
             self.leave();
         }
         if self.melt >= 0.0 {
@@ -520,7 +574,7 @@ impl Creature for Cat {
                 }
                 State::Sniff | State::FinalSniff => {
                     if (self.state_t * 3.0).fract() < dt * 3.0 {
-                        let m = self.world(self.muzzle_l());
+                        let m = self.muzzle_w();
                         self.dust([m[0] + self.fx * 14.0 * s, env.ground(m[0])], 3, 0.8, rng);
                     }
                     let dur = if self.state == State::Sniff { 1.6 } else { 1.3 };
