@@ -242,23 +242,23 @@ impl Rig {
     }
 }
 
-/// The joint of a two-segment leg of total length `len` from `hip` to `foot`, bending so
-/// the joint points toward `toward` (+1 right, -1 left). Straight (the midpoint) when the
-/// foot is out of reach.
-pub fn leg_joint(hip: [f32; 2], foot: [f32; 2], len: f32, toward: f32) -> [f32; 2] {
+/// The joint of a two-segment leg (`upper` from the hip, `lower` to the foot), bending so the
+/// joint points toward `toward` (+1 right, -1 left). Straight when the foot is out of reach.
+pub fn leg_joint(hip: [f32; 2], foot: [f32; 2], upper: f32, lower: f32, toward: f32) -> [f32; 2] {
     let d = [foot[0] - hip[0], foot[1] - hip[1]];
     let l = (d[0] * d[0] + d[1] * d[1]).sqrt().max(1e-3);
-    let mid = [hip[0] + d[0] * 0.5, hip[1] + d[1] * 0.5];
-    let half = len * 0.5;
-    if l >= len {
-        return mid;
+    let dir = [d[0] / l, d[1] / l];
+    if l >= upper + lower {
+        return [hip[0] + dir[0] * upper, hip[1] + dir[1] * upper];
     }
-    let h = (half * half - l * l * 0.25).sqrt();
-    let mut n = [-d[1] / l, d[0] / l];
+    let l = l.max((upper - lower).abs() + 1e-3);
+    let x = (upper * upper - lower * lower + l * l) / (2.0 * l);
+    let h = (upper * upper - x * x).max(0.0).sqrt();
+    let mut n = [-dir[1], dir[0]];
     if n[0] * toward < 0.0 {
         n = [-n[0], -n[1]];
     }
-    [mid[0] + n[0] * h, mid[1] + n[1] * h]
+    [hip[0] + dir[0] * x + n[0] * h, hip[1] + dir[1] * x + n[1] * h]
 }
 
 /// A particle: position in pixels, the grain value (for its colour), size (half-width) in

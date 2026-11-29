@@ -642,7 +642,7 @@ impl Creature for Elephant {
         // Knees: both pairs bend forward (as an elephant's do), straightening as the foot plants.
         for i in 0..4 {
             rig.legs[i] = [self.hips[i][0], self.hips[i][1], self.feet[i][0], self.feet[i][1]];
-            rig.set_knee(i, leg_joint(self.hips[i], self.feet[i], LEG_LEN * s, f));
+            rig.set_knee(i, leg_joint(self.hips[i], self.feet[i], LEG_LEN * s * 0.5, LEG_LEN * s * 0.5, f));
         }
         rig.leg_r = [33.0 * s, 31.0 * s, 0.0, 0.0];
         let tb_ = w(TAIL_BASE);

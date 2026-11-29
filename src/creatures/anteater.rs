@@ -963,7 +963,7 @@ impl Creature for Anteater {
             let hw = self.world(*hip);
             rig.legs[i] = [hw[0], hw[1], paws[i][0], paws[i][1]];
             let toward = if i % 2 == 1 { f } else { -f };
-            rig.set_knee(i, leg_joint(hw, paws[i], LEG_LEN * s, toward));
+            rig.set_knee(i, leg_joint(hw, paws[i], LEG_LEN * s * 0.5, LEG_LEN * s * 0.5, toward));
         }
         rig.leg_r = [17.0 * s, 11.0 * s, 0.0, 0.0];
         // Coat: grey-brown, nudged toward the theme; black stripe, cream edges and legs.

@@ -86,9 +86,10 @@ const CHEST_R: f32 = 28.0;
 const HEAD_R: f32 = 31.0;
 const TAIL_LEN: f32 = 132.0;
 const STRIDE: f32 = 30.0;
-/// Front leg, shoulder to paw (local): a little longer than standing height, so it bends at
-/// the wrist as the paw lifts.
-const FRONT_LEG: f32 = 50.0;
+/// Front leg length over standing height: nearly straight standing, folding as the paw lifts.
+const FRONT_SLACK: f32 = 1.04;
+/// Share of the front leg above its joint: short, so the joint sits close to the body.
+const FRONT_UPPER: f32 = 0.35;
 /// Lateral gait: far hind, far front, near hind, near front.
 const LEG_PHASE: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
 const WALK_SPEED: f32 = 390.0;
@@ -768,9 +769,11 @@ impl Creature for Cat {
             let mut fw = self.world(feet[i]);
             fw[1] = fw[1].min(floor(feet[i]));
             rig.legs[i] = [hw[0], hw[1], fw[0], fw[1]];
-            // Front legs bend at the wrist (forward); the hind legs have their hocks.
+            // Front legs: nearly straight standing, folding backward as the paw lifts, the
+            // joint close to the body (a short upper leg). The hind legs have their hocks.
             if i % 2 == 1 {
-                rig.set_knee(i, leg_joint(hw, fw, FRONT_LEG * s, self.fx.signum()));
+                let len = -hips[i][1] * FRONT_SLACK * s;
+                rig.set_knee(i, leg_joint(hw, fw, len * FRONT_UPPER, len * (1.0 - FRONT_UPPER), -self.fx.signum()));
             }
         }
         let h0 = self.world(hocks[0]);

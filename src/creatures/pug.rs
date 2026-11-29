@@ -699,7 +699,8 @@ impl Creature for Pug {
             let hw = self.world(self.pitched(*hip));
             rig.legs[i] = [hw[0], hw[1], paws[i][0], paws[i][1]];
             let toward = -self.facing;
-            rig.set_knee(i, leg_joint(hw, paws[i], -hip[1] * LEG_SLACK * s, toward));
+            let len = -hip[1] * LEG_SLACK * s;
+            rig.set_knee(i, leg_joint(hw, paws[i], len * 0.5, len * 0.5, toward));
         }
         rig.leg_r = [17.0 * s, 15.0 * s, 0.0, 0.0];
         let tb = self.world(self.pitched(TAIL));
