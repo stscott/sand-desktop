@@ -25,11 +25,12 @@ pub enum VisitorStyle {
     Dali,
     Psychedelic,
     Mosaic,
+    Marble,
 }
 
 impl VisitorStyle {
     /// Every style, in `ctl visitors toggle` order; the index is the shader's style number.
-    pub const ALL: [VisitorStyle; 19] = [
+    pub const ALL: [VisitorStyle; 20] = [
         VisitorStyle::Smooth,
         VisitorStyle::Pixel,
         VisitorStyle::Ascii,
@@ -49,6 +50,7 @@ impl VisitorStyle {
         VisitorStyle::Dali,
         VisitorStyle::Psychedelic,
         VisitorStyle::Mosaic,
+        VisitorStyle::Marble,
     ];
 
     pub fn name(self) -> &'static str {
@@ -72,6 +74,7 @@ impl VisitorStyle {
             VisitorStyle::Dali => "dali",
             VisitorStyle::Psychedelic => "psychedelic",
             VisitorStyle::Mosaic => "mosaic",
+            VisitorStyle::Marble => "marble",
         }
     }
 
@@ -81,7 +84,7 @@ impl VisitorStyle {
 
     /// Whether creatures draw their simplified pixel-art shapes (`pixel_style()` in the shaders).
     pub fn pixel_based(self) -> bool {
-        !matches!(self, VisitorStyle::Smooth | VisitorStyle::Blueprint | VisitorStyle::Woodcut | VisitorStyle::Clay | VisitorStyle::Constellation | VisitorStyle::Deco | VisitorStyle::Monet | VisitorStyle::Vangogh | VisitorStyle::Dali | VisitorStyle::Psychedelic)
+        !matches!(self, VisitorStyle::Smooth | VisitorStyle::Blueprint | VisitorStyle::Woodcut | VisitorStyle::Clay | VisitorStyle::Marble | VisitorStyle::Constellation | VisitorStyle::Deco | VisitorStyle::Monet | VisitorStyle::Vangogh | VisitorStyle::Dali | VisitorStyle::Psychedelic)
     }
 
     /// The next style in `ALL`, wrapping around.

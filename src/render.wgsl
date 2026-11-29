@@ -501,9 +501,9 @@ fn px_snap(p: vec2<f32>) -> vec2<f32> {
 }
 
 // For creature shaders: whether eyes go through `px_eye` (every pixel-based style, and clay,
-// where it draws a glossy clay ball instead).
+// where it draws a glossy clay ball instead, and marble, a carved statue eye).
 fn styled_eyes() -> bool {
-    return PIXEL_STYLE || STYLE == STYLE_CLAY || STYLE == STYLE_DECO || STYLE == STYLE_MONET || STYLE == STYLE_VANGOGH || STYLE == STYLE_PSYCHEDELIC;
+    return PIXEL_STYLE || STYLE == STYLE_CLAY || STYLE == STYLE_MARBLE || STYLE == STYLE_DECO || STYLE == STYLE_MONET || STYLE == STYLE_VANGOGH || STYLE == STYLE_PSYCHEDELIC;
 }
 
 // For creature shaders: whether visitors are drawn as claymation (eyes as `px_eye` clay balls).
@@ -549,6 +549,9 @@ fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>,
     }
     if STYLE == STYLE_PSYCHEDELIC {
         return psy_eye(p, c, r, look, lid, lid_col);
+    }
+    if STYLE == STYLE_MARBLE {
+        return marble_eye(p, c, r, look, white, pupil, lid);
     }
     let b = px_block();
     let n = max(2.0, round(2.0 * r / b));
@@ -2787,6 +2790,119 @@ fn mosaic_creature(p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(col * a, a);
 }
 
+// ---- marble style -----------------------------------------------------------------------
+// A carved, polished marble statue: the smooth drawing sampled on two rings for a form normal
+// (coverage and brightness gradient) and part boundaries. The colour becomes white-cream
+// marble with soft grey and faint warm veins fixed to the body (they move with it, never swim
+// over it), the drawing's own light and dark (relative to its body colour, softened over the
+// ring) become smooth sculptural shading, lit from the top left with a polished highlight.
+// Part boundaries are carved darker creases; the silhouette darkens a little like a rounded
+// edge. Eyes are blank carved balls with a shallow drilled pupil (`marble_eye`, via `px_eye`).
+
+fn marble_fbm(p: vec2<f32>) -> f32 {
+    return 0.5 * vnoise(p) + 0.3 * vnoise(p * 2.03 + vec2<f32>(7.1, 3.7)) + 0.2 * vnoise(p * 4.1 + vec2<f32>(1.3, 9.2));
+}
+
+// Marble veining at `q` (a fixed coordinate, about one unit between veins): x = grey veins
+// with a soft halo, y = fainter warm veins, each 0..1.
+fn marble_veins(q: vec2<f32>) -> vec2<f32> {
+    let w = q + 1.4 * vec2<f32>(marble_fbm(q * 0.6), marble_fbm(q * 0.6 + vec2<f32>(5.2, 1.3)));
+    let a = abs(fract(0.5 * (w.x * 1.1 + w.y * 0.5 + 2.6 * marble_fbm(w * 1.3))) - 0.5) * 2.0;
+    let b = abs(fract(0.5 * (w.y * 1.6 - w.x * 0.4 + 2.0 * marble_fbm(w * 2.1 + vec2<f32>(3.0)))) - 0.5) * 2.0;
+    let thick = 0.04 + 0.07 * marble_fbm(w * 0.5 + vec2<f32>(11.0));
+    let grey = (1.0 - smoothstep(0.0, thick, a)) + 0.3 * (1.0 - smoothstep(0.0, 0.35, a));
+    let warm = 1.0 - smoothstep(0.0, 0.05, b);
+    return vec2<f32>(min(grey, 1.0), warm * (0.4 + 0.6 * marble_fbm(w * 0.8 + vec2<f32>(4.0))));
+}
+
+// White-cream marble with veins `v` from `marble_veins`.
+fn marble_stone(v: vec2<f32>) -> vec3<f32> {
+    let col = mix(vec3<f32>(0.94, 0.92, 0.87), vec3<f32>(0.55, 0.56, 0.60), 0.42 * v.x);
+    return mix(col, vec3<f32>(0.80, 0.68, 0.52), 0.3 * v.y);
+}
+
+// A carved statue eye of radius `r` at `c` (see `px_eye`): a blank ball with a shallow drilled
+// pupil toward `look` (none for a beady eye), the lid over it from the top (shut: a crease).
+// Drawn in tones of the body colour so `marble_creature` reads them as light and shadow.
+fn marble_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>, pupil: vec3<f32>, lid: f32) -> vec4<f32> {
+    let rr = max(r, 1.5);
+    let q = (p - c) / rr;
+    let d2 = dot(q, q);
+    if d2 > 1.0 {
+        return vec4<f32>(0.0);
+    }
+    let nz = sqrt(1.0 - d2);
+    var k = 0.78 + 0.32 * dot(vec3<f32>(q, nz), normalize(vec3<f32>(-0.5, -0.7, 0.6)));
+    let lk = clamp(look, vec2<f32>(-1.0), vec2<f32>(1.0));
+    let pq = q - 0.32 * lk;
+    if luma(pupil) < luma(white) && length(pq) < 0.36 {
+        // The drill: shadowed on the lit side, a little light on the far rim.
+        k = 0.62 + 0.25 * smoothstep(0.0, 0.36, dot(pq, normalize(vec2<f32>(0.5, 0.7))) + 0.18);
+    }
+    let cl = clamp(lid, 0.0, 1.0);
+    if cl > 0.85 {
+        k = select(0.92, 0.55, abs(q.y - 0.15) < 0.14);
+    } else if q.y < -1.0 + 2.0 * cl {
+        k = 0.95;
+    }
+    return vec4<f32>(rig.body_col.rgb * k, 1.0);
+}
+
+fn marble_creature(p: vec2<f32>) -> vec4<f32> {
+    var s0 = vec4<f32>(0.0);
+    var c0 = vec3<f32>(0.0);
+    var g = vec2<f32>(0.0);
+    var crease = 0.0;
+    var rim = 0.0;
+    var lsum = 0.0;
+    var nl = 0.0;
+    // One `creature_at` call site in a loop the driver can't unroll (u.style.w is 0).
+    for (var k = 0u; k < 17u + u32(u.style.w); k++) {
+        let o = ring_off(k, 1.6, 5.0);
+        let s = creature_at(p + o);
+        let c = unpremul(s);
+        if k == 0u {
+            s0 = s;
+            c0 = c;
+            if s.a < 0.02 {
+                break;
+            }
+            continue;
+        }
+        let inside = clamp(s.a, 0.0, 1.0);
+        g += o / dot(o, o) * inside * (0.7 + 0.3 * luma(c));
+        if inside > 0.5 {
+            lsum += luma(c);
+            nl += 1.0;
+            if k <= 8u {
+                crease += smoothstep(0.1, 0.3, distance(c, c0));
+            }
+        }
+        if k > 8u {
+            rim += 1.0 - inside;
+        }
+    }
+    if s0.a < 0.02 {
+        return vec4<f32>(0.0);
+    }
+    let l0 = luma(c0);
+    let lb = max(luma(rig.body_col.rgb), 0.12);
+    let lm = mix(l0, lsum / max(nl, 1.0), 0.5);
+    let tone = clamp(0.72 + 0.28 * lm / lb, 0.4, 1.12);
+    let n = normalize(vec3<f32>(-g * 1.5, 1.0));
+    let l = normalize(vec3<f32>(-0.5, -0.75, 0.6));
+    let diff = max((dot(n, l) + 0.3) / 1.3, 0.0);
+    var col = marble_stone(marble_veins((p - rig.body.xy) / 26.0));
+    col *= (0.4 + 0.7 * diff) * tone;
+    col *= 1.0 - 0.4 * clamp(crease / 3.0, 0.0, 1.0);
+    col *= 1.0 - 0.3 * clamp(rim / 8.0, 0.0, 1.0);
+    let hv = normalize(l + vec3<f32>(0.0, 0.0, 1.0));
+    let nh = max(dot(n, hv), 0.0);
+    col += vec3<f32>(0.45) * pow(nh, 60.0) + vec3<f32>(0.06) * pow(nh, 8.0);
+    let a = clamp(s0.a, 0.0, 1.0) * u.opacity;
+    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
+}
+
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -2876,6 +2992,10 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     if m == STYLE_MOSAIC && o.heart == 0u {
         o.col = mosaic_stone(o.col);
     }
+    if m == STYLE_MARBLE && o.heart == 0u {
+        // Marble chips and dust: veined white stone, a little lighter or darker each.
+        o.col = marble_stone(marble_veins(p0 / 9.0)) * (0.82 + 0.2 * f32(hash(pt.v) & 255u) / 255.0);
+    }
     return o;
 }
 
@@ -2946,6 +3066,16 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
         let tl = mosaic_tile(in.uv * vec2<f32>(0.5, -0.5) + 0.5, hash(u32(dot(in.col, vec3<f32>(255.0, 65280.0, 1.0)))));
         let a = clamp(0.5 - tl.x * 2.0 * in.half, 0.0, 1.0) * u.opacity;
         return vec4<f32>(in.col * (1.0 + 0.24 * tl.y) * a, a);
+    }
+    if m == STYLE_MARBLE && in.heart != 1u {
+        // Marble: a chip with five flat facets lit from the top left (uv y up).
+        let ang = atan2(in.uv.y, in.uv.x) + 0.4;
+        let facet = floor(ang / 1.2566371);
+        let fa = (facet + 0.5) * 1.2566371 - 0.4;
+        let r = 0.8 + 0.15 * cos(facet * 2.3);
+        let a = select(0.0, u.opacity, length(in.uv) < r);
+        let lit = 0.85 + 0.25 * dot(vec2<f32>(cos(fa), sin(fa)), vec2<f32>(-0.6, 0.8));
+        return vec4<f32>(in.col * lit * a, a);
     }
     if m == 1u || m == 3u || m == STYLE_TERM || m == STYLE_CRT {
         // Pixel, mono, term and crt style: one flat sample per block, hard edges.
