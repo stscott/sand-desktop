@@ -96,15 +96,15 @@ pub fn spec(name: &str) -> Option<&'static Spec> {
     REGISTRY.iter().find(|s| s.name == name)
 }
 
-/// The render shader: the shared part plus every creature's drawing and the dispatch entry
-/// point that picks one by `rig.on`.
+/// The render shader: the shared part plus every creature's drawing and `creature_at`, which
+/// picks one by `rig.on` (the shared `fs_creature` calls it, directly or per pixel-art block).
 pub fn shader_source(base: &str) -> String {
     let mut s = String::from(base);
-    let mut dispatch = String::from("@fragment\nfn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {\n    switch rig.on {\n");
+    let mut dispatch = String::from("fn creature_at(p: vec2<f32>) -> vec4<f32> {\n    switch rig.on {\n");
     for (i, c) in REGISTRY.iter().enumerate() {
         s.push('\n');
         s.push_str(c.wgsl);
-        dispatch += &format!("        case {}u: {{ return fs_{}(in.px); }}\n", i + 1, c.name);
+        dispatch += &format!("        case {}u: {{ return fs_{}(p); }}\n", i + 1, c.name);
     }
     dispatch += "        default: { return vec4<f32>(0.0); }\n    }\n}\n";
     s.push('\n');
@@ -815,5 +815,35 @@ impl Zoo {
             c.draw(rig, particles, pal);
         }
         particles.truncate(MAX_PARTICLES);
+    }
+}
+
+/// Steps the shown pose at `visitor_fps` in pixel style for a sprite feel: the rig is held
+/// between steps while the creature (and its particles) keep moving every frame.
+#[derive(Default)]
+pub struct PoseClock {
+    acc: f32,
+}
+
+impl PoseClock {
+    /// Whether this frame's `fresh` rig replaces the `shown` one. A creature arriving or leaving
+    /// always shows at once.
+    pub fn step(&mut self, fps: f32, dt: f32, fresh: &Rig, shown: &Rig) -> bool {
+        if fps <= 0.0 || fresh.on != shown.on {
+            self.acc = 0.0;
+            return true;
+        }
+        let period = 1.0 / fps;
+        self.acc += dt;
+        if self.acc < period {
+            return false;
+        }
+        self.acc = (self.acc - period).min(period);
+        true
+    }
+
+    /// The pose rate for `cfg` (0 = every frame; only pixel style steps).
+    pub fn fps(cfg: &Config) -> f32 {
+        if cfg.visitor_style == crate::config::VisitorStyle::Pixel { cfg.visitor_fps } else { 0.0 }
     }
 }

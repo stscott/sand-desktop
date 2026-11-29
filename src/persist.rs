@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use crate::colony::Colony;
+use crate::config::VisitorStyle;
 
 const MAGIC: &[u8; 8] = b"SANDGRD1";
 
@@ -45,6 +46,17 @@ pub fn load_ants_on() -> Option<bool> {
 pub fn save_ants_on(on: bool) {
     if let Err(e) = write_atomic(&dir().join("ants"), if on { b"on\n" } else { b"off\n" }) {
         eprintln!("sand-desktop: saving the ants switch: {e}");
+    }
+}
+
+/// The `ctl visitors smooth|pixel` style, kept across restarts (None: never set, use the config).
+pub fn load_visitor_style() -> Option<VisitorStyle> {
+    VisitorStyle::parse(std::fs::read_to_string(dir().join("visitor-style")).ok()?.trim())
+}
+
+pub fn save_visitor_style(style: VisitorStyle) {
+    if let Err(e) = write_atomic(&dir().join("visitor-style"), format!("{}\n", style.name()).as_bytes()) {
+        eprintln!("sand-desktop: saving the visitor style: {e}");
     }
 }
 

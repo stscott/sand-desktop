@@ -43,6 +43,7 @@ pub(crate) struct Rig {
     pub(crate) heights: Vec<u32>,
     pub(crate) colored: Vec<u32>,
     pub(crate) rigu: RigU,
+    pose: crate::creatures::PoseClock,
     parts: Vec<Particle>,
     pub(crate) ant_sprites: Vec<crate::colony::AntSprite>,
     /// Creature frame time (SAND_FPS, default 60; live runs at the display rate, e.g. 120).
@@ -93,6 +94,7 @@ impl Rig {
             heights: Vec::new(),
             colored: Vec::new(),
             rigu: bytemuck::Zeroable::zeroed(),
+            pose: Default::default(),
             parts: Vec::new(),
             ant_sprites: Vec::new(),
             dt: 1.0 / std::env::var("SAND_FPS").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(60.0).clamp(10.0, 480.0),
@@ -172,7 +174,11 @@ impl Rig {
         let cell = self.cfg.cell_px as f32;
         let env = Env { heights: &self.heights, colored: &self.colored, cell, w_px: W as f32, h_px: H as f32 };
         let suck = zoo.update(dt, &env, rng);
-        zoo.draw(&mut self.rigu, &mut self.parts, pal);
+        let mut fresh: RigU = bytemuck::Zeroable::zeroed();
+        zoo.draw(&mut fresh, &mut self.parts, pal);
+        if self.pose.step(crate::creatures::PoseClock::fps(&self.cfg), dt, &fresh, &self.rigu) {
+            self.rigu = fresh;
+        }
         self.pending_ops.extend(zoo.ops(cell));
         let n = self.pending_ops.len().min(crate::colony::MAX_OPS);
         let ops: Vec<crate::colony::Op> = self.pending_ops.drain(..n).collect();

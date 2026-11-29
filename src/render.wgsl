@@ -19,6 +19,8 @@ struct U {
     cut: vec4<i32>,
     // Target origin and size in pixels: the full surface, or the colony pane's sub-rect.
     view: vec4<f32>,
+    // Visitors: x = 1 for pixel style, y = its block size in pixels (a whole number of cells).
+    style: vec4<f32>,
 };
 
 struct Win {
@@ -349,8 +351,88 @@ fn sd_heart(q: vec2<f32>) -> f32 {
 }
 
 // Each creature's `fn fs_<name>(p: vec2<f32>) -> vec4<f32>` (src/creatures/<name>.wgsl) is
-// appended after this file, followed by the generated `fs_creature` entry point that
-// switches on rig.on (the creature's id in the registry).
+// appended after this file, followed by the generated `creature_at(p)` that switches on rig.on
+// (the creature's id in the registry).
+
+@fragment
+fn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {
+    if u.style.x < 0.5 {
+        return creature_at(in.px);
+    }
+    return pixel_creature(in.px);
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+fn unpremul(s: vec4<f32>) -> vec3<f32> {
+    return s.rgb / max(s.a, 1e-4);
+}
+
+// Flat shading bands: brightness snapped to steps of 1/5, hue kept, so gradients and rim lights
+// become a few clean tones per colour. Near-blacks (outlines, pupils) stay as they are.
+fn posterize(c: vec3<f32>) -> vec3<f32> {
+    let n = 5.0;
+    let l = luma(c);
+    if l < 0.5 / n {
+        return c;
+    }
+    let q = max(floor(l * n + 0.5), 1.0) / n;
+    return clamp(c * q / l, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Pixel style: the creature sampled once per block (u.style.y px, aligned to the sand grid so
+// its pixels line up with grains). Coverage is the block centre's, thresholded; covered blocks
+// next to an uncovered one are the one-block outline in the creature's dark colour. Four
+// sub-samples per block keep small features: inside, a sub-sample that contrasts strongly with
+// the centre (a pupil, a tooth) wins; outside, one covered away from the body (a whisker, a
+// thin leg) fills the block with its colour.
+fn pixel_creature(p: vec2<f32>) -> vec4<f32> {
+    let b = max(u.style.y, 1.0);
+    let cell = floor(p / b);
+    let c = (cell + 0.5) * b;
+    let s = creature_at(c);
+    // Neighbour centres: left, right, up, down.
+    let nl = creature_at(c - vec2<f32>(b, 0.0)).a >= 0.5;
+    let nr = creature_at(c + vec2<f32>(b, 0.0)).a >= 0.5;
+    let nu = creature_at(c - vec2<f32>(0.0, b)).a >= 0.5;
+    let nd = creature_at(c + vec2<f32>(0.0, b)).a >= 0.5;
+    let covered = s.a >= 0.5;
+    let lc = luma(unpremul(s));
+    var best = unpremul(s);
+    var contrast = 0.38;
+    var thin = false;
+    let h = 0.27 * b;
+    for (var k = 0u; k < 4u; k++) {
+        let right = (k & 1u) == 1u;
+        let down = k >= 2u;
+        let t = creature_at(c + vec2<f32>(select(-h, h, right), select(-h, h, down)));
+        if t.a < 0.5 {
+            continue;
+        }
+        if covered {
+            let tc = unpremul(t);
+            let dl = abs(luma(tc) - lc);
+            if dl > contrast {
+                contrast = dl;
+                best = tc;
+            }
+        } else if !thin && !(select(nl, nr, right) || select(nu, nd, down)) {
+            thin = true;
+            best = unpremul(t);
+        }
+    }
+    if !covered {
+        return select(vec4<f32>(0.0), vec4<f32>(posterize(best), 1.0), thin);
+    }
+    if !(nl && nr && nu && nd) {
+        // The dark colour, at most as bright as a deep shadow so every outline reads.
+        let d = select(unpremul(s) * 0.3, rig.dark_col.rgb, luma(rig.dark_col.rgb) < 0.4);
+        return vec4<f32>(d * min(1.0, 0.1 / max(luma(d), 1e-3)), 1.0);
+    }
+    return vec4<f32>(posterize(best), 1.0);
+}
 
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
@@ -359,6 +441,8 @@ struct ParticleOut {
     // 1 = an emote heart (grain value below 0x100: its alpha), else a grain.
     @location(2) @interpolate(flat) heart: u32,
     @location(3) alpha: f32,
+    // Half-size of the quad in pixels.
+    @location(4) half: f32,
 };
 
 @vertex
@@ -370,8 +454,14 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     let pt = parts[n];
     let c = corners[i];
     var o: ParticleOut;
-    o.pos = to_ndc(vec2<f32>(pt.x, pt.y) + c * pt.size);
+    // Pixel style: centred on a block, spanning whole blocks.
+    let b = max(u.style.y, 1.0);
+    let px = u.style.x > 0.5;
+    let centre = select(vec2<f32>(pt.x, pt.y), (floor(vec2<f32>(pt.x, pt.y) / b) + 0.5) * b, px);
+    let half = select(pt.size, (max(round(pt.size / b - 0.5), 0.0) + 0.5) * b, px);
+    o.pos = to_ndc(centre + c * half);
     o.uv = c;
+    o.half = half;
     if pt.v < 0x100u {
         o.heart = 1u;
         o.col = u.accent.rgb;
@@ -389,6 +479,18 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
     // uv spans -1..1 over the quad; a heart fills it (y up). Derivatives before branching.
     let d = sd_heart(vec2<f32>(in.uv.x * 0.62, 0.55 - in.uv.y * 0.62)) / 0.62;
     let aa = max(fwidth(d), 1e-3);
+    if u.style.x > 0.5 {
+        // Pixel style: one flat sample per block, hard edges.
+        let b = max(u.style.y, 1.0);
+        let q = (floor(in.uv * in.half / b) + 0.5) * b / in.half;
+        if in.heart == 1u {
+            let dq = sd_heart(vec2<f32>(q.x * 0.62, 0.55 - q.y * 0.62));
+            let a = select(0.0, in.alpha, dq < 0.0 || in.half <= b);
+            return vec4<f32>(in.col * a, a);
+        }
+        let a = select(0.0, u.opacity, length(q) < 1.0);
+        return vec4<f32>(in.col * a, a);
+    }
     if in.heart == 1u {
         let a = clamp(0.5 - d / aa, 0.0, 1.0) * in.alpha;
         let c = mix(in.col, vec3<f32>(1.0), 0.3 * (1.0 - smoothstep(-0.4, 0.0, d)));

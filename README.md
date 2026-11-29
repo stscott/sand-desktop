@@ -245,6 +245,7 @@ sand-desktop ctl feed [AMOUNT|all]     # call the elephant to eat AMOUNT grains 
 sand-desktop ctl visit NAME            # summon a visitor (pug, elephant, sandworm, ...)
 sand-desktop ctl pug                   # same as visit pug
 sand-desktop ctl pet                   # pet the visitor on screen (same as a click on it)
+sand-desktop ctl visitors smooth|pixel|toggle  # draw visitors smooth or as pixel art (kept across restarts)
 sand-desktop ctl ants on|off|spawn     # enable/pause the ants (kept across restarts); spawn founds a colony now or adds 3 ants
 sand-desktop ctl ants grow N           # add N ants to the colony now (and wake it)
 sand-desktop ctl status                # grid, state (active/idle/hidden), grains, steps, elephant, ants
@@ -320,6 +321,9 @@ o.bind("SUPER + ALT + D", "Toggle sand drawing", "sand-desktop ctl draw toggle")
 | `pug_appetite` | 5000 | grains a pug eats per visit |
 | `<name>_visits_per_hour` | per visitor | surprise visits per hour (defaults: cat, beetle, ostrich 6; camel 4; anteater 3; sandworm, rake 2; pug, elephant 0) |
 | `<name>_scale` | 1.0 | size of each visitor (e.g. `camel_scale`) |
+| `visitor_style` | "smooth" | `"pixel"` draws every visitor as pixel art on the sand grid: flat shading bands, hard edges, a one-block dark outline; `ctl visitors` switches it live |
+| `visitor_pixel` | 2 | pixel style block size, in sand cells |
+| `visitor_fps` | 0 | pixel style: step visitor poses at this rate for a sprite feel (e.g. 12; 0 = every frame); the sand keeps running smoothly |
 | `game_process_patterns` | [] | extra process names that count as games (quiet rule) |
 | `gpu_busy_pct` | 40 | a GPU above this for two samples 1 s apart means quiet |
 | `gpu_busy_mem_mb` | 2000 | another compute process using this much VRAM means quiet |
@@ -354,6 +358,7 @@ sand-desktop validate                  # offscreen checks (about 2 minutes)
 sand-desktop validate --live           # plus checks on the real desktop (about 2 more minutes)
 sand-desktop validate --vision         # plus a local vision model's opinion on some frames
 sand-desktop validate --only cat       # just the checks whose name contains "cat"
+sand-desktop validate --style pixel    # draw the visitors in pixel style (default smooth)
 ```
 
 - **Offscreen** (the real shaders on a fake desktop, with built-in defaults rather than your

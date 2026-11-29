@@ -1,6 +1,32 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// How visitors are drawn (`visitor_style`, `ctl visitors`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VisitorStyle {
+    #[default]
+    Smooth,
+    Pixel,
+}
+
+impl VisitorStyle {
+    pub fn name(self) -> &'static str {
+        match self {
+            VisitorStyle::Smooth => "smooth",
+            VisitorStyle::Pixel => "pixel",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "smooth" => Some(VisitorStyle::Smooth),
+            "pixel" => Some(VisitorStyle::Pixel),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -62,6 +88,12 @@ pub struct Config {
     pub ant_scale: f32,
     /// The elephant pulls only grains within this many px of its trunk opening.
     pub trunk_reach_px: f32,
+    /// How visitors are drawn: smooth shapes, or pixel art on the sand grid.
+    pub visitor_style: VisitorStyle,
+    /// Pixel style: block size in sand cells.
+    pub visitor_pixel: u32,
+    /// Pixel style: visitor poses step at this rate for a sprite feel (0 = every frame).
+    pub visitor_fps: f32,
     // Visitor creatures read their own keys (`<name>_scale`, `<name>_visits_per_hour`, ...)
     // from the raw table via `Config::num`.
     /// Extra process names (substrings of the command name or argv[0]) that count as games.
@@ -108,6 +140,9 @@ impl Default for Config {
             ants_sleep_secs: 240.0,
             ant_scale: 1.0,
             trunk_reach_px: 36.0,
+            visitor_style: VisitorStyle::Smooth,
+            visitor_pixel: 2,
+            visitor_fps: 0.0,
             game_process_patterns: Vec::new(),
             gpu_busy_pct: 40,
             gpu_busy_mem_mb: 2000,
@@ -155,6 +190,8 @@ impl Config {
         cfg.ants_sleep_secs = cfg.ants_sleep_secs.max(0.0);
         cfg.ant_scale = cfg.ant_scale.clamp(0.4, 3.0);
         cfg.trunk_reach_px = cfg.trunk_reach_px.clamp(10.0, 200.0);
+        cfg.visitor_pixel = cfg.visitor_pixel.clamp(1, 16);
+        cfg.visitor_fps = cfg.visitor_fps.clamp(0.0, 60.0);
         cfg.gpu_busy_pct = cfg.gpu_busy_pct.clamp(5, 100);
         cfg
     }

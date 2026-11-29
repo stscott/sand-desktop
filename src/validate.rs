@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, Palette};
+use crate::config::{Config, Palette, VisitorStyle};
 use crate::creatures::{Env, REGISTRY, Zoo};
 use crate::debug::{self, H, Rig, W};
 use crate::grid::{Grid, OCC, Rng};
@@ -303,9 +303,13 @@ impl Ctx {
     }
 }
 
+/// The visitor style every rig uses (`--style`).
+static STYLE: std::sync::OnceLock<VisitorStyle> = std::sync::OnceLock::new();
+
 /// Defaults (not the user's config file), so results don't depend on local tweaks.
 fn rig(seed: u64) -> (Rig, Rng) {
-    let cfg = Config::default();
+    let mut cfg = Config::default();
+    cfg.visitor_style = *STYLE.get().unwrap_or(&VisitorStyle::Smooth);
     let c = cfg.cell_px as i32;
     let mut rng = Rng::new(seed);
     let grid = Grid::initial(W as i32 / c, H as i32 / c, cfg.density, cfg.wind, &mut rng);
@@ -1030,8 +1034,17 @@ pub fn main(args: &[String]) -> i32 {
             "--vision" => vision = true,
             "--out" => out = it.next().map(PathBuf::from).unwrap_or(out),
             "--only" => only = it.next().cloned(),
+            "--style" => match it.next().and_then(|s| VisitorStyle::parse(s)) {
+                Some(v) => {
+                    let _ = STYLE.set(v);
+                }
+                None => {
+                    eprintln!("validate: --style smooth|pixel");
+                    return 2;
+                }
+            },
             _ => {
-                eprintln!("usage: sand-desktop validate [--live] [--vision] [--only SUBSTRING] [--out DIR]");
+                eprintln!("usage: sand-desktop validate [--live] [--vision] [--only SUBSTRING] [--style smooth|pixel] [--out DIR]");
                 return 2;
             }
         }

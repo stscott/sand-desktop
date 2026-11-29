@@ -47,9 +47,9 @@ use quiet::QuietChecker;
 
 use bus::{Bus, BusRx, Msg};
 use capture::{CaptureHandler, Capturer, Image, Pending, Purpose};
-use config::{Config, Palette};
+use config::{Config, Palette, VisitorStyle};
 use gpu::{CreatureFrame, Gpu, Sim, StepParams};
-use creatures::{Env, Particle, Rig, Zoo};
+use creatures::{Env, Particle, PoseClock, Rig, Zoo};
 use colony::{AntSprite, Colony, MAX_OPS, Op, View};
 use grid::{Grid, Rng};
 use hypr::MonState;
@@ -120,6 +120,8 @@ struct Out {
     heights: Vec<u32>,
     colored: Vec<u32>,
     rig: Rig,
+    /// Holds the shown pose between `visitor_fps` steps (pixel style).
+    pose: PoseClock,
     parts: Vec<Particle>,
     /// Ant colony and its tick plumbing.
     colony: Option<Colony>,
@@ -532,7 +534,11 @@ impl App {
             o.running = true;
         }
         if had_creature {
-            o.zoo.draw(&mut o.rig, &mut o.parts, &self.pal);
+            let mut fresh: Rig = bytemuck::Zeroable::zeroed();
+            o.zoo.draw(&mut fresh, &mut o.parts, &self.pal);
+            if o.pose.step(PoseClock::fps(&self.cfg), dt, &fresh, &o.rig) {
+                o.rig = fresh;
+            }
             o.dirty = true;
         }
         let mut steps = 0;
@@ -1024,6 +1030,23 @@ impl App {
                 // Windows become glass again, or stop being glass.
                 self.refresh_hypr();
                 format!("layer {}\n", if self.cfg.behind_windows { "behind" } else { "front" })
+            }
+            ["visitors", style] => {
+                self.cfg.visitor_style = match *style {
+                    "toggle" if self.cfg.visitor_style == VisitorStyle::Pixel => VisitorStyle::Smooth,
+                    "toggle" => VisitorStyle::Pixel,
+                    s => match VisitorStyle::parse(s) {
+                        Some(v) => v,
+                        None => return "error: visitors smooth|pixel|toggle\n".into(),
+                    },
+                };
+                // The style survives a restart.
+                persist::save_visitor_style(self.cfg.visitor_style);
+                for i in 0..self.outs.len() {
+                    self.update_render_params(i);
+                    self.wake(i);
+                }
+                format!("visitors {}\n", self.cfg.visitor_style.name())
             }
             ["carve", x1, y1, x2, y2] => {
                 let p: Vec<f32> = [x1, y1, x2, y2].iter().filter_map(|s| s.parse().ok()).collect();
@@ -1739,6 +1762,7 @@ impl OutputHandler for App {
             heights: Vec::new(),
             colored: Vec::new(),
             rig: bytemuck::Zeroable::zeroed(),
+            pose: PoseClock::default(),
             parts: Vec::new(),
             colony: None,
             ant_view: Vec::new(),
@@ -1976,6 +2000,10 @@ fn run() -> i32 {
     }
     // `ctl ants on|off` (kept in the state dir) wins over the config.
     app.ants_on = persist::load_ants_on().unwrap_or(app.cfg.ants);
+    // `ctl visitors smooth|pixel` likewise.
+    if let Some(s) = persist::load_visitor_style() {
+        app.cfg.visitor_style = s;
+    }
     for s in creatures::REGISTRY {
         app.schedule_visit(s.name);
     }
