@@ -333,11 +333,12 @@ pub enum SandStyle {
     Term,
     Mono,
     Ascii,
+    Crt,
 }
 
 impl SandStyle {
     /// Every style, in `ctl sand toggle` order.
-    pub const ALL: [SandStyle; 5] = [SandStyle::Normal, SandStyle::Pixel, SandStyle::Term, SandStyle::Mono, SandStyle::Ascii];
+    pub const ALL: [SandStyle; 6] = [SandStyle::Normal, SandStyle::Pixel, SandStyle::Term, SandStyle::Mono, SandStyle::Ascii, SandStyle::Crt];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -346,6 +347,7 @@ impl SandStyle {
             SandStyle::Term => "term",
             SandStyle::Mono => "mono",
             SandStyle::Ascii => "ascii",
+            SandStyle::Crt => "crt",
         }
     }
 

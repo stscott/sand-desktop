@@ -352,6 +352,7 @@ stops being redrawn, and switching back to `normal` gives exactly the normal loo
 | `term` | the theme's 16 terminal colours: every cell snapped to the nearest one (bright twin where lit, normal twin in shade); terminal black is skipped | snapped to the nearest terminal colour (similar colours merge) |
 | `mono` | 1-bit: the theme foreground on the background, a solid surface line and ordered-dither shading | flattened to the two colours (brightness only) |
 | `ascii` | text: character cells (2 by 4 blocks) of `. : ~ ^ #` by brightness, `^ _ ~` along the surface, in the grain colours on dimmed cells; loose grains are small dots | keep their colours, one per character cell |
+| `crt` | an old LCD: four shades of the theme accent in block dots, a thin dot grid and scanlines | flattened to the accent shades (brightness only) |
 
 ## Running
 

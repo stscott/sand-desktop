@@ -28,6 +28,8 @@ const STYLES: &[(SandStyle, &str)] = &[
     (SandStyle::Mono, include_str!("sand/mono.wgsl")),
 
     (SandStyle::Ascii, include_str!("sand/ascii.wgsl")),
+
+    (SandStyle::Crt, include_str!("sand/crt.wgsl")),
 ];
 
 /// The sand fragment entry point for an addendum from `shader_addendum`.
@@ -42,4 +44,4 @@ pub fn keeps_colours(style: SandStyle) -> bool {
 }
 
 /// Styles that draw every grain from a few fixed colours.
-const LIMITED: &[SandStyle] = &[SandStyle::Mono];
+const LIMITED: &[SandStyle] = &[SandStyle::Mono, SandStyle::Crt];
