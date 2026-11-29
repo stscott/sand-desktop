@@ -109,6 +109,7 @@ pub fn shader_source(base: &str, style: crate::config::VisitorStyle) -> String {
         V::Ascii => "ascii_creature(in.px)",
         V::Mono => "mono_creature(in.px, pixel_creature(in.px))",
         V::Term => "term_creature(pixel_creature(in.px))",
+        V::Cutout => "cutout_creature(in.px)",
     };
     s += &format!("\n@fragment\nfn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {{\n    return {body};\n}}\n");
     let mut dispatch = String::from("fn creature_at(p: vec2<f32>) -> vec4<f32> {\n    switch rig.on {\n");
@@ -853,8 +854,14 @@ impl PoseClock {
         true
     }
 
-    /// The pose rate for `cfg` (0 = every frame; smooth style never steps).
+    /// The pose rate for `cfg` (0 = every frame; smooth style never steps; cutout steps at a
+    /// stop-motion 10 fps unless `visitor_fps` is set).
     pub fn fps(cfg: &Config) -> f32 {
-        if cfg.visitor_style != crate::config::VisitorStyle::Smooth { cfg.visitor_fps } else { 0.0 }
+        use crate::config::VisitorStyle as V;
+        match cfg.visitor_style {
+            V::Smooth => 0.0,
+            V::Cutout if cfg.visitor_fps <= 0.0 => 10.0,
+            _ => cfg.visitor_fps,
+        }
     }
 }

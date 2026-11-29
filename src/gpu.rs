@@ -626,7 +626,8 @@ impl Sim {
         gpu.visitor_style.set(cfg.visitor_style);
         let block = cell_phys * cfg.visitor_pixel as f32;
         let mut style = [0.0; 12 + 64];
-        style[1] = block;
+        // Cutout is drawn at full resolution: creatures' simplified drawing on a 1 px grid.
+        style[1] = if cfg.visitor_style == crate::config::VisitorStyle::Cutout { 1.0 } else { block };
         style[2] = 3.0 * block;
         style[4..8].copy_from_slice(&pal.foreground);
         style[8..12].copy_from_slice(&pal.background);

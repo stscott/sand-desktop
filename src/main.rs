@@ -1036,7 +1036,7 @@ impl App {
                     "toggle" => self.cfg.visitor_style.next(),
                     s => match VisitorStyle::parse(s) {
                         Some(v) => v,
-                        None => return "error: visitors smooth|pixel|ascii|mono|term|toggle\n".into(),
+                        None => return "error: visitors smooth|pixel|ascii|mono|term|cutout|toggle\n".into(),
                     },
                 };
                 // The style survives a restart.

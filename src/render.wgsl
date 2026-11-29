@@ -359,7 +359,7 @@ fn sd_heart(q: vec2<f32>) -> f32 {
 // Each creature's `fn fs_<name>(p: vec2<f32>) -> vec4<f32>` (src/creatures/<name>.wgsl) is
 // appended after this file, followed by the generated `creature_at(p)` that switches on rig.on
 // (the creature's id in the registry), and `fs_creature`, which calls the path for `STYLE`
-// (0 smooth, 1 pixel, 2 ascii, 3 mono, 4 term; prepended to this file): every `creature_at` call
+// (0 smooth, 1 pixel, 2 ascii, 3 mono, 4 term, 5 cutout; prepended to this file): every `creature_at` call
 // inlines all the creatures, so each style's shader holds only its own.
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -382,12 +382,41 @@ fn posterize(c: vec3<f32>) -> vec3<f32> {
     return clamp(c * q / l, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// For creature shaders: whether visitors draw in pixel style (or ascii and mono, which build on
-// the same simplified drawing), and its block size in pixels. Creatures use them to simplify
-// for the coarse grid: features sized and snapped to whole blocks, fine textures replaced by
-// flat tone, no drawn rims of their own.
+// For creature shaders: whether visitors draw in pixel style (or ascii, mono, term and cutout,
+// which build on the same simplified drawing), and its block size in pixels. Creatures use them
+// to simplify for the coarse grid: features sized and snapped to whole blocks, fine textures
+// replaced by flat tone, no drawn rims of their own. Cutout's grid is 1 px: the simplified
+// drawing at full resolution.
 fn pixel_style() -> bool {
     return STYLE != 0u;
+}
+
+// For creature shaders: whether visitors draw as paper cutouts (`px_eye` then draws a cutout eye).
+fn cutout_style() -> bool {
+    return STYLE == 5u;
+}
+
+// A cutout-style eye for the eye `px_eye` would draw at `c` with radius `r`: a big upright
+// white oval with a small black dot pupil toward `look`, `lid` covering it from the top in
+// `lid_col` (shut: a lid-coloured slit). Hard edges, alpha 0 outside.
+fn cutout_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, lid: f32, lid_col: vec3<f32>) -> vec4<f32> {
+    let rr = max(r, 2.0) * vec2<f32>(1.25, 1.5);
+    let q = (p - c) / rr;
+    if dot(q, q) > 1.0 {
+        return vec4<f32>(0.0);
+    }
+    if lid > 0.85 {
+        return select(vec4<f32>(0.0), vec4<f32>(lid_col, 1.0), abs(q.y - 0.1) < max(0.18, 1.2 / rr.y));
+    }
+    if q.y < 2.0 * lid - 1.0 {
+        return vec4<f32>(lid_col, 1.0);
+    }
+    let pc = clamp(look, vec2<f32>(-1.0), vec2<f32>(1.0)) * vec2<f32>(0.45, 0.4);
+    let pr = max(0.3, 1.3 / rr.x);
+    if length((q - pc) * rr / rr.x) < pr {
+        return vec4<f32>(0.02, 0.02, 0.02, 1.0);
+    }
+    return vec4<f32>(0.97, 0.96, 0.92, 1.0);
 }
 
 fn px_block() -> f32 {
@@ -407,6 +436,9 @@ fn px_snap(p: vec2<f32>) -> vec2<f32> {
 // A dark `white` with a light `pupil` is a beady eye: the pupil is a single glint block.
 // Alpha 0 outside.
 fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>, pupil: vec3<f32>, lid: f32, lid_col: vec3<f32>) -> vec4<f32> {
+    if cutout_style() {
+        return cutout_eye(p, c, r, look, lid, lid_col);
+    }
     let b = px_block();
     let n = max(2.0, round(2.0 * r / b));
     let k = floor(p / b) - round(c / b - 0.5 * n);
@@ -717,6 +749,68 @@ fn term_creature(s: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(term_snap(s.rgb), 1.0);
 }
 
+// Smooth value noise, 0..1, one lattice cell per unit.
+fn vnoise(p: vec2<f32>) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let s = f * f * (3.0 - 2.0 * f);
+    var v: array<f32, 4>;
+    for (var k = 0; k < 4; k++) {
+        let q = bitcast<vec2<u32>>(i + vec2<i32>(k & 1, k >> 1));
+        v[k] = f32(hash(q.x * 0x9e3779b1u ^ hash(q.y)) & 0xffffu) / 65535.0;
+    }
+    return mix(mix(v[0], v[1], s.x), mix(v[2], v[3], s.x), s.y);
+}
+
+// Cutout paper colour: slightly desaturated and posterized to four tones, so a part reads as one
+// flat piece of coloured paper (two where its own drawing has a lighter patch). Near-blacks
+// (pupils, mouths) stay black.
+fn paper_tone(c: vec3<f32>) -> vec3<f32> {
+    let l = luma(c);
+    if l < 0.07 {
+        return vec3<f32>(0.03);
+    }
+    let q = clamp((floor(l * 4.0) + 0.6) / 4.0, 0.12, 0.92);
+    return clamp(mix(vec3<f32>(l), c, 0.78) * q / l, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Cutout style: the creature's simplified drawing at full resolution as stacked construction
+// paper. Every sample is taken through a small low-frequency wobble fixed to the creature (its
+// body anchor), so edges look scissor-cut but don't boil. Flat paper tones with a faint fibre
+// grain, a hairline darker edge, a thin darker lip where a different colour lies up-left (the
+// piece above casting onto the one below), and a small soft drop shadow down-right.
+fn cutout_creature(p: vec2<f32>) -> vec4<f32> {
+    let a = select(rig.body.xy, rig.bbox.xy, all(rig.body.xy == vec2<f32>(0.0)));
+    let lp = p - a;
+    let w = (vec2<f32>(vnoise(lp / 7.0), vnoise(lp / 7.0 + 31.7)) - 0.5) * 2.0;
+    // 0: here; 1, 2: the drop shadow's near and far reach; 3: the lip sample up-left. One call
+    // site in a loop the driver can't unroll (u.style.w is 0).
+    let offs = array<vec2<f32>, 4>(vec2<f32>(0.0), vec2<f32>(-3.0, -4.0), vec2<f32>(-5.0, -7.0), vec2<f32>(-2.0, -2.0));
+    var smp: array<vec4<f32>, 4>;
+    for (var k = 0u; k < 4u + u32(u.style.w); k++) {
+        smp[k] = creature_at(p + w + offs[k]);
+    }
+    let m = smp[0].a;
+    let edge = m < 0.92 || fwidth(m) > 0.3;
+    if m < 0.5 {
+        let sh = 0.16 * (step(0.5, smp[1].a) + step(0.5, smp[2].a));
+        return vec4<f32>(0.0, 0.0, 0.0, sh);
+    }
+    var col = paper_tone(unpremul(smp[0]));
+    if smp[3].a >= 0.5 && distance(paper_tone(unpremul(smp[3])), col) > 0.1 {
+        col *= 0.8;
+    }
+    if edge {
+        col *= 0.75;
+    }
+    // Fibres: long streaks at a slant plus a fine speckle, both fixed to the creature.
+    let r = vec2<f32>(lp.x * 0.8 + lp.y * 0.6, lp.y * 0.8 - lp.x * 0.6);
+    let fibre = vnoise(r * vec2<f32>(0.08, 0.7)) - 0.5;
+    let speck = vnoise(lp * 0.9) - 0.5;
+    col *= 1.0 + 0.07 * fibre + 0.05 * speck;
+    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -751,8 +845,10 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
         centre = (floor(p0 / cs) + 0.5) * cs;
         halfv = 0.5 * cs;
     }
-    o.pos = to_ndc(centre + c * halfv);
-    o.uv = c;
+    // Cutout: room down-right for the paper bit's shadow (uv still -1..1 over the bit).
+    let grow = select(1.0, 1.5, m == 5u);
+    o.pos = to_ndc(centre + c * halfv * grow);
+    o.uv = c * grow;
     o.half = halfv.x;
     if pt.v < 0x100u {
         o.heart = 1u;
@@ -766,6 +862,9 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     }
     if m == 4u {
         o.col = term_snap(o.col);
+    }
+    if m == 5u {
+        o.col = paper_tone(o.col);
     }
     return o;
 }
@@ -782,6 +881,16 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
         let gl = select(select(1u, 6u, in.heart == 2u), 15u, in.heart == 1u);
         let a = select(0.0, select(u.opacity, in.alpha, in.heart == 1u), glyph_on(gl, (in.uv * 0.5 + 0.5) * cs, cs.x / 6.0));
         return vec4<f32>(in.col * a, a);
+    }
+    if m == 5u {
+        // Cutout: a flat paper bit with a hard edge over a small shadow down-right.
+        let sh = vec2<f32>(0.3, -0.35);
+        let a = select(u.opacity, in.alpha, in.heart == 1u);
+        if paper_bit(in.uv, in.heart == 1u) {
+            return vec4<f32>(in.col * a, a);
+        }
+        let s = select(0.0, 0.3 * a, paper_bit(in.uv - sh, in.heart == 1u));
+        return vec4<f32>(0.0, 0.0, 0.0, s);
     }
     if m == 1u || m == 3u || m == 4u {
         // Pixel, mono and term style: one flat sample per block, hard edges.
@@ -802,6 +911,15 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
     }
     let a = (1.0 - smoothstep(0.55, 1.0, length(in.uv))) * u.opacity;
     return vec4<f32>(in.col * a, a);
+}
+
+// Cutout particle shapes (uv -1..1, y up): a heart, or a grain as a snipped eight-sided bit.
+fn paper_bit(q: vec2<f32>, heart: bool) -> bool {
+    if heart {
+        return sd_heart(vec2<f32>(q.x * 0.62, 0.55 - q.y * 0.62)) < 0.0;
+    }
+    let a = abs(q);
+    return max(max(a.x, a.y), 0.75 * (a.x + a.y)) < 0.9;
 }
 
 // ---------------------------------------------------------------------------------------
