@@ -108,3 +108,54 @@ fn sand_flat_colour(v: u32) -> vec3<f32> {
     }
     return col;
 }
+
+// Smooth value noise in 0..1 (fixed, never animated), one bump per unit of `p`.
+fn sand_noise(p: vec2<f32>) -> f32 {
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let w = f * f * (3.0 - 2.0 * f);
+    let h = sand_hash4(i);
+    return mix(mix(h.x, h.y, w.x), mix(h.z, h.w, w.x), w.y);
+}
+
+fn sand_hash4(i: vec2<i32>) -> vec4<f32> {
+    let a = vec2<u32>(i);
+    let k = vec4<u32>(
+        hash(a.x * 7919u + a.y * 104729u),
+        hash((a.x + 1u) * 7919u + a.y * 104729u),
+        hash(a.x * 7919u + (a.y + 1u) * 104729u),
+        hash((a.x + 1u) * 7919u + (a.y + 1u) * 104729u),
+    );
+    return vec4<f32>(k & vec4<u32>(255u)) / 255.0;
+}
+
+// The soft body coverage `fs` draws at this pixel (blurred surface, plus a dot per grain).
+fn sand_cover(c: SandPx, s: vec4<f32>) -> f32 {
+    let body = smoothstep(0.30, 0.50, s.r);
+    let bead = select(0.0, 1.0 - smoothstep(0.40, 0.62, length(c.f - vec2<f32>(0.5))), cellv(c.cell.x, c.cell.y) != 0u);
+    return max(body, bead);
+}
+
+// The grain shown at a cell: its own, else a neighbour's (fringe of the soft surface), or 0.
+fn sand_near(c: SandPx) -> u32 {
+    var v = cellv(c.cell.x, c.cell.y);
+    if v == 0u {
+        let o = vec2<i32>(select(-1, 1, c.f.x > 0.5), select(-1, 1, c.f.y > 0.5));
+        v = max(max(cellv(c.cell.x, c.cell.y + o.y), cellv(c.cell.x + o.x, c.cell.y)), cellv(c.cell.x + o.x, c.cell.y + o.y));
+    }
+    return v;
+}
+
+// The normal look's brightness factor at a cell: light from the top-left, darker when buried.
+fn sand_tone(mid: vec2<f32>) -> f32 {
+    return (0.62 + 0.55 * sand_light(mid).x) * (1.0 - 0.32 * sand_shade(mid).g);
+}
+
+// A grain's colour with theme sand evened out to one tone (own-coloured grains keep theirs),
+// for styles that shade by brightness and would otherwise turn grain jitter into noise.
+fn sand_flat(v: u32) -> vec3<f32> {
+    if (v & 0x40000000u) == 0u {
+        return sand_colour(v);
+    }
+    return mix(u.orange.rgb, u.yellow.rgb, 0.4) * select(1.0, 0.8, v >= 0x80000000u);
+}
