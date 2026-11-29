@@ -1,7 +1,7 @@
 // The elephant's drawing (appended to render.wgsl; called by the generated fs_creature
 // dispatch). Rig fields as named: body, head, cheek, ear, misc = (ear angle, facing, blink,
-// outline), eye, tusk, legs, leg_r (hip, foot radius, tail joint 1), tail (base, tip; joint 2
-// in _p1, _p2 as f32 bits), trunk joints, mouth, colours.
+// outline), eye (w = 1: stilt legs, the dali style), tusk, legs, leg_r (hip, foot radius, tail
+// joint 1), tail (base, tip; joint 2 in _p1, _p2 as f32 bits), trunk joints, mouth, colours.
 // The flank skin of hind leg `i`: a fold from the belly line ahead of the thigh down to the
 // front of the knee, so the belly meets the leg without a gap.
 fn el_fold(p: vec2<f32>, i: u32, r_hip: f32) -> f32 {
@@ -11,10 +11,34 @@ fn el_fold(p: vec2<f32>, i: u32, r_hip: f32) -> f32 {
     return sd_cone(p, belly, knee + vec2<f32>(facing * 0.2 * r_hip, 0.0), 0.75 * r_hip, 0.6 * r_hip);
 }
 
+// A stilt leg (rig.eye.w = 1, the dali style): long and spindly like an insect's or a
+// stork's. Hip to knee (a thigh tapering out of the body), knee to the lowest joint (front:
+// the wrist, rig.trunk[0..3].w; hind: the hock, rig.trunk[4..7].w), then down to a small
+// rounded foot, with knobbly joints along the way.
+fn el_stilt(p: vec2<f32>, i: u32) -> f32 {
+    let s = rig.head.z / 80.0;
+    let hip = rig.legs[i].xy;
+    let foot = rig.legs[i].zw;
+    let knee = leg_knee(i);
+    let k = select(select(6u, 4u, i == 0u), select(2u, 0u, i == 1u), i % 2u == 1u);
+    let low = vec2<f32>(rig.trunk[k].w, rig.trunk[k + 1u].w);
+    var d = sd_cone(p, hip, knee, 20.0 * s, 6.0 * s);
+    d = min(d, sd_cone(p, knee, low, 5.0 * s, 4.2 * s));
+    d = min(d, sd_cone(p, low, foot + vec2<f32>(0.0, -6.0 * s), 4.2 * s, 3.4 * s));
+    d = min(d, sd_circle(p, knee, 9.0 * s));
+    d = min(d, sd_circle(p, low, 7.5 * s));
+    d = min(d, sd_circle(p, mix(knee, low, 0.5), 5.5 * s));
+    d = min(d, sd_circle(p, mix(low, foot, 0.45), 5.0 * s));
+    return smin(d, sd_ellipse(p, foot + vec2<f32>(0.0, -4.0 * s), vec2<f32>(11.0 * s, 7.0 * s)), 3.0 * s);
+}
+
 // An elephant leg. Hind: hip, knee, foot. Front: hip (high in the shoulder), elbow, wrist
 // (rig.trunk[0..1].w for leg 1, [2..3].w for leg 3), foot. Thick columns that barely taper;
 // the foot pad is a little wider than the wrist.
 fn el_leg(p: vec2<f32>, i: u32, r_hip: f32, r_foot: f32) -> f32 {
+    if rig.eye.w > 0.5 {
+        return el_stilt(p, i);
+    }
     if i % 2u == 0u {
         // Hind: a broad thigh with the flank skin running down to the knee.
         return smin(sd_leg(p, i, r_hip * 1.35, r_foot), el_fold(p, i, r_hip), 0.5 * r_hip);
@@ -108,7 +132,7 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
             c *= 1.0 - 0.10 * smoothstep(-2.0 * s, 0.0, dl3);
         }
         let dthigh = sd_leg(p, 2u, lr.x * 1.35, lr.y);
-        if dthigh < 0.0 {
+        if dthigh < 0.0 && rig.eye.w < 0.5 {
             c *= 1.0 - 0.10 * smoothstep(-2.0 * s, 0.0, dthigh) * smoothstep(-2.0 * s, 8.0 * s, el_fold(p, 2u, lr.x));
         }
         // Rosy cheek.
@@ -120,8 +144,8 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
         col = over(col, c, cov(d));
     }
 
-    // Toenails on the near feet.
-    for (var i = 2; i < 4; i++) {
+    // Toenails on the near feet (stilt feet have none).
+    for (var i = select(2, 4, rig.eye.w > 0.5); i < 4; i++) {
         let foot = rig.legs[i].zw;
         for (var n = 0; n < 3; n++) {
             let nc = foot + vec2<f32>((f32(n) - 0.6) * 0.42 * lr.y * facing, 0.62 * lr.y);

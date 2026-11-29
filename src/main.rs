@@ -1037,12 +1037,13 @@ impl App {
                     "toggle" => self.cfg.visitor_style.next(),
                     s => match VisitorStyle::parse(s) {
                         Some(v) => v,
-                        None => return "error: visitors smooth|pixel|ascii|mono|term|cutout|comic|crt|blueprint|woodcut|clay|sand|constellation|deco|monet|vangogh|toggle\n".into(),
+                        None => return "error: visitors smooth|pixel|ascii|mono|term|cutout|comic|crt|blueprint|woodcut|clay|sand|constellation|deco|monet|vangogh|dali|toggle\n".into(),
                     },
                 };
                 // The style survives a restart.
                 persist::save_visitor_style(self.cfg.visitor_style);
                 for i in 0..self.outs.len() {
+                    self.outs[i].zoo.set_style(self.cfg.visitor_style);
                     self.update_render_params(i);
                     self.wake(i);
                 }
@@ -2021,6 +2022,9 @@ fn run() -> i32 {
     // `ctl visitors <style>` likewise.
     if let Some(s) = persist::load_visitor_style() {
         app.cfg.visitor_style = s;
+        for o in &mut app.outs {
+            o.zoo.set_style(s);
+        }
     }
     // `ctl sand <style>` likewise.
     if let Some(s) = persist::load_sand_style() {

@@ -240,6 +240,10 @@ struct Rig {
     // Constellation style: stars (xy, magnitude, joined star + 1) and the twinkle clock (x, s).
     stars: array<vec4<f32>, 24>,
     twinkle: vec4<f32>,
+    // Dali and psychedelic styles (src/creatures/stylegeo.rs). Dali: [0] ground line under the
+    // visitor (x, y, slope) and leg zone height; [1] leg stretch, thinning per side, height
+    // above which the underside drips, visit time; [2].x visitor height. Psychedelic: [1].w.
+    geo: array<vec4<f32>, 3>,
 };
 
 struct Particle {
@@ -269,7 +273,8 @@ fn vs_creature(@builtin(vertex_index) i: u32) -> CreatureOut {
         vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0),
     );
     var o: CreatureOut;
-    let p = mix(rig.bbox.xy, rig.bbox.zw, corners[i]);
+    let b = quad_box();
+    let p = mix(b.xy, b.zw, corners[i]);
     o.px = p;
     o.pos = select(vec4<f32>(-2.0, -2.0, 0.0, 1.0), to_ndc(p), rig.on != 0u);
     return o;
@@ -2175,6 +2180,226 @@ fn vangogh_creature(p: vec2<f32>) -> vec4<f32> {
         col = VG_PRUSSIAN;
     }
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
+}
+
+// ---- dali style -------------------------------------------------------------------------
+// Surrealist dreamscape: legs drawn long and thin (the bottom of the visitor stretched and
+// eroded, everything above raised; the elephant has stilt legs of its own), the underside
+// sagging into drips fixed to the body, a long hard shadow thrown across the sand by a low sun
+// from the left, and smooth academic shading: warm ochre light, cool blue shade, crisp edges
+// and no outline (edge colour taken from just inside).
+
+// The quad drawn for the visitor: dali adds room for its long shadow to the right.
+fn quad_box() -> vec4<f32> {
+    var b = rig.bbox;
+    if STYLE == STYLE_DALI {
+        let h = dali_height();
+        b += vec4<f32>(-2.0, 0.0, DALI_SHADOW_LEN * h + 8.0, DALI_SHADOW_DEPTH * h + 8.0);
+    }
+    return b;
+}
+
+fn dali_height() -> f32 {
+    return select(rig.bbox.w - rig.bbox.y, rig.geo[2].x, rig.geo[2].x > 0.0);
+}
+
+// The ground line under the visitor at x.
+fn dali_base(x: f32) -> f32 {
+    return rig.geo[0].y + rig.geo[0].z * (x - rig.geo[0].x);
+}
+
+// A point as drawn back on the rig: the leg zone (geo[0].w above the ground) is shown
+// stretched by geo[1].x, everything above it raised.
+fn dali_unwarp(p: vec2<f32>) -> vec2<f32> {
+    let lz = rig.geo[0].w;
+    let m = rig.geo[1].x;
+    if lz <= 0.0 || m <= 1.0 {
+        return p;
+    }
+    let yb = dali_base(p.x);
+    let h = yb - p.y;
+    var hs = h;
+    if h > 0.0 {
+        hs = select(h - (m - 1.0) * lz, h / m, h < m * lz);
+    }
+    return vec2<f32>(p.x, yb - hs);
+}
+
+fn dali_rand(i: f32) -> f32 {
+    return f32(hash(u32(i32(i) + 65536) * 2654435761u) & 0xffffu) / 65535.0;
+}
+
+// Sample `j` (0-11) of two rings of six: radius 5 px, then 16 px turned half a step.
+fn dali_ring(j: u32) -> vec2<f32> {
+    let a = f32(j % 6u) * 1.0471976 + select(0.0, 0.5235988, j >= 6u);
+    return vec2<f32>(cos(a), sin(a)) * select(5.0, 16.0, j >= 6u);
+}
+
+// How far the underside droops at x: in some columns counted from the body (so they stay put
+// on it), a rounded drip.
+fn dali_drip(x: f32, h: f32) -> f32 {
+    let w = max(0.05 * h, 7.0);
+    let k = (x - rig.body.x) / w;
+    let i = floor(k);
+    if dali_rand(i) < 0.5 {
+        return 0.0;
+    }
+    let len = h * (0.04 + 0.1 * dali_rand(i + 31.0));
+    let wf = 0.25 + 0.2 * dali_rand(i + 7.0);
+    let f = (fract(k) - 0.5) / wf;
+    return len * sqrt(max(1.0 - f * f, 0.0));
+}
+
+// Shadow geometry: sand `d` px under its surface shows the visitor's outline at height
+// d / DALI_SHADOW_DEPTH, thrown DALI_SHADOW_LEN times that height to the right.
+const DALI_SHADOW_DEPTH: f32 = 0.16;
+const DALI_SHADOW_LEN: f32 = 1.5;
+
+fn dali_creature(p: vec2<f32>) -> vec4<f32> {
+    let h = dali_height();
+    let q0 = dali_unwarp(p);
+    let yb = dali_base(p.x);
+    let hq = yb - q0.y;
+    let e = rig.geo[1].y;
+    let in_legs = hq > 0.0 && hq < rig.geo[0].w && e > 0.3;
+    let drip = dali_drip(p.x, h);
+    // Only a thick part's underside drips (not thin limbs or the trunk).
+    let thick = 0.08 * h;
+    let drip_ok = drip > 0.5 && rig.geo[1].z > 0.0 && hq + drip > rig.geo[1].z;
+    let b = rig.bbox;
+    let inside = p.x > b.x - 2.0 && p.x < b.z + 2.0 && p.y > b.y - 2.0 && p.y < b.w + drip + 2.0;
+    var src = vec2<f32>(-1e5);
+    let cx = i32(floor(p.x / u.cell));
+    let cy = i32(floor(p.y / u.cell));
+    if p.x > b.x && cellv(cx, cy) != 0u {
+        let lim = i32(DALI_SHADOW_DEPTH * h / u.cell) + 2;
+        for (var j = 1; j < 128; j++) {
+            if j > lim {
+                break;
+            }
+            if cellv(cx, cy - j) == 0u {
+                let sh = (p.y - f32(cy - j + 1) * u.cell) / DALI_SHADOW_DEPTH;
+                let sx = p.x - DALI_SHADOW_LEN * sh;
+                src = dali_unwarp(vec2<f32>(sx, dali_base(sx) - sh));
+                break;
+            }
+        }
+    }
+    if !inside && src.x < -1e4 {
+        return vec4<f32>(0.0);
+    }
+    let ow = clamp(0.012 * h + 2.0, 2.0, 6.0);
+    var c0 = vec4<f32>(0.0);
+    var amin = 1.0;
+    var g1 = vec2<f32>(0.0);
+    var g2 = vec2<f32>(0.0);
+    var rim = 0.0;
+    var inner = vec4<f32>(0.0);
+    var above = false;
+    var dripc = vec4<f32>(0.0);
+    var shadow = 0.0;
+    // 0: the pixel; 1-2: either side (thinned legs); 3-14: two rings (form and edges);
+    // 15: just inside the edge (its colour, no outline); 16: well above the drip (is the part
+    // thick?); 17-18: up the drip; 19: the shadow's source.
+    for (var k = 0u; k < 20u + u32(u.style.w); k++) {
+        var q = q0;
+        if k == 0u {
+            if !inside {
+                continue;
+            }
+        } else if k <= 2u {
+            if !in_legs || c0.a < 0.02 {
+                continue;
+            }
+            q = q0 + vec2<f32>(select(-e, e, k == 2u), 0.0);
+        } else if k <= 14u {
+            if c0.a < 0.02 {
+                continue;
+            }
+            q = q0 + dali_ring(k - 3u);
+        } else if k == 15u {
+            if c0.a < 0.02 || rim < 0.05 || dot(g1, g1) < 1e-6 {
+                continue;
+            }
+            q = q0 + normalize(g1) * ow;
+        } else if k == 16u {
+            if !inside || !drip_ok || amin * c0.a > 0.5 {
+                continue;
+            }
+            q = q0 - vec2<f32>(0.0, drip + thick);
+        } else if k <= 18u {
+            if !above || dripc.a > 0.5 {
+                continue;
+            }
+            q = q0 - vec2<f32>(0.0, drip * f32(k - 16u) * 0.5);
+        } else {
+            if src.x < -1e4 || amin * c0.a > 0.99 {
+                continue;
+            }
+            q = src;
+        }
+        let s = creature_at(q);
+        if k == 0u {
+            c0 = s;
+        } else if k <= 2u {
+            amin = min(amin, s.a / max(c0.a, 1e-3));
+        } else if k <= 14u {
+            let o = dali_ring(k - 3u);
+            let a = clamp(s.a, 0.0, 1.0);
+            if k < 9u {
+                g1 += o / dot(o, o) * a;
+                rim += (1.0 - a) / 6.0;
+            } else {
+                g2 += o / dot(o, o) * a;
+            }
+        } else if k == 15u {
+            inner = s;
+        } else if k == 16u {
+            above = s.a > 0.5;
+        } else if k <= 18u {
+            if s.a > dripc.a {
+                dripc = s;
+            }
+        } else {
+            shadow = select(0.0, 0.45, s.a > 0.5);
+        }
+    }
+    let a0 = clamp(c0.a * min(amin, 1.0), 0.0, 1.0);
+    var out = vec4<f32>(0.0);
+    // A hard low sun from the left: lit from the left edge across the form, cool shade on the
+    // right, a warm ochre key and a cool blue shadow.
+    let l = normalize(vec3<f32>(-0.9, -0.3, 0.32));
+    let ochre = vec3<f32>(0.86, 0.6, 0.3);
+    let blue = vec3<f32>(0.16, 0.22, 0.42);
+    let xr = clamp((p.x - b.x) / max(b.z - b.x, 1.0), 0.0, 1.0);
+    if a0 > 0.003 {
+        // No outline: the edge band takes the colour from just inside it.
+        var c = unpremul(c0);
+        if inner.a > 0.5 && rim > 0.05 {
+            c = mix(c, unpremul(inner), smoothstep(0.05, 0.3, rim));
+        }
+        let n = normalize(vec3<f32>(-(g1 * 1.5 + g2 * 6.0), 1.0));
+        let ndl = dot(n, l) + 0.3 * (0.45 - xr);
+        let lit = smoothstep(0.0, 1.0, clamp(0.55 + 1.1 * (ndl - 0.3), 0.0, 1.0));
+        let lum = luma(c);
+        let warm = mix(c, ochre * (1.4 * lum + 0.12), 0.35) * (1.0 + 0.2 * lit);
+        let cool = mix(c * 0.62, blue * (0.55 + lum), 0.35);
+        var col = mix(cool, warm, lit);
+        // Polish: a soft sheen where the form turns toward the sun.
+        col += vec3<f32>(1.0, 0.9, 0.7) * 0.15 * smoothstep(0.6, 0.9, ndl);
+        out = vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a0, a0);
+    }
+    if dripc.a > 0.02 && out.a < 0.99 {
+        // A drip: the underside's colour in shade.
+        let c = unpremul(dripc);
+        let col = mix(c * 0.55, blue * (0.5 + luma(c)), 0.45);
+        let a = clamp(dripc.a, 0.0, 1.0);
+        out += vec4<f32>(col * a, a) * (1.0 - out.a);
+    }
+    if shadow > 0.0 && out.a < 0.99 {
+        out += vec4<f32>(vec3<f32>(0.09, 0.11, 0.24) * shadow, shadow) * (1.0 - out.a);
+    }
+    return out * u.opacity;
 }
 
 struct ParticleOut {

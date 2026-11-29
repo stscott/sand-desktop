@@ -29,6 +29,7 @@ pub mod anteater;
 pub mod camel;
 pub mod rake;
 pub mod stars;
+pub mod stylegeo;
 
 /// Every creature. Ids (the `rig.on` value its shader is selected by) are the index + 1.
 pub const REGISTRY: &[Spec] = &[elephant::SPEC, pug::SPEC, cat::SPEC, ostrich::SPEC, beetle::SPEC, anteater::SPEC, camel::SPEC, sandworm::SPEC, rake::SPEC];
@@ -124,6 +125,7 @@ pub fn shader_source(base: &str, style: crate::config::VisitorStyle) -> String {
         V::Deco => "deco_creature(in.px)",
         V::Monet => "monet_creature(in.px)",
         V::Vangogh => "vangogh_creature(in.px)",
+        V::Dali => "dali_creature(in.px)",
     };
     s += &format!("\n@fragment\nfn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {{\n    return {body};\n}}\n");
     let mut dispatch = String::from("fn creature_at(p: vec2<f32>) -> vec4<f32> {\n    switch rig.on {\n");
@@ -261,6 +263,8 @@ pub struct Rig {
     /// Constellation style: the visitor's stars (see [`stars`]) and the twinkle clock.
     pub stars: [[f32; 4]; stars::STARS],
     pub twinkle: [f32; 4],
+    /// Dali and psychedelic styles: see [`stylegeo`] (zero in the other styles).
+    pub geo: [[f32; 4]; 3],
 }
 
 impl Rig {
@@ -520,6 +524,8 @@ pub struct Zoo {
     prints: Vec<(f32, f32, f32)>,
     /// Seconds the current visitor has been around (the constellation twinkle).
     age: f32,
+    /// What the dali and psychedelic styles draw from beyond the rig.
+    geo: stylegeo::StyleGeo,
 }
 
 /// Rotate a creature-relative offset (pixels) by the ground slope `a` about its root.
@@ -629,7 +635,14 @@ impl<const N: usize> Dangle<N> {
 
 impl Zoo {
     pub fn new(cfg: &Config) -> Zoo {
-        Zoo { cfg: cfg.clone(), current: None, wanted: 0, visits: 0, pets: 0, objects: Vec::new(), poop_news: false, printed: Vec::new(), prints: Vec::new(), age: 0.0 }
+        Zoo { cfg: cfg.clone(), current: None, wanted: 0, visits: 0, pets: 0, objects: Vec::new(), poop_news: false, printed: Vec::new(), prints: Vec::new(), age: 0.0, geo: stylegeo::StyleGeo::new(cfg.visitor_style) }
+    }
+
+    /// `ctl visitors`: the drawing changes at once; the elephant's stilt legs (dali) come or
+    /// go with its next visit.
+    pub fn set_style(&mut self, style: crate::config::VisitorStyle) {
+        self.cfg.visitor_style = style;
+        self.geo.set_style(style);
     }
 
     /// Before an ant tick: show a hunting visitor the colony and apply its hunt. `heights`
@@ -704,13 +717,16 @@ impl Zoo {
         }
         let Some(s) = spec(name) else { return false };
         self.current = Some((s.spawn)(env, &self.cfg, rng));
+        self.geo.begin();
         true
     }
 
     fn spawn_elephant(&mut self, env: &Env, rng: &mut Rng) {
         self.visits += 1;
         let c = &self.cfg;
-        self.current = Some(Box::new(elephant::Elephant::new(env, c.elephant_scale, c.elephant_speed, c.trunk_reach_px, self.wanted, rng)));
+        let stilts = c.visitor_style == crate::config::VisitorStyle::Dali;
+        self.current = Some(Box::new(elephant::Elephant::new(env, c.elephant_scale, c.elephant_speed, c.trunk_reach_px, self.wanted, stilts, rng)));
+        self.geo.begin();
     }
 
     /// Per frame. Returns a suck request.
@@ -729,6 +745,7 @@ impl Zoo {
             self.poop_news = true;
         }
         let suck = c.update(dt, env, rng);
+        self.geo.update(dt, env);
         // Footprints: a foot on the sand that has moved since its last print leaves a new one.
         let feet = c.feet();
         let width = c.foot_width();
@@ -798,14 +815,15 @@ impl Zoo {
     }
 
     pub fn hitbox(&self) -> Option<[f32; 4]> {
-        self.current.as_ref().and_then(|c| c.hitbox())
+        let c = self.current.as_ref()?;
+        c.hitbox().map(|b| self.geo.hitbox(b, c.name()))
     }
 
     /// Pet the visitor if it can be petted.
     pub fn pet(&mut self, at: (f32, f32), held: bool) -> bool {
         match self.current.as_mut() {
             Some(c) if c.hitbox().is_some() => {
-                c.pet(at, held);
+                c.pet(self.geo.unwarp(at, c.name()), held);
                 true
             }
             _ => false,
@@ -814,7 +832,7 @@ impl Zoo {
 
     pub fn look(&mut self, at: Option<(f32, f32)>) {
         if let Some(c) = self.current.as_mut() {
-            c.look(at);
+            c.look(at.map(|a| self.geo.unwarp(a, c.name())));
         }
     }
 
@@ -846,6 +864,7 @@ impl Zoo {
         if let Some(c) = &self.current {
             c.draw(rig, particles, pal);
             stars::chart(rig, self.age);
+            self.geo.apply(rig, c.name());
         }
         particles.truncate(MAX_PARTICLES);
     }

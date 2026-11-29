@@ -21,7 +21,8 @@ pub const SPEC: Spec = Spec {
 
 /// `ctl visit elephant`: it comes for (roughly) all the sand in piles.
 fn spawn(env: &Env, cfg: &Config, rng: &mut Rng) -> Box<dyn Creature> {
-    Box::new(Elephant::new(env, cfg.elephant_scale, cfg.elephant_speed, cfg.trunk_reach_px, env.pile_grains(), rng))
+    let stilts = cfg.visitor_style == crate::config::VisitorStyle::Dali;
+    Box::new(Elephant::new(env, cfg.elephant_scale, cfg.elephant_speed, cfg.trunk_reach_px, env.pile_grains(), stilts, rng))
 }
 
 type V2 = [f32; 2];
@@ -71,9 +72,19 @@ const LEG_SLACK: f32 = 1.04;
 /// bends forward as the foot swings back under it; the elbow, high near the body, points back.
 const WRIST_H: f32 = 66.0;
 
-/// Hip to foot along leg `i` (local). The hind legs have almost no slack: they stay straight.
-fn leg_len(i: usize) -> f32 {
-    (-HIPS[i][1] + 7.0) * if i % 2 == 1 { LEG_SLACK } else { 1.01 }
+/// Dali style: the body rides this much higher (local px) on long, thin, jointed stilt legs.
+const STILT_LIFT: f32 = 400.0;
+
+/// Hip to foot along leg `i` (local) for a body raised by `lift`. The hind legs have almost
+/// no slack: they stay straight.
+fn leg_len(i: usize, lift: f32) -> f32 {
+    (-HIPS[i][1] + 7.0 + lift) * if i % 2 == 1 { LEG_SLACK } else { 1.01 }
+}
+
+/// How far offscreen (local px) a visit starts, for a body raised by `lift` (its long trunk
+/// reaches further ahead); it leaves 50 px beyond that.
+fn offscreen(lift: f32) -> f32 {
+    330.0 + 0.75 * lift
 }
 
 /// Walk-cycle phase offsets (lateral sequence).
@@ -167,15 +178,24 @@ pub struct Elephant {
     tail: [V2; TAIL_LINKS],
     /// Pixels per sand cell (sucked grains are drawn one cell wide).
     cell: f32,
+    /// How far the body is raised on stilt legs (local px; 0 = ordinary legs). Set for the
+    /// whole visit from the visitor style it started in.
+    lift: f32,
+    /// Stilt legs: the hind hocks (world pixels; legs 0 and 2).
+    hocks: [V2; 4],
 }
 
 impl Elephant {
-    pub fn new(env: &Env, scale: f32, speed: f32, reach: f32, wanted: u64, rng: &mut Rng) -> Elephant {
+    pub fn new(env: &Env, scale: f32, speed: f32, reach: f32, wanted: u64, stilts: bool, rng: &mut Rng) -> Elephant {
         let s = scale;
+        let lift = if stilts { STILT_LIFT } else { 0.0 };
+        // On stilts it walks slowly and delicately.
+        let speed = if stilts { speed * 0.6 } else { speed };
         let margin = REACH_X * s + 60.0 * s;
         let (hx, _) = env.best_heap(margin, env.w_px - margin);
         let facing = if hx < env.w_px * 0.5 { 1.0 } else { -1.0 };
-        let x = if facing > 0.0 { -330.0 * s } else { env.w_px + 330.0 * s };
+        let off = offscreen(lift) * s;
+        let x = if facing > 0.0 { -off } else { env.w_px + off };
         let mut e = Elephant {
             s,
             speed,
@@ -221,6 +241,8 @@ impl Elephant {
             tail_rope: Dangle::default(),
             tail: [[0.0; 2]; TAIL_LINKS],
             cell: env.cell,
+            lift,
+            hocks: [[0.0; 2]; 4],
         };
         e.pose(env);
         e.ik_joints = e.joints;
@@ -237,9 +259,29 @@ impl Elephant {
         }
     }
 
+    /// World position of a local rig point (the body raised by `lift`, tilting with the
+    /// slope about the hips' height, and on stilts swaying a little as it walks).
     fn world(&self, local: V2) -> V2 {
         let d = tilt([local[0] * self.s * self.face(), local[1] * self.s], self.slope);
-        [self.x + d[0], self.root_y + d[1]]
+        [self.x + d[0] + self.sway(), self.root_y + d[1] - self.lift * self.s]
+    }
+
+    /// Stilts: the raised body sways gently side to side with the stride and on its own.
+    fn sway(&self) -> f32 {
+        if self.lift <= 0.0 {
+            return 0.0;
+        }
+        (6.0 * (std::f32::consts::TAU * self.phase).sin() * self.walk_blend + 4.0 * (self.t * 0.9).sin()) * self.s
+    }
+
+    /// Trunk segment length (local px): on stilts the trunk is long enough to reach the sand.
+    fn seg(&self) -> f32 {
+        SEG + self.lift * 0.125
+    }
+
+    /// Tail link length (local px): on stilts the tail hangs long.
+    fn tail_link(&self) -> f32 {
+        if self.lift > 0.0 { TAIL_LINK * 2.6 } else { TAIL_LINK }
     }
 
     fn bob(&self) -> f32 {
@@ -287,15 +329,20 @@ impl Elephant {
             // upright on a slope) and stands on the sand there.
             self.hips[i] = self.world([HIPS[i][0], HIPS[i][1] + bob / s]);
             let fx = self.hips[i][0] + u * STRIDE * self.walk_blend * s * f;
-            let fy = env.ground(fx.clamp(0.0, env.w_px - 1.0)) + 7.0 * s - lift * 20.0 * s * self.walk_blend;
+            let step_h = 20.0 + 0.08 * self.lift;
+            let fy = env.ground(fx.clamp(0.0, env.w_px - 1.0)) + 7.0 * s - lift * step_h * s * self.walk_blend;
             // A leg reaches no further than its length (into a hole it digs, the foot hangs).
-            self.feet[i] = [fx, fy.min(self.hips[i][1] + leg_len(i) * s * 0.99)];
+            self.feet[i] = [fx, fy.min(self.hips[i][1] + leg_len(i, self.lift) * s * 0.99)];
+            // The lowest joint: straight above the planted foot; as the foot lifts it swings
+            // back under the joint (front wrist), or folds back behind it (stilt hind hock).
+            let flex = lift * self.walk_blend * 1.1;
+            let (sn, cs) = flex.sin_cos();
             if i % 2 == 1 {
-                // The wrist: straight above the planted foot; as the foot lifts it swings back
-                // under the wrist, which then leads it.
-                let flex = lift * self.walk_blend * 1.1;
-                let (sn, cs) = flex.sin_cos();
-                self.wrists[i] = [self.feet[i][0] + sn * WRIST_H * s * f, self.feet[i][1] - cs * WRIST_H * s];
+                let wh = (WRIST_H + 0.42 * self.lift) * s;
+                self.wrists[i] = [self.feet[i][0] + sn * wh * f, self.feet[i][1] - cs * wh];
+            } else if self.lift > 0.0 {
+                let hh = 0.36 * (-HIPS[i][1] + self.lift) * s;
+                self.hocks[i] = [self.feet[i][0] - (0.08 + sn) * hh * f, self.feet[i][1] - cs * hh];
             }
         }
         // Trunk: parametric chain (rest <-> curl) blended with IK toward the tip target.
@@ -303,8 +350,8 @@ impl Elephant {
         // Rest: hanging down-forward with a slight sway. Curl: down, forward, then back up
         // under the chin into the mouth (angles fitted so the tip lands on MOUTH).
         let sway = 0.06 * (self.t * 1.7).sin();
-        let l = SEG * s;
-        let chain = |angle: &dyn Fn(f32) -> f32| {
+        let l = self.seg() * s;
+        let chain = |l: f32, angle: &dyn Fn(f32) -> f32| {
             let mut c = [[0.0f32; 2]; TRUNK_JOINTS];
             c[0] = base;
             for i in 1..TRUNK_JOINTS {
@@ -313,8 +360,12 @@ impl Elephant {
             }
             c
         };
-        let rest = chain(&|k| 1.32 + sway - 0.05 * k);
-        let curl = chain(&|k| 0.8 + 0.3 * k + 0.02 * k * k);
+        // On stilts the long trunk hangs in a gentle forward curve, clear of the sand.
+        let bend = if self.lift > 0.0 { (1.45, 0.12) } else { (1.32, 0.05) };
+        let rest = chain(l, &|k| bend.0 + sway - bend.1 * k);
+        // The curl keeps the ordinary segment length, so the tip still lands on the mouth (a
+        // long trunk draws itself in as it curls).
+        let curl = chain(SEG * s, &|k| 0.8 + 0.3 * k + 0.02 * k * k);
         let cw = smooth(self.curl_w);
         let mut param = [[0.0f32; 2]; TRUNK_JOINTS];
         for i in 0..TRUNK_JOINTS {
@@ -421,7 +472,8 @@ impl Creature for Elephant {
             self.phase += step / (STRIDE * s * 2.0);
             match self.state {
                 State::Exit => {
-                    if self.x < -380.0 * s || self.x > env.w_px + 380.0 * s {
+                    let off = (offscreen(self.lift) + 50.0) * s;
+                    if self.x < -off || self.x > env.w_px + off {
                         eprintln!("sand-desktop: elephant visit: ate {} grains in {:.1} s", self.eaten, self.visit);
                         self.set(State::Gone);
                     }
@@ -569,8 +621,9 @@ impl Creature for Elephant {
         self.tip_target = [tx, env.ground(tx) - 10.0 * s];
         self.pose(env);
         // The tail hangs from the rump (where `draw` puts it, bob included) and swings.
-        let tb = tilt([TAIL_BASE[0] * s * self.face(), TAIL_BASE[1] * s + self.bob()], self.slope);
-        self.tail = self.tail_rope.step([self.x + tb[0], self.root_y + tb[1]], &[[0.0, TAIL_LINK * s]; TAIL_LINKS], 0.0, dt);
+        let tb = self.world([TAIL_BASE[0], TAIL_BASE[1] + self.bob() / s]);
+        let link = self.tail_link() * s;
+        self.tail = self.tail_rope.step(tb, &[[0.0, link]; TAIL_LINKS], 0.0, dt);
 
         // Particles. Release the queued grains steadily (each mouthful over about 0.4 s),
         // into the parts while there is room, else straight to the belly.
@@ -669,10 +722,7 @@ impl Creature for Elephant {
         let s = self.s;
         let f = self.face();
         let bob = self.bob();
-        let w = |l: V2| -> V2 {
-            let d = tilt([l[0] * s * f, l[1] * s + bob], self.slope);
-            [self.x + d[0], self.root_y + d[1]]
-        };
+        let w = |l: V2| -> V2 { self.world([l[0], l[1] + bob / s]) };
         rig.on = id_of("elephant");
         let b = w([BODY[0], BODY[1]]);
         rig.body = [b[0], b[1], BODY[2] * s * f.abs().max(0.25), BODY[3] * s];
@@ -692,20 +742,31 @@ impl Creature for Elephant {
         };
         rig.misc = [ear_ang, f, blink.clamp(0.0, 1.0), 3.0 * s];
         let ey = w([EYE[0], EYE[1]]);
-        rig.eye = [ey[0], ey[1], EYE[2] * s, 0.0];
+        // eye.w: 1 = stilt legs (the shader draws them thin and jointed).
+        rig.eye = [ey[0], ey[1], EYE[2] * s, (self.lift > 0.0) as i32 as f32];
         let ta = w([TUSK[0], TUSK[1]]);
         let tb = w([TUSK[2], TUSK[3]]);
         rig.tusk = [ta[0], ta[1], tb[0], tb[1]];
+        // Stilts bend more at every joint, like an insect's legs.
+        let slack = if self.lift > 0.0 { 1.12 } else { 1.0 };
         for i in 0..4 {
             rig.legs[i] = [self.hips[i][0], self.hips[i][1], self.feet[i][0], self.feet[i][1]];
             if i % 2 == 1 {
                 // Front: hip to elbow (high, pointing back) to wrist; the wrist to the foot is
                 // drawn by the shader. The wrist rides in the unused trunk joint slots.
-                let len = (-HIPS[i][1] - WRIST_H + 7.0) * LEG_SLACK * s;
+                let len = (-HIPS[i][1] + self.lift - (WRIST_H + 0.42 * self.lift) + 7.0) * LEG_SLACK * slack * s;
                 rig.set_knee(i, leg_joint(self.hips[i], self.wrists[i], len * 0.4, len * 0.6, -f));
                 let k = if i == 1 { 0 } else { 2 };
                 rig.trunk[k][3] = self.wrists[i][0];
                 rig.trunk[k + 1][3] = self.wrists[i][1];
+            } else if self.lift > 0.0 {
+                // Stilt hind: hip, a knee bending forward, a hock bending back (in the unused
+                // trunk joint slots 4..7), the foot.
+                let rest = (-HIPS[i][1] + self.lift) * 0.64 * s;
+                rig.set_knee(i, leg_joint(self.hips[i], self.hocks[i], rest * slack * 0.5, rest * slack * 0.5, f));
+                let k = if i == 0 { 4 } else { 6 };
+                rig.trunk[k][3] = self.hocks[i][0];
+                rig.trunk[k + 1][3] = self.hocks[i][1];
             } else {
                 // Hind: a straight column whatever the sand under the foot, with only the
                 // faintest forward knee; the flank skin (shader) runs down to it.
@@ -762,6 +823,10 @@ impl Creature for Elephant {
             grow([l[0], l[1]], 36.0 * s);
             grow([l[2], l[3]], 36.0 * s);
         }
+        for k in &rig.knees {
+            grow([k[0], k[1]], 36.0 * s);
+            grow([k[2], k[3]], 36.0 * s);
+        }
         for j in &self.tail {
             grow(*j, 20.0 * s);
         }
@@ -782,7 +847,7 @@ impl Creature for Elephant {
     }
 
     fn foot_width(&self) -> f32 {
-        56.0 * self.s
+        if self.lift > 0.0 { 26.0 * self.s } else { 56.0 * self.s }
     }
 
     fn feet(&self) -> Vec<[f32; 2]> {
