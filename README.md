@@ -356,6 +356,7 @@ stops being redrawn, and switching back to `normal` gives exactly the normal loo
 | `blueprint` | a glowing accent contour line along the surface over a faint fill, thin contours 10, 20 and 30 cells down | flattened to the accent |
 | `woodcut` | two inks (dark brown on the theme yellow): a bold surface line and diagonal hatching that thickens and crosses in shade | tint the paper like a hand-coloured print |
 | `comic` | flat colour, halftone dots in shadow and a black inked outline | keep their colours, flat |
+| `cutout` | stacked torn paper: flat yellow, orange and brown bands by depth with torn edges and a small shadow under each layer | scraps of their own colour (the bands only use theme sand) |
 
 ## Running
 
