@@ -49,7 +49,7 @@ pub fn save_ants_on(on: bool) {
     }
 }
 
-/// The `ctl visitors smooth|pixel` style, kept across restarts (None: never set, use the config).
+/// The `ctl visitors <style>` style, kept across restarts (None: never set, use the config).
 pub fn load_visitor_style() -> Option<VisitorStyle> {
     VisitorStyle::parse(std::fs::read_to_string(dir().join("visitor-style")).ok()?.trim())
 }

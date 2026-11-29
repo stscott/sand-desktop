@@ -474,9 +474,9 @@ impl Sim {
         let cells_size = ((256 + MAX_VIEW_CELLS) * 4) as u64;
         let cells_out = buf("cells out", cells_size, B::STORAGE | B::COPY_SRC);
         // The render params are followed by the colony rect, the cut rect (cells; x0 y0 x1 y1,
-        // all 0 = none), the view (origin and size in pixels) and the visitor style (pixel art
-        // on/off, block px). The colony pane has its own.
-        let rp_size = std::mem::size_of::<RenderParams>() as u64 + 64;
+        // all 0 = none), the view (origin and size in pixels), the visitor style (style, block px,
+        // ascii cell px) and the theme foreground and background. The colony pane has its own.
+        let rp_size = std::mem::size_of::<RenderParams>() as u64 + 96;
         let render_params = buf("render params", rp_size, B::UNIFORM | B::COPY_DST);
         let pane_params = buf("pane params", rp_size, B::UNIFORM | B::COPY_DST);
         let prep_params = buf("prep params", 16, B::UNIFORM | B::COPY_DST);
@@ -619,8 +619,10 @@ impl Sim {
         };
         gpu.queue.write_buffer(&self.render_params, 0, bytemuck::bytes_of(&p));
         gpu.queue.write_buffer(&self.pane_params, 0, bytemuck::bytes_of(&p));
-        let pixel = cfg.visitor_style == crate::config::VisitorStyle::Pixel;
-        let style = [pixel as u32 as f32, cell_phys * cfg.visitor_pixel as f32, 0.0, 0.0];
+        let block = cell_phys * cfg.visitor_pixel as f32;
+        let mut style = [cfg.visitor_style as u32 as f32, block, 3.0 * block, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        style[4..8].copy_from_slice(&pal.foreground);
+        style[8..].copy_from_slice(&pal.background);
         let off = std::mem::size_of::<RenderParams>() as u64 + 48;
         gpu.queue.write_buffer(&self.render_params, off, bytemuck::cast_slice(&style));
         gpu.queue.write_buffer(&self.pane_params, off, bytemuck::cast_slice(&style));

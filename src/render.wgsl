@@ -19,8 +19,12 @@ struct U {
     cut: vec4<i32>,
     // Target origin and size in pixels: the full surface, or the colony pane's sub-rect.
     view: vec4<f32>,
-    // Visitors: x = 1 for pixel style, y = its block size in pixels (a whole number of cells).
+    // Visitors: x = style (0 smooth, 1 pixel, 2 ascii, 3 mono), y = pixel/mono block size in
+    // pixels (a whole number of cells), z = ascii character cell width in pixels.
     style: vec4<f32>,
+    // Theme foreground and background: mono ink and paper, ascii text shade.
+    ink: vec4<f32>,
+    paper: vec4<f32>,
 };
 
 struct Win {
@@ -356,10 +360,19 @@ fn sd_heart(q: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {
-    if u.style.x < 0.5 {
+    // One call site per path: every `creature_at` call inlines all the creatures.
+    let m = u32(u.style.x + 0.5);
+    if m == 0u {
         return creature_at(in.px);
     }
-    return pixel_creature(in.px);
+    if m == 2u {
+        return ascii_creature(in.px);
+    }
+    let s = pixel_creature(in.px);
+    if m == 3u {
+        return mono_creature(in.px, s);
+    }
+    return s;
 }
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -500,6 +513,142 @@ fn pixel_creature(p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(posterize(best), 1.0);
 }
 
+// Ascii style font: 5x6 bitmaps, row r in bits 5r..5r+4 with the leftmost column highest.
+// 0 ' ', 1-9 the density ramp . : - = + * # % @, 10 /, 11 \, 12 |, 13 _, 14 o, 15 a heart.
+var<private> FONT: array<u32, 16> = array<u32, 16>(
+    0x00000000u, 0x18c00000u, 0x18c03180u, 0x00007c00u, 0x000f83e0u, 0x084f9080u, 0x01577dd5u,
+    0x15f52beau, 0x01359359u, 0x1f0bde2eu, 0x20821041u, 0x02221110u, 0x08421084u, 0x3e000000u,
+    0x1d18c5c0u, 0x00477feau,
+);
+
+// Whether glyph `g` lights position `q` (px) of a character cell 6gp wide and 12gp tall: the
+// glyph fills columns 0..4 and rows 1.5gp..10.5gp, each font row 1.5gp tall.
+fn glyph_on(g: u32, q: vec2<f32>, gp: f32) -> bool {
+    let gx = i32(floor(q.x / gp));
+    let gy = i32(floor((q.y - 1.5 * gp) / (1.5 * gp)));
+    if gx < 0 || gx > 4 || gy < 0 || gy > 5 {
+        return false;
+    }
+    return ((FONT[g] >> u32(gy * 5 + 4 - gx)) & 1u) == 1u;
+}
+
+// Dark creature colours lifted toward the theme foreground so every glyph reads.
+fn text_colour(c: vec3<f32>) -> vec3<f32> {
+    return mix(c, u.ink.rgb, clamp((0.35 - luma(c)) / 0.35, 0.0, 1.0) * 0.8);
+}
+
+// Ascii style: character cells u.style.z px wide and twice as tall, sampled at a 2x4 grid
+// plus the centre. Covered cells get a dimmed background and one glyph in the creature's
+// colour: from the density ramp by brightness inside, a line glyph along the coverage edge
+// (`_ - | / \`), `o` for a dark feature (an eye) and `*` for a bright one (teeth, tusks).
+fn ascii_creature(p: vec2<f32>) -> vec4<f32> {
+    let cw = max(u.style.z, 6.0);
+    let cs = vec2<f32>(cw, 2.0 * cw);
+    let o = floor(p / cs) * cs;
+    var cols: array<vec3<f32>, 9>;
+    var hit: array<bool, 9>;
+    var n = 0u;
+    var sum = vec3<f32>(0.0);
+    // Towards the covered samples, in cell units with x stretched to match y.
+    var g = vec2<f32>(0.0);
+    var xs = 0u;
+    var ys = 0u;
+    // The trip count comes from the uniform (u.style.w is 0) so drivers keep the loop rolled:
+    // one inlined copy of every creature, not nine.
+    let kn = 9u + u32(u.style.w);
+    for (var k = 0u; k < kn; k++) {
+        var f = vec2<f32>(0.5);
+        if k < 8u {
+            f = vec2<f32>((f32(k & 1u) + 0.5) / 2.0, (f32(k >> 1u) + 0.5) / 4.0);
+        }
+        let s = creature_at(o + f * cs);
+        hit[k] = s.a >= 0.5;
+        if !hit[k] {
+            continue;
+        }
+        cols[k] = unpremul(s);
+        n += 1u;
+        sum += cols[k];
+        if k < 8u {
+            g += (f - 0.5) * vec2<f32>(1.5, 1.0);
+            xs |= 1u << (k & 1u);
+            ys |= 1u << (k >> 1u);
+        }
+    }
+    if n == 0u {
+        return vec4<f32>(0.0);
+    }
+    var col = sum / f32(n);
+    let l = luma(col);
+    // A feature: one or two samples far from the rest (stripes and patches touch more).
+    var dl = 0.0;
+    var feat = col;
+    var odd = 0u;
+    for (var k = 0u; k < 9u; k++) {
+        let d = luma(cols[k]) - l;
+        if hit[k] && abs(d) > 0.25 {
+            odd += 1u;
+        }
+        if hit[k] && abs(d) > abs(dl) {
+            dl = d;
+            feat = cols[k];
+        }
+    }
+    var gl: u32;
+    if n >= 5u && odd <= 2u && abs(dl) > 0.35 {
+        gl = select(14u, 6u, dl > 0.0);
+        col = select(col, feat, dl > 0.0);
+    } else if n < 8u {
+        let len = length(g);
+        if len < 0.2 {
+            gl = select(select(5u, 3u, countOneBits(ys) <= 2u), 12u, xs != 3u);
+        } else {
+            let d = g / len;
+            if abs(d.y) > 2.4 * abs(d.x) {
+                gl = select(3u, 13u, d.y > 0.0);
+            } else if abs(d.x) > 2.4 * abs(d.y) {
+                gl = 12u;
+            } else {
+                gl = select(11u, 10u, d.x * d.y > 0.0);
+            }
+        }
+    } else {
+        gl = 1u + u32(clamp((l - 0.05) / 0.75, 0.0, 1.0) * 8.99);
+    }
+    if glyph_on(gl, p - o, cw / 6.0) {
+        return vec4<f32>(text_colour(col), 1.0);
+    }
+    return vec4<f32>(u.paper.rgb * 0.6, 0.6);
+}
+
+var<private> BAYER: array<f32, 16> = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+
+// Mono style (`s`: the pixel-style block): the pixel-art blocks in two theme colours. The outline and thin features are
+// solid ink; inside, brightness is ordered-dithered (Bayer 4x4) between ink and paper, and
+// near-black features (pupils) stay paper.
+fn mono_creature(p: vec2<f32>, s: vec4<f32>) -> vec4<f32> {
+    if s.a < 0.5 {
+        return vec4<f32>(0.0);
+    }
+    let b = max(u.style.y, 1.0);
+    let cell = floor(p / b);
+    let c = (cell + 0.5) * b;
+    // The block and its four neighbours all covered: inside the outline.
+    var inside = true;
+    for (var k = 0u; k < 5u + u32(u.style.w) && inside; k++) {
+        let d = array<vec2<f32>, 5>(vec2<f32>(0.0), vec2<f32>(-b, 0.0), vec2<f32>(b, 0.0), vec2<f32>(0.0, -b), vec2<f32>(0.0, b));
+        inside = creature_at(c + d[k]).a >= 0.5;
+    }
+    if !inside {
+        return vec4<f32>(u.ink.rgb, 1.0);
+    }
+    let l = luma(s.rgb);
+    let ci = vec2<u32>(vec2<i32>(cell) & vec2<i32>(3));
+    let t = (BAYER[ci.y * 4u + ci.x] + 0.5) / 16.0;
+    let lit = l >= 0.1 && clamp((l - 0.15) / 0.8, 0.0, 1.0) > t;
+    return vec4<f32>(select(u.paper.rgb, u.ink.rgb, lit), 1.0);
+}
+
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -520,21 +669,31 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     let pt = parts[n];
     let c = corners[i];
     var o: ParticleOut;
-    // Pixel style: centred on a block, spanning whole blocks.
+    // Pixel and mono style: centred on a block, spanning whole blocks. Ascii: one character cell.
+    let m = u32(u.style.x + 0.5);
     let b = max(u.style.y, 1.0);
-    let px = u.style.x > 0.5;
-    let centre = select(vec2<f32>(pt.x, pt.y), (floor(vec2<f32>(pt.x, pt.y) / b) + 0.5) * b, px);
+    let px = m == 1u || m == 3u;
+    let p0 = vec2<f32>(pt.x, pt.y);
+    var centre = select(p0, (floor(p0 / b) + 0.5) * b, px);
     let half = select(pt.size, (max(round(pt.size / b - 0.5), 0.0) + 0.5) * b, px);
-    o.pos = to_ndc(centre + c * half);
+    var halfv = vec2<f32>(half);
+    let cw = max(u.style.z, 6.0);
+    if m == 2u {
+        let cs = vec2<f32>(cw, 2.0 * cw);
+        centre = (floor(p0 / cs) + 0.5) * cs;
+        halfv = 0.5 * cs;
+    }
+    o.pos = to_ndc(centre + c * halfv);
     o.uv = c;
-    o.half = half;
+    o.half = halfv.x;
     if pt.v < 0x100u {
         o.heart = 1u;
-        o.col = u.accent.rgb;
+        o.col = select(u.accent.rgb, u.ink.rgb, m == 3u);
         o.alpha = f32(pt.v) / 255.0;
     } else {
-        o.heart = 0u;
-        o.col = grain_colour(pt.v);
+        // Ascii: 2 = a big grain, drawn `*` (small ones are `.`).
+        o.heart = select(0u, 2u, m == 2u && pt.size >= 0.25 * cw);
+        o.col = select(grain_colour(pt.v), u.ink.rgb, m == 3u);
         o.alpha = 1.0;
     }
     return o;
@@ -545,7 +704,15 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
     // uv spans -1..1 over the quad; a heart fills it (y up). Derivatives before branching.
     let d = sd_heart(vec2<f32>(in.uv.x * 0.62, 0.55 - in.uv.y * 0.62)) / 0.62;
     let aa = max(fwidth(d), 1e-3);
-    if u.style.x > 0.5 {
+    let m = u32(u.style.x + 0.5);
+    if m == 2u {
+        // Ascii: a heart or grain glyph filling the character cell.
+        let cs = vec2<f32>(2.0 * in.half, 4.0 * in.half);
+        let gl = select(select(1u, 6u, in.heart == 2u), 15u, in.heart == 1u);
+        let a = select(0.0, select(u.opacity, in.alpha, in.heart == 1u), glyph_on(gl, (in.uv * 0.5 + 0.5) * cs, cs.x / 6.0));
+        return vec4<f32>(in.col * a, a);
+    }
+    if m == 1u || m == 3u {
         // Pixel style: one flat sample per block, hard edges.
         let b = max(u.style.y, 1.0);
         let q = (floor(in.uv * in.half / b) + 0.5) * b / in.half;

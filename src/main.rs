@@ -120,7 +120,7 @@ struct Out {
     heights: Vec<u32>,
     colored: Vec<u32>,
     rig: Rig,
-    /// Holds the shown pose between `visitor_fps` steps (pixel style).
+    /// Holds the shown pose between `visitor_fps` steps (pixel, ascii and mono style).
     pose: PoseClock,
     parts: Vec<Particle>,
     /// Ant colony and its tick plumbing.
@@ -1033,11 +1033,10 @@ impl App {
             }
             ["visitors", style] => {
                 self.cfg.visitor_style = match *style {
-                    "toggle" if self.cfg.visitor_style == VisitorStyle::Pixel => VisitorStyle::Smooth,
-                    "toggle" => VisitorStyle::Pixel,
+                    "toggle" => self.cfg.visitor_style.next(),
                     s => match VisitorStyle::parse(s) {
                         Some(v) => v,
-                        None => return "error: visitors smooth|pixel|toggle\n".into(),
+                        None => return "error: visitors smooth|pixel|ascii|mono|toggle\n".into(),
                     },
                 };
                 // The style survives a restart.
@@ -2000,7 +1999,7 @@ fn run() -> i32 {
     }
     // `ctl ants on|off` (kept in the state dir) wins over the config.
     app.ants_on = persist::load_ants_on().unwrap_or(app.cfg.ants);
-    // `ctl visitors smooth|pixel` likewise.
+    // `ctl visitors <style>` likewise.
     if let Some(s) = persist::load_visitor_style() {
         app.cfg.visitor_style = s;
     }

@@ -818,7 +818,7 @@ impl Zoo {
     }
 }
 
-/// Steps the shown pose at `visitor_fps` in pixel style for a sprite feel: the rig is held
+/// Steps the shown pose at `visitor_fps` in the pixel, ascii and mono styles for a sprite feel: the rig is held
 /// between steps while the creature (and its particles) keep moving every frame.
 #[derive(Default)]
 pub struct PoseClock {
@@ -842,8 +842,8 @@ impl PoseClock {
         true
     }
 
-    /// The pose rate for `cfg` (0 = every frame; only pixel style steps).
+    /// The pose rate for `cfg` (0 = every frame; smooth style never steps).
     pub fn fps(cfg: &Config) -> f32 {
-        if cfg.visitor_style == crate::config::VisitorStyle::Pixel { cfg.visitor_fps } else { 0.0 }
+        if cfg.visitor_style != crate::config::VisitorStyle::Smooth { cfg.visitor_fps } else { 0.0 }
     }
 }

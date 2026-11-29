@@ -8,22 +8,30 @@ pub enum VisitorStyle {
     #[default]
     Smooth,
     Pixel,
+    Ascii,
+    Mono,
 }
 
 impl VisitorStyle {
+    /// Every style, in `ctl visitors toggle` order; the index is the shader's style number.
+    pub const ALL: [VisitorStyle; 4] = [VisitorStyle::Smooth, VisitorStyle::Pixel, VisitorStyle::Ascii, VisitorStyle::Mono];
+
     pub fn name(self) -> &'static str {
         match self {
             VisitorStyle::Smooth => "smooth",
             VisitorStyle::Pixel => "pixel",
+            VisitorStyle::Ascii => "ascii",
+            VisitorStyle::Mono => "mono",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "smooth" => Some(VisitorStyle::Smooth),
-            "pixel" => Some(VisitorStyle::Pixel),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|v| v.name() == s)
+    }
+
+    /// The next style in `ALL`, wrapping around.
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
     }
 }
 
@@ -90,9 +98,9 @@ pub struct Config {
     pub trunk_reach_px: f32,
     /// How visitors are drawn: smooth shapes, or pixel art on the sand grid.
     pub visitor_style: VisitorStyle,
-    /// Pixel style: block size in sand cells.
+    /// Pixel and mono style: block size in sand cells; ascii character cells are 3 blocks wide.
     pub visitor_pixel: u32,
-    /// Pixel style: visitor poses step at this rate for a sprite feel (0 = every frame).
+    /// Pixel, ascii and mono style: visitor poses step at this rate for a sprite feel (0 = every frame).
     pub visitor_fps: f32,
     // Visitor creatures read their own keys (`<name>_scale`, `<name>_visits_per_hour`, ...)
     // from the raw table via `Config::num`.
@@ -215,6 +223,8 @@ pub struct Palette {
     pub accent: [f32; 4],
     /// Theme background: flat colour for dissolving a window with no snapshot.
     pub background: [f32; 4],
+    /// Theme foreground: ink of the mono and ascii visitor styles.
+    pub foreground: [f32; 4],
 }
 
 pub fn theme_dir() -> PathBuf {
@@ -243,6 +253,7 @@ impl Palette {
             orange: [0.80, 0.55, 0.30, 1.0],
             accent: [0.90, 0.56, 0.05, 1.0],
             background: [0.07, 0.07, 0.07, 1.0],
+            foreground: [0.85, 0.85, 0.85, 1.0],
         };
         let path = theme_dir().join("theme/colors.toml");
         if let Ok(s) = std::fs::read_to_string(&path) {
@@ -262,6 +273,9 @@ impl Palette {
                 }
                 if let Some(c) = get("background") {
                     p.background = c;
+                }
+                if let Some(c) = get("foreground") {
+                    p.foreground = c;
                 }
             }
         }
