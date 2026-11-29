@@ -45,6 +45,10 @@ struct Rig {
     rigu: RigU,
     parts: Vec<Particle>,
     ant_sprites: Vec<crate::colony::AntSprite>,
+    /// Creature frame time (SAND_FPS, default 60; live runs at the display rate, e.g. 120).
+    dt: f32,
+    /// Sim steps owed at `steps_per_sec`, whatever the frame rate (as live).
+    step_acc: f32,
 }
 
 impl Rig {
@@ -89,6 +93,8 @@ impl Rig {
             rigu: bytemuck::Zeroable::zeroed(),
             parts: Vec::new(),
             ant_sprites: Vec::new(),
+            dt: 1.0 / std::env::var("SAND_FPS").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(60.0).clamp(10.0, 480.0),
+            step_acc: 0.0,
         }
     }
 
@@ -172,7 +178,11 @@ impl Rig {
             .collect();
         let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
         let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck, want_heights: true, ants: &[], ant_ops: &ops, ant_view: None };
-        self.sim.frame(&mut self.gpu, Some(&self.target), None, wgpu::TextureFormat::Rgba8Unorm, 1, &sp, false, Some(&cf));
+        // Sim steps at steps_per_sec (at most 2 per frame), as the live loop does.
+        self.step_acc += dt * self.cfg.steps_per_sec as f32;
+        let steps = (self.step_acc.floor() as u32).min(2);
+        self.step_acc -= steps as f32;
+        self.sim.frame(&mut self.gpu, Some(&self.target), None, wgpu::TextureFormat::Rgba8Unorm, steps, &sp, false, Some(&cf));
         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
         let _ = self.sim.counter_rb.take(|_| ());
         if let Some(items) = self.sim.suck_rb.take(|b| {
@@ -449,15 +459,15 @@ pub fn main(args: &[String]) -> i32 {
             let before = rig.sim.read_grid_blocking(&rig.gpu).iter().filter(|&&v| v != 0).count();
             // Heights for targeting.
             let mut z = Zoo::new(&rig.cfg);
-            rig.creature_frame(&mut z, &mut rng, &pal, 1.0 / 60.0);
+            rig.creature_frame(&mut z, &mut rng, &pal, rig.dt);
             let env = Env { heights: &rig.heights, colored: &rig.colored, cell: c as f32, w_px: W as f32, h_px: H as f32 };
             zoo.feed(before as u64, &env, &mut rng);
-            let frames = if o.frames > 0 { o.frames } else { 60 * 90 };
+            let frames = if o.frames > 0 { o.frames } else { (90.0 / rig.dt) as u32 };
             let mut shot = 0;
             for f in 0..frames {
-                rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
-                if f % 60 == 0 {
-                    eprintln!("t={:.0}s {}", f as f32 / 60.0, zoo.status().unwrap_or_default());
+                rig.creature_frame(&mut zoo, &mut rng, &pal, rig.dt);
+                if f % (1.0 / rig.dt).round() as u32 == 0 {
+                    eprintln!("t={:.0}s {}", f as f32 * rig.dt, zoo.status().unwrap_or_default());
                 }
                 let every: u32 = std::env::var("SAND_SNAP_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(90);
                 let from: u32 = std::env::var("SAND_SNAP_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -466,7 +476,7 @@ pub fn main(args: &[String]) -> i32 {
                     shot += 1;
                 }
                 if !zoo.active() {
-                    eprintln!("elephant left after {:.1} s", f as f32 / 60.0);
+                    eprintln!("elephant left after {:.1} s", f as f32 * rig.dt);
                     break;
                 }
             }
@@ -480,7 +490,7 @@ pub fn main(args: &[String]) -> i32 {
             rig.run(900);
             let pal = Palette::load();
             let mut z = Zoo::new(&rig.cfg);
-            rig.creature_frame(&mut z, &mut rng, &pal, 1.0 / 60.0);
+            rig.creature_frame(&mut z, &mut rng, &pal, rig.dt);
             let gw = rig.sim.gw as i32;
             let gh = rig.sim.gh as i32;
             let (mut ex, mut best) = (gw / 2, 0u32);
@@ -551,7 +561,7 @@ pub fn main(args: &[String]) -> i32 {
             rig.run(if need > 0 { 2500 } else { 500 });
             let pal = Palette::load();
             let mut zoo = Zoo::new(&rig.cfg);
-            rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+            rig.creature_frame(&mut zoo, &mut rng, &pal, rig.dt);
             let mut colony = None;
             let mut view = Vec::new();
             if need > 0 {
@@ -577,7 +587,7 @@ pub fn main(args: &[String]) -> i32 {
                 rig.snapshot(&p("colony-simrun"));
                 colony = Some(col);
             }
-            let ant_every = (60.0 / rig.cfg.ants_fps).round().max(1.0) as u32;
+            let ant_every = (1.0 / (rig.dt * rig.cfg.ants_fps)).round().max(1.0) as u32;
             let every: u32 = std::env::var("SAND_SNAP_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
             let mut shot = 0;
             // SAND_POUR_AT=secs:x[:grains]: pour onto the sand during the (first) visit, to
@@ -598,22 +608,22 @@ pub fn main(args: &[String]) -> i32 {
                 if n > 0 {
                     rig.run(300);
                 }
-                rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+                rig.creature_frame(&mut zoo, &mut rng, &pal, rig.dt);
                 let env = Env { heights: &rig.heights, colored: &rig.colored, cell: c as f32, w_px: W as f32, h_px: H as f32 };
                 if !zoo.visit(name, &env, &mut rng) {
                     eprintln!("debug-render: no creature {name}");
                     return 2;
                 }
-                let frames = if o.frames > 0 { o.frames } else { 60 * 40 };
+                let frames = if o.frames > 0 { o.frames } else { (40.0 / rig.dt) as u32 };
                 let mut petted = [names.len() > 1; 4];
                 for f in 0..frames {
-                    rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+                    rig.creature_frame(&mut zoo, &mut rng, &pal, rig.dt);
                     if let Some(col) = colony.as_mut().filter(|_| f % ant_every == 0) {
                         zoo.hunt_ants(col, c as f32, &rig.heights, rig.sim.gh as i32);
                         let flee = zoo.danger().map(|(x, y, r)| (x / c as f32, y / c as f32, r / c as f32));
                         rig.ant_tick(col, &mut view, &mut rng, flee);
                     }
-                    let t = f as f32 / 60.0;
+                    let t = f as f32 * rig.dt;
                     if let Some((_, x, amount)) = pour_at.filter(|p| n == 0 && !poured && t >= p.0) {
                         poured = true;
                         rig.edit(|g| {
@@ -629,7 +639,7 @@ pub fn main(args: &[String]) -> i32 {
                             }
                         }
                     }
-                    if f % 60 == 0 {
+                    if f % (1.0 / rig.dt).round() as u32 == 0 {
                         eprintln!("t={t:.0}s {} hitbox {:?} objects {:?}", zoo.status().unwrap_or_default(), zoo.hitbox().map(|b| b.map(|v| v as i32)), zoo.objects);
                     }
                     if f % every == 0 && zoo.active() {
@@ -646,7 +656,7 @@ pub fn main(args: &[String]) -> i32 {
                 }
             }
             rig.run(200);
-            rig.creature_frame(&mut zoo, &mut rng, &pal, 1.0 / 60.0);
+            rig.creature_frame(&mut zoo, &mut rng, &pal, rig.dt);
             profile(&rig, "after");
             rig.snapshot(&p("after"));
             if let Some(col) = colony.as_mut() {

@@ -135,11 +135,16 @@ sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike|ele
 The control socket is `$XDG_RUNTIME_DIR/sand-desktop.sock`. The binary is also linked as
 `~/.local/bin/sand-desktop`.
 
-`debug-render` runs the same compute and render shaders offscreen at 3840x2160 (on the RTX
+`debug-render` runs the same compute and render shaders offscreen at 3840x2134 (the live surface) (on the RTX
 3080 Ti when present) with synthetic windows and writes PNG frames composited over a fake
 desktop, for checking the look without touching the live screen. `ants` runs a colony at
 accelerated time (`--frames` ant ticks, default 9000 = 15 min) and then collapses it with a
-pour and lets the ants dig out.
+pour and lets the ants dig out. `visit:NAME` (or `visit:a,b` for several in turn) pours a heap
+and runs the visit. Environment knobs: `SAND_FPS` (creature frame rate, default 60; live runs at
+the display rate, so `SAND_FPS=120` checks frame-rate independence; the sim still steps at
+`steps_per_sec`), `SAND_SNAP_EVERY` (frames between snapshots), `SAND_HEAP_X` (heaps to pour,
+`x[:grains],...` in px), `SAND_POUR_AT` (`secs:x[:grains]`, a pour during the visit). The
+surface height profile and its roughness are written before and after a visit.
 
 While draw mode is on, the layer takes pointer input over the whole screen (it is on top of
 the windows): left-drag carves a groove, and nothing else gets clicks until you switch draw

@@ -1,9 +1,11 @@
 //! The groundskeeper bot: a little boxy robot on treads with a screen face, one antenna and
 //! a long wooden rake in its one arm. It rolls in, its screen sweeps a scan line over the sand,
 //! then shows a determined face, and it rakes the rough stretch of the dunes: the rake really
-//! moves sand, taking grains off the crests in front of it (above a heavily smoothed target
-//! line) and pushing them along into the troughs, so the jagged dunes become a soft, even bed.
-//! The tines comb a ripple of packed ridges behind the rake head. It hums while it works (a
+//! moves sand. Each pass rakes toward a bed (a gentle least-squares curve through the stretch,
+//! easing into the surface at its ends): it trims whatever stands above the bed around the
+//! rake head and spreads the sand it carries over the columns below it, lowest first, slowing
+//! down where there is a lot to do, so the jagged dunes end as a smooth, nearly flat bed
+//! (optionally combed with packed ridges, `rake_comb`). It hums while it works (a
 //! little note, puffs from its exhaust), rakes back once if the stretch is still rough,
 //! admires its work (^^, a sparkle), does a happy wiggle and rolls off.
 //!
@@ -30,12 +32,17 @@ pub const SPEC: Spec = Spec {
 };
 
 /// Config: `rake_scale` (1 = about 205 px tall at 4K), `rake_rate` (grains moved per second),
-/// `rake_rough` (how rough the sand must be before it comes on its own; see [`roughness`]).
+/// `rake_rough` (how rough the sand must be before it comes on its own; see [`roughness`]),
+/// `rake_comb` (comb ridges behind the rake; default off).
 fn spawn(env: &Env, cfg: &Config, rng: &mut Rng) -> Box<dyn Creature> {
     let scale = cfg.num("rake_scale", 1.0).clamp(0.4, 2.5);
     let rate = cfg.num("rake_rate", 7000.0).clamp(200.0, 30_000.0);
     let rough = cfg.num("rake_rough", ROUGH);
-    Box::new(Rake::new(env, scale, rate, rough, rng))
+    // `rake_comb = true`: lay the packed comb ripple behind the rake (off: a smooth bed).
+    let comb = matches!(cfg.raw.get("rake_comb"), Some(toml::Value::Boolean(true))) || cfg.num("rake_comb", 0.0) > 0.5;
+    let mut r = Rake::new(env, scale, rate, rough, rng);
+    r.comb = comb;
+    Box::new(r)
 }
 
 /// Half-width (columns) of the moving average the target bed is smoothed with.
@@ -141,6 +148,10 @@ const PERIOD: i32 = 15;
 const RIPPLE: [f32; PERIOD as usize] = [1.0, 3.0, 5.0, 6.0, 5.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 /// The longest stretch raked in one visit (pixels): the roughest window of this width.
 const MAX_SPAN: f32 = 1600.0;
+/// The raked bed eases into the untouched surface over this many columns at each end.
+const TAPER: usize = 40;
+/// A raked stretch rougher than this after the first pass gets a second one.
+const FINISH: f32 = 1.0;
 
 /// The render shader's grain hash (render.wgsl `hash`), to pick palette grains that come out
 /// light: the ridge tops of the comb catch the light.
@@ -215,9 +226,13 @@ pub struct Rake {
     /// Heights as last raked (cells; -1 = not raked) and whether the ripple is laid there.
     raked: Vec<f32>,
     rippled: Vec<bool>,
-    /// Drops already sent per column (decaying), so a lagging height readback doesn't
-    /// overfill one trough.
-    pending: Vec<f32>,
+    /// Its own model of the column heights (cells): updated at once by its own takes and
+    /// drops, refreshed from the (possibly lagging) readback where it hasn't worked lately.
+    hm: Vec<f32>,
+    /// Lay the comb ripple (`rake_comb`).
+    comb: bool,
+    /// Rake speed factor: it slows down where there is a lot left to level.
+    speed_k: f32,
     budget: f32,
     bank: Vec<u32>,
     objects: Vec<f32>,
@@ -316,7 +331,9 @@ impl Rake {
             target: Vec::new(),
             raked: vec![-1.0; n],
             rippled: vec![false; n],
-            pending: vec![0.0; n],
+            hm: env.heights.iter().map(|&v| v as f32).collect(),
+            comb: false,
+            speed_k: 1.0,
             budget: 0.0,
             bank: Vec::new(),
             objects: Vec::new(),
@@ -427,136 +444,194 @@ impl Rake {
         (x / self.cell).floor() as i32
     }
 
+    /// A new pass: the bed to rake toward. Over the stretch, a gentle curve (a least-squares
+    /// quadratic through the current surface, so the stretch keeps its grains), easing into the
+    /// untouched surface over the last TAPER columns at each end so neighbouring sand meets it
+    /// without a step (nothing avalanches onto the raked bed). Elsewhere: the surface as it is.
     fn new_pass(&mut self, env: &Env) {
         if self.passes == 0 {
             self.span_rough0 = self.span_rough(env);
         }
         let h: Vec<f32> = env.heights.iter().map(|&v| v as f32).collect();
-        self.target = smooth(&h, SMOOTH);
+        let n = h.len();
+        self.hm = h.clone();
+        let soft = smooth(&h, 12);
+        let mut bed = h.clone();
+        let a = self.col(self.span[0]).clamp(0, n as i32) as usize;
+        let b = self.col(self.span[1]).clamp(0, n as i32) as usize;
+        if b > a + 8 {
+            // Least squares y = c0 + c1 u + c2 u^2 over u in [-1, 1].
+            let m = (b - a) as f64;
+            let (mut s0, mut s1, mut s2, mut s3, mut s4, mut t0, mut t1, mut t2) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+            for (i, &y) in h[a..b].iter().enumerate() {
+                let u = 2.0 * i as f64 / (m - 1.0) - 1.0;
+                let y = y as f64;
+                s0 += 1.0;
+                s1 += u;
+                s2 += u * u;
+                s3 += u * u * u;
+                s4 += u * u * u * u;
+                t0 += y;
+                t1 += u * y;
+                t2 += u * u * y;
+            }
+            // Solve the 3x3 normal equations (Cramer).
+            let det3 = |m: [[f64; 3]; 3]| {
+                m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+            };
+            let mm = [[s0, s1, s2], [s1, s2, s3], [s2, s3, s4]];
+            let d = det3(mm);
+            let coef = if d.abs() > 1e-9 {
+                let col = |k: usize| {
+                    let mut q = mm;
+                    for (r, t) in [t0, t1, t2].iter().enumerate() {
+                        q[r][k] = *t;
+                    }
+                    det3(q) / d
+                };
+                [col(0), col(1), col(2)]
+            } else {
+                [t0 / s0.max(1.0), 0.0, 0.0]
+            };
+            let taper = ((b - a) / 6).min(TAPER);
+            for i in a..b {
+                let u = 2.0 * (i - a) as f64 / (m - 1.0) - 1.0;
+                let fit = (coef[0] + coef[1] * u + coef[2] * u * u) as f32;
+                let edge = (i - a).min(b - 1 - i) as f32 / taper.max(1) as f32;
+                let w = smoothstep(edge);
+                bed[i] = soft[i] + (fit - soft[i]) * w;
+            }
+        }
+        self.target = bed;
         self.passes += 1;
         for r in &mut self.rippled {
             *r = false;
         }
     }
 
-    /// Roughness of the stretch being raked (like [`roughness`], over the span only).
+    /// Roughness of the stretch being raked: like [`roughness`], but measured against the
+    /// stretch's own smoothed surface (the heaps beyond its ends don't count).
     fn span_rough(&self, env: &Env) -> f32 {
-        let (dev, _) = deviation(env.heights);
-        let n = dev.len();
+        let n = env.heights.len();
         let (a, b) = (self.col(self.span[0]).clamp(0, n as i32) as usize, self.col(self.span[1]).clamp(0, n as i32) as usize);
         if b <= a {
             return 0.0;
         }
-        dev[a..b].iter().sum::<f32>() / (b - a) as f32
+        let (dev, _) = deviation(&env.heights[a..b]);
+        dev.iter().sum::<f32>() / dev.len() as f32
     }
 
     fn near_object(&self, x: f32) -> bool {
         self.objects.iter().any(|&o| (o - x).abs() < 30.0 * self.s)
     }
 
-    /// One frame of raking: take from the crests in front of the rake head, deposit into the
-    /// troughs around it, comb the ripple behind it.
+    /// One frame of raking around the rake head: fill every column below the bed (the carried
+    /// sand spread out, the lowest column first, one grain at a time, never a pile), trim the
+    /// highest column above it (in front of and behind the head), and optionally comb.
     fn rake_sand(&mut self, dt: f32, env: &Env, head: V2) -> Option<Suck> {
         let n = env.heights.len() as i32;
-        if n == 0 || self.target.len() != n as usize {
+        if n == 0 || self.target.len() != n as usize || self.hm.len() != n as usize {
             return None;
         }
         let d = if self.facing > 0.0 { 1 } else { -1 };
         let hc = self.col(head[0]);
         let half = (RAKE_W * self.s / self.cell) as i32;
-        let h = |c: i32| env.heights[c.clamp(0, n - 1) as usize] as f32;
-        for p in &mut self.pending {
-            *p = approach(*p, 0.0, dt * 8.0);
+        // Trust the readback again where it hasn't worked for a while; that is also when a
+        // finished column's raked height is noted (to notice disturbances later).
+        for c in 0..n as usize {
+            if self.t - self.touched[c] > 0.6 {
+                self.hm[c] = env.heights[c] as f32;
+                if self.rippled[c] && self.raked[c] < 0.0 {
+                    self.raked[c] = self.hm[c];
+                }
+            }
         }
+        // The zone it works on: from a little behind the head to a little ahead of it.
+        let (z0, z1) = (hc - d * (half + 24), hc + d * (half + 30));
+        let zone: Vec<i32> = (z0.min(z1)..=z0.max(z1)).filter(|&c| c >= 1 && c < n - 1).collect();
         self.budget = (self.budget + self.rate * dt).min(self.rate * 0.1);
-        // Deposit carried grains where the bed is lowest around the head.
+        // Fill: spread what it carries over the columns below the bed, lowest first.
         let mut drops = (self.rate * dt * 1.2).ceil() as usize;
         while drops > 0 && !self.bank.is_empty() {
-            let mut best = (0.6f32, -1);
-            for c in hc - half - 6..=hc + half + 40 {
-                let c2 = if d > 0 { c } else { 2 * hc - c };
-                if c2 < 1 || c2 >= n - 1 {
-                    continue;
-                }
-                let deficit = self.target[c2 as usize] - h(c2) - self.pending[c2 as usize];
-                if deficit > best.0 {
-                    best = (deficit, c2);
+            let mut best = (0.5f32, -1);
+            for &c in &zone {
+                let deficit = self.target[c as usize] - self.hm[c as usize];
+                if deficit > best.0 && !self.near_object((c as f32 + 0.5) * self.cell) {
+                    best = (deficit, c);
                 }
             }
             if best.1 < 0 {
                 break;
             }
-            let c = best.1;
+            let c = best.1 as usize;
             let v = self.bank.pop().unwrap_or(0);
-            let row = self.gh - h(c) - 1.0;
-            self.extra_drops.push(((c as f32 + 0.5) * self.cell, (row + 0.5) * self.cell, v));
-            self.pending[c as usize] += 1.0;
-            self.touched[c as usize] = self.t;
+            let row = self.gh - self.hm[c].round() - 1.0;
+            self.extra_drops.push(((c as f32 + 0.5) * self.cell, (row + 0.5) * self.cell, v & !PACKED));
+            self.hm[c] += 1.0;
+            self.touched[c] = self.t;
             drops -= 1;
         }
-        // The ripple: behind the trailing edge of the head, where the bed is already close to
-        // the target, each column is filled to the smooth bed line plus the comb profile (a
-        // ridge 3 columns wide and 2 cells high every PERIOD columns). The ridge grains are
-        // packed so the comb holds.
+        // How much is left to do here: it slows down over big jobs (and speeds up again).
+        let work: f32 = zone.iter().map(|&c| (self.hm[c as usize] - self.target[c as usize]).abs()).sum::<f32>() / zone.len().max(1) as f32;
+        let want_k = (1.0 - (work - 0.5) / 3.0).clamp(0.25, 1.0);
+        self.speed_k = approach(self.speed_k, want_k, dt * 3.0);
+        // Behind the trailing edge of the zone: done. Remember it (to notice disturbances),
+        // and comb it if asked to.
         for k in 0..4 {
-            let c = hc - d * (half + 2 + k);
+            let c = hc - d * (half + 24 + k);
             if c < 1 || c >= n - 1 || self.rippled[c as usize] {
                 continue;
             }
-            let x = (c as f32 + 0.5) * self.cell;
-            if self.near_object(x) {
-                self.rippled[c as usize] = true;
+            let cu = c as usize;
+            if (self.hm[cu] - self.target[cu]).abs() > 1.5 {
                 continue;
             }
-            let hc0 = h(c);
-            let bed = self.target[c as usize].round();
-            if (hc0 - bed).abs() > 2.5 {
+            if !self.comb || self.near_object((c as f32 + 0.5) * self.cell) {
+                self.rippled[cu] = true;
+                self.raked[cu] = -1.0;
                 continue;
             }
+            // The comb: ridges every PERIOD columns on the bed line, packed so they hold.
+            let hc0 = self.hm[cu].round();
             let ridge = RIPPLE[c.rem_euclid(PERIOD) as usize];
-            let want = bed + ridge;
+            let want = self.target[cu].round() + ridge;
             let fill = (want - hc0).max(0.0) as usize;
             if self.bank.len() < fill {
-                // Not enough in hand: come back for this one.
                 continue;
             }
-            self.rippled[c as usize] = true;
+            self.rippled[cu] = true;
+            let x = (c as f32 + 0.5) * self.cell;
             for i in 0..fill {
                 let v = self.bank.pop().unwrap_or(0);
                 let packed = i + ridge as usize >= fill;
                 let row = self.gh - hc0 - 1.0 - i as f32;
                 // The top two grains of a ridge in a light sand shade.
                 let v = if packed && i + 2 >= fill && ridge >= 3.0 && !self.light.is_empty() {
-                    OCC | PAL | self.light[(c as usize + i) % self.light.len()]
+                    OCC | PAL | self.light[(cu + i) % self.light.len()]
                 } else {
                     v
                 };
                 self.extra_drops.push((x, (row + 0.5) * self.cell, if packed { v | PACKED } else { v }));
             }
-            self.raked[c as usize] = hc0.max(want);
+            self.hm[cu] = hc0 + fill as f32;
+            self.touched[cu] = self.t;
+            self.raked[cu] = -1.0;
         }
-        // Take from the highest crest under and in front of the head.
-        // Don't heap up more than it can push along.
-        if self.budget < 12.0 || self.bank.len() > 900 {
+        // Trim: one bite a frame off the highest column above the bed.
+        if self.budget < 4.0 || self.bank.len() > 4000 {
             return None;
         }
-        let mut best = (1.2f32, -1);
-        for c in hc - half..=hc + half + 18 {
-            let c2 = if d > 0 { c } else { 2 * hc - c };
-            if c2 < 1 || c2 >= n - 1 || self.near_object((c2 as f32 + 0.5) * self.cell) {
-                continue;
-            }
-            let excess = h(c2) - self.target[c2 as usize] + self.pending[c2 as usize] * 0.0;
-            if excess > best.0 {
-                best = (excess, c2);
+        let mut best = (0.8f32, -1);
+        for &c in &zone {
+            let excess = self.hm[c as usize] - self.target[c as usize];
+            if excess > best.0 && !self.near_object((c as f32 + 0.5) * self.cell) {
+                best = (excess, c);
             }
         }
-        // Keep a few grains in hand for the ripple even on a flat stretch.
-        let want_ripple = self.bank.len() < 24;
         let c = if best.1 >= 0 {
             best.1
-        } else if want_ripple {
-            // A gap between ridges just ahead of the head.
+        } else if self.comb && self.bank.len() < 24 {
+            // A few grains in hand for the comb: a gap between ridges just ahead.
             let mut c = hc + d * (half / 2);
             while RIPPLE[c.rem_euclid(PERIOD) as usize] > 0.0 {
                 c += d;
@@ -568,17 +643,33 @@ impl Rake {
         } else {
             return None;
         };
-        let top = self.gh - h(c);
-        for k in -3..=3 {
-            if let Some(t) = self.touched.get_mut((c + k).clamp(0, n - 1) as usize) {
-                *t = self.t;
+        let excess = best.0.max(1.0);
+        // A bite no deeper than the excess: a disc centred half its radius under the top.
+        let r = (excess * 0.55).clamp(1.2, 5.0);
+        let top = self.gh - self.hm[c as usize];
+        let cy = top + r * 0.5;
+        // What the disc takes off each column it covers, and its total.
+        let mut take = 0.0;
+        let ri = r.ceil() as i32;
+        for k in -ri..=ri {
+            let cc = c + k;
+            if cc < 0 || cc >= n {
+                continue;
             }
+            let dx = k as f32;
+            if dx.abs() > r {
+                continue;
+            }
+            let bottom = cy + (r * r - dx * dx).sqrt();
+            let ctop = self.gh - self.hm[cc as usize];
+            let depth = (bottom - ctop).max(0.0);
+            take += depth;
+            self.hm[cc as usize] -= depth;
+            self.touched[cc as usize] = self.t;
         }
-        // A bigger bite off a big excess (centred so it doesn't dig below the bed).
-        let r = if best.1 >= 0 { (best.0 * 0.8).clamp(3.5, 7.0) } else { 1.0 };
-        let take = if best.1 >= 0 { (best.0 * 3.0 * r).clamp(4.0, 90.0).min(self.budget) } else { 3.0 };
+        let take = take.min(self.budget).max(1.0);
         self.budget -= take;
-        Some(Suck { x: c as f32 + 0.5, y: top + r * 0.5, r, max: take as u32 })
+        Some(Suck { x: c as f32 + 0.5, y: cy, r, max: take.ceil() as u32 })
     }
 
     /// Something disturbed sand it already raked (far enough behind the head): the patch.
@@ -623,20 +714,30 @@ impl Rake {
         None
     }
 
-    /// Put down everything in hand, into the lowest columns around `at` (no lump).
+    /// Put down everything in hand: into the columns below the bed over the raked stretch,
+    /// lowest first (no lump); anything left over into the lowest columns nearby.
     fn flush_bank(&mut self, env: &Env, at: V2) {
         let n = env.heights.len() as i32;
         if n == 0 {
             self.bank.clear();
             return;
         }
-        let c0 = self.col(at[0]);
-        let (lo, hi) = ((c0 - 150).max(0), (c0 + 150).min(n - 1));
-        let mut h: Vec<f32> = (lo..=hi).map(|c| env.heights[c as usize] as f32).collect();
+        let (lo, hi) = if self.target.len() == n as usize {
+            (self.col(self.span[0]).clamp(0, n - 1), self.col(self.span[1]).clamp(0, n - 1))
+        } else {
+            let c0 = self.col(at[0]);
+            ((c0 - 150).max(0), (c0 + 150).min(n - 1))
+        };
+        let mut h: Vec<f32> = (lo..=hi).map(|c| self.hm.get(c as usize).copied().unwrap_or(env.heights[c as usize] as f32)).collect();
+        let bed: Vec<f32> = (lo..=hi).map(|c| self.target.get(c as usize).copied().unwrap_or(0.0)).collect();
         for v in std::mem::take(&mut self.bank) {
-            let (i, _) = h.iter().enumerate().fold((0, f32::MAX), |b, (i, &v)| if v < b.1 { (i, v) } else { b });
+            // The column furthest below its bed (or, all filled, the lowest).
+            let (i, _) = h.iter().zip(&bed).enumerate().fold((0, f32::MIN), |b, (i, (&hv, &bv))| {
+                let score = if bv > 0.0 { bv - hv } else { -hv };
+                if score > b.1 { (i, score) } else { b }
+            });
             let c = lo + i as i32;
-            let row = self.gh - h[i] - 1.0;
+            let row = self.gh - h[i].round() - 1.0;
             self.extra_drops.push(((c as f32 + 0.5) * self.cell, (row + 0.5) * self.cell, v & !PACKED));
             h[i] += 1.0;
         }
@@ -657,7 +758,7 @@ impl Creature for Rake {
             let n = env.heights.len();
             self.raked = vec![-1.0; n];
             self.rippled = vec![false; n];
-            self.pending = vec![0.0; n];
+            self.hm = env.heights.iter().map(|&v| v as f32).collect();
             self.touched = vec![-10.0; n];
             self.target.clear();
         }
@@ -694,7 +795,7 @@ impl Creature for Rake {
             State::Rake => {
                 let (head, _, _) = self.rake_pose(&ground);
                 let goal = self.goal;
-                let step = (rake_speed * dt).min((goal - self.x).abs());
+                let step = (rake_speed * self.speed_k * dt).min((goal - self.x).abs());
                 self.x += step * (goal - self.x).signum();
                 moving = step;
                 suck = self.rake_sand(dt, env, head);
@@ -726,7 +827,7 @@ impl Creature for Rake {
                         self.facing = -self.facing;
                         self.next_pass = false;
                         self.set(State::Turn);
-                    } else if self.passes < 2 && !self.hurry && self.span_rough(env) > self.rough_max {
+                    } else if self.passes < 2 && !self.hurry && self.span_rough(env) > FINISH.min(self.rough_max) {
                         // Still rough here: once more, back the other way.
                         self.facing = -self.facing;
                         self.next_pass = true;
@@ -966,11 +1067,13 @@ impl Creature for Rake {
         // The pile pushed along in front of the rake head (what's in hand right now).
         if self.state == State::Rake && !self.bank.is_empty() {
             let gs = 2.2 * self.sc.max(0.7);
-            let n = self.bank.len().min(36);
+            // A little heap: rows narrowing by one grain (a big load just makes a wider heap).
+            let n = self.bank.len().min(45);
+            let base = ((2 * n) as f32).sqrt().ceil() as usize;
             let mut i = 0;
             let mut row = 0;
             while i < n {
-                let w = 8usize.saturating_sub(row * 2).max(1);
+                let w = base.saturating_sub(row).max(1);
                 let cx = head[0] + f * (RAKE_W * s + 6.0 * gs);
                 for k in 0..w {
                     if i >= n {
