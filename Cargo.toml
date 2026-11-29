@@ -2,6 +2,7 @@
 name = "sand-desktop"
 version = "0.1.0"
 edition = "2024"
+authors = ["Steven Scott (stscott, tostart-pickagreatname)"]
 description = "A GPU falling-sand layer over Hyprland windows, with visiting animals"
 license = "MIT"
 repository = "https://github.com/stscott/sand-desktop"

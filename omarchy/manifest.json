@@ -3,7 +3,7 @@
   "id": "stscott.sand-desktop",
   "name": "Sand Desktop",
   "version": "0.1.0",
-  "author": "Steven Scott",
+  "author": "Steven Scott (stscott, tostart-pickagreatname)",
   "license": "MIT",
   "description": "Bar switch for sand-desktop, the falling-sand layer: click turns it on or off, right-click calls a visitor.",
   "homepage": "https://github.com/stscott/sand-desktop",

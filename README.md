@@ -324,6 +324,11 @@ Build by hand: `cargo build --release` (binary at `target/release/sand-desktop`)
   act on a slightly stale view for a frame (ops that no longer apply are rejected on the GPU).
 - Only tested on one machine (see [Status](#status-an-experiment-lightly-tested)).
 
+## Author
+
+Steven Scott ([@stscott](https://github.com/stscott), also
+[@tostart-pickagreatname](https://github.com/tostart-pickagreatname)).
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Dependencies are MIT/Apache-2.0/Zlib/ISC-style permissive,
