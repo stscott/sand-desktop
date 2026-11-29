@@ -87,10 +87,15 @@ const TROT: f32 = 380.0;
 /// DIG_SCRAPE seconds; the dug sand lands in a spoil heap between and behind the hind legs.
 const DIG_X: f32 = 80.0;
 const DIG_SCRAPE: f32 = 0.15;
-/// A lick takes a shallow, wide scoop (a cap of a big circle, local px): the dent's walls stay
-/// well below the angle of repose, so the sand around it does not slide straight back in.
-const LICK_R: f32 = 160.0;
-const LICK_DEPTH: f32 = 5.0;
+/// A lick shaves a thin slice where the tongue tip touches (a cap of a circle, local px: about
+/// 32 px wide, LICK_DEPTH deep), so each lick leaves a shallow dent that does not cave straight
+/// back in; licks deepen it gradually.
+const LICK_R: f32 = 32.0;
+const LICK_DEPTH: f32 = 4.0;
+/// The tongue works across a small span, moving LICK_STEP (local px) each lick, so one spot
+/// does not turn into a steep pit.
+const LICK_STEP: f32 = 7.0;
+const LICK_SWEEP: [f32; 6] = [0.0, 1.0, 2.0, 1.0, 0.0, -1.0];
 const GRAVITY: f32 = 900.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -157,6 +162,8 @@ pub struct Pug {
     sneezed: bool,
     w_px: f32,
     ground_at_mouth: f32,
+    /// Licks so far: picks where along LICK_SWEEP the tongue touches.
+    licks: usize,
     recent: Vec<u32>,
     flyers: Flyers,
     emotes: Emotes,
@@ -214,6 +221,7 @@ impl Pug {
             sneezed: false,
             w_px: env.w_px,
             ground_at_mouth: env.h_px,
+            licks: 0,
             recent: Vec::new(),
             flyers: Flyers::default(),
             emotes: Emotes::default(),
@@ -312,6 +320,13 @@ impl Pug {
 
     fn mouth(&self) -> V2 {
         self.world(self.head_pt([MOUTH[0], MOUTH[1]]))
+    }
+
+    /// Where the darting tongue tip touches the sand this lick.
+    fn lick_tip(&self) -> V2 {
+        let dart = rot([1.0, 0.3], self.head_pitch());
+        let reach = add(mul(dart, 13.0), [LICK_STEP * LICK_SWEEP[self.licks % LICK_SWEEP.len()], 0.0]);
+        self.world(add(self.head_pt([MOUTH[0], MOUTH[1]]), reach))
     }
 
     fn nose(&self) -> V2 {
@@ -520,8 +535,7 @@ impl Creature for Pug {
                 self.flick = (k * std::f32::consts::PI).sin();
                 want_tongue = self.flick;
                 if self.bite_t >= 0.16 && !self.bitten && self.eat > 0.8 {
-                    let m = self.mouth();
-                    let x = m[0];
+                    let x = self.lick_tip()[0].clamp(0.0, env.w_px - 1.0);
                     let gy = env.ground(x);
                     self.ground_at_mouth = gy;
                     let left = self.appetite as u64 - self.eaten.min(self.appetite as u64);
@@ -531,7 +545,7 @@ impl Creature for Pug {
                     let sl = (env.ground((x + span).min(env.w_px - 1.0)) - env.ground((x - span).max(0.0))) / (2.0 * span);
                     let up = mul([sl, -1.0], 1.0 / (1.0 + sl * sl).sqrt());
                     let c = add([x, gy], mul(up, (LICK_R - LICK_DEPTH) * s));
-                    suck = Some(Suck { x: c[0] / env.cell, y: c[1] / env.cell, r: LICK_R * s / env.cell, max: (left as u32).clamp(1, (400.0 * s * s) as u32) });
+                    suck = Some(Suck { x: c[0] / env.cell, y: c[1] / env.cell, r: LICK_R * s / env.cell, max: (left as u32).clamp(1, (100.0 * s * s) as u32) });
                     self.dig_suck = false;
                     if !self.bitten && (self.bite_t - dt) < 0.16 {
                         let n = self.nose();
@@ -541,6 +555,7 @@ impl Creature for Pug {
                 if self.bite_t >= 0.32 {
                     self.bite_t = 0.0;
                     self.bitten = false;
+                    self.licks += 1;
                 }
                 self.dry_t += dt;
                 if self.eaten >= self.appetite as u64 || self.state_t > 10.0 || self.dry_t > 2.0 {
@@ -721,8 +736,7 @@ impl Creature for Pug {
         rig.mouth = [m[0], m[1], MOUTH[2] * s, open];
         // Tongue tip: lolling while happy; while eating just the tip darts out (pug-sized).
         let loll = add(m, [f * 6.0 * s, 20.0 * s]);
-        let dart = rot([1.0, 0.3], self.head_pitch());
-        let lick = self.world(add(hp([MOUTH[0], MOUTH[1]]), mul(dart, 13.0)));
+        let lick = self.lick_tip();
         let tip = if self.state == State::Eat { lerp(m, lick, self.flick) } else { lerp(m, loll, self.tongue) };
         rig.trunk[11] = [tip[0], tip[1], 5.5 * s, 0.0];
         // Coat: fawn tinted a little toward the theme, black mask and ears, pink tongue.
