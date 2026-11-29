@@ -71,8 +71,9 @@ const NOSE: V2 = [139.0, -108.0];
 const TAIL: V2 = [-60.0, -104.0];
 /// Hips: far back, far front, near back, near front.
 const HIPS: [V2; 4] = [[-48.0, -50.0], [46.0, -50.0], [-36.0, -46.0], [58.0, -46.0]];
-/// Hip to paw along the leg (local), a little longer than standing height.
-const LEG_LEN: f32 = 56.0;
+/// Leg length over standing height: short stubby legs stand nearly straight and bend only as
+/// a paw lifts.
+const LEG_SLACK: f32 = 1.03;
 /// Diagonal pairs trot together.
 const LEG_PHASE: [f32; 4] = [0.0, 0.5, 0.5, 0.0];
 const STRIDE: f32 = 34.0;
@@ -698,7 +699,7 @@ impl Creature for Pug {
             let hw = self.world(self.pitched(*hip));
             rig.legs[i] = [hw[0], hw[1], paws[i][0], paws[i][1]];
             let toward = if i % 2 == 1 { self.facing } else { -self.facing };
-            rig.set_knee(i, leg_joint(hw, paws[i], LEG_LEN * s, toward));
+            rig.set_knee(i, leg_joint(hw, paws[i], -hip[1] * LEG_SLACK * s, toward));
         }
         rig.leg_r = [17.0 * s, 15.0 * s, 0.0, 0.0];
         let tb = self.world(self.pitched(TAIL));
