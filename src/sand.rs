@@ -34,6 +34,8 @@ const STYLES: &[(SandStyle, &str)] = &[
     (SandStyle::Blueprint, include_str!("sand/blueprint.wgsl")),
 
     (SandStyle::Woodcut, include_str!("sand/woodcut.wgsl")),
+
+    (SandStyle::Comic, include_str!("sand/comic.wgsl")),
 ];
 
 /// The sand fragment entry point for an addendum from `shader_addendum`.
