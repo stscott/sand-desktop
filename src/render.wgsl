@@ -498,7 +498,7 @@ fn px_snap(p: vec2<f32>) -> vec2<f32> {
 // For creature shaders: whether eyes go through `px_eye` (every pixel-based style, and clay,
 // where it draws a glossy clay ball instead).
 fn styled_eyes() -> bool {
-    return PIXEL_STYLE || STYLE == STYLE_CLAY || STYLE == STYLE_DECO;
+    return PIXEL_STYLE || STYLE == STYLE_CLAY || STYLE == STYLE_DECO || STYLE == STYLE_MONET;
 }
 
 // For creature shaders: whether visitors are drawn as claymation (eyes as `px_eye` clay balls).
@@ -534,6 +534,11 @@ fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>,
     }
     if STYLE == STYLE_DECO {
         let e = deco_eye(p, c, r, look, white, pupil, lid);
+        eye_hit = eye_hit || e.a > 0.0;
+        return e;
+    }
+    if STYLE == STYLE_MONET {
+        let e = paint_eye(p, c, r, look, white, pupil, lid, lid_col, false);
         eye_hit = eye_hit || e.a > 0.0;
         return e;
     }
@@ -1713,7 +1718,7 @@ fn constellation_creature(p: vec2<f32>) -> vec4<f32> {
 // gold (with a flat linear sheen), plain cream in the lights. Eyes are geometric almonds in a
 // gold ring (`deco_eye`, through `px_eye`).
 
-// Set by `px_eye` when it draws an eye pixel in deco: the style keeps eye
+// Set by `px_eye` when it draws an eye pixel in deco or monet: those styles keep eye
 // pixels as drawn instead of restyling them.
 var<private> eye_hit: bool;
 
@@ -1841,6 +1846,182 @@ fn deco_creature(p: vec2<f32>) -> vec4<f32> {
         col = deco_gold(lp) * select(0.86, 1.0, ray);
     }
     return vec4<f32>(col * a, a);
+}
+
+// ---- monet style ------------------------------------------------------------------------
+// Impressionist painting: no outlines, the figure built from short brush dabs. A grid of
+// strokes (5 px cells, one stroke each, jittered position, angle and length) fixed to the body;
+// each stroke runs along the form's contour near the edge (from the coverage gradient) and a
+// prevailing diagonal elsewhere, and takes the colour under its centre with broken-colour
+// jitter (violet-blue shadows, warm yellow and pink lights, never black). Strokes straddle the
+// silhouette, so the edge melts. A faint canvas weave; eyes and dark features as deliberate dabs.
+
+// Four fixed randoms 0..1 for cell `i` and seed `s`.
+fn paint_hash(i: vec2<f32>, s: u32) -> vec4<f32> {
+    let v = vec2<u32>(vec2<i32>(i) + vec2<i32>(65536));
+    let h = hash(v.x * 73856093u ^ v.y * 19349663u ^ s);
+    return vec4<f32>(f32(h & 255u), f32((h >> 8u) & 255u), f32((h >> 16u) & 255u), f32(h >> 24u)) / 255.0;
+}
+
+// Smooth value noise 0..1.
+fn paint_noise(x: vec2<f32>) -> f32 {
+    let i = floor(x);
+    let f = fract(x);
+    let w = f * f * (3.0 - 2.0 * f);
+    let a = mix(paint_hash(i, 7u).x, paint_hash(i + vec2<f32>(1.0, 0.0), 7u).x, w.x);
+    let b = mix(paint_hash(i + vec2<f32>(0.0, 1.0), 7u).x, paint_hash(i + vec2<f32>(1.0, 1.0), 7u).x, w.x);
+    return mix(a, b, w.y);
+}
+
+// Canvas weave: a faint over-under thread pattern.
+fn paint_canvas(p: vec2<f32>) -> f32 {
+    let t = vec2<f32>(sin(p.x * 2.1), sin(p.y * 2.1));
+    return 0.96 + 0.04 * select(t.x, t.y, fract(floor(p.x / 3.0) * 0.5 + floor(p.y / 3.0) * 0.5) < 0.25);
+}
+
+// Distance from `d` (relative to a stroke's centre) to a stroke `len` long and `wid` wide along
+// `dir`; also the position across it (-1..1).
+fn paint_stroke(d: vec2<f32>, dir: vec2<f32>, len: f32, wid: f32) -> vec2<f32> {
+    let along = dot(d, dir);
+    let across = dot(d, vec2<f32>(-dir.y, dir.x));
+    let du = max(abs(along) - 0.5 * (len - wid), 0.0);
+    return vec2<f32>(length(vec2<f32>(du, across)) - 0.5 * wid, across / (0.5 * wid));
+}
+
+// A painted eye (`bold`: also a dark stroke ring): a light dab for the white, a dark blue-violet pupil dab toward `look` with a light glint, the lid in
+// `lid_col` from the top (shut: a dark stroke). Beady eyes are one dark dab with a glint.
+fn paint_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>, pupil: vec3<f32>, lid: f32, lid_col: vec3<f32>, bold: bool) -> vec4<f32> {
+    let rr = max(r, 2.5) * 1.15;
+    let q = (p - c) / (rr * vec2<f32>(1.25, 0.95));
+    let d = length(q);
+    let dark = select(vec3<f32>(0.16, 0.12, 0.3), vec3<f32>(0.05, 0.1, 0.3), bold);
+    let ring = select(0.0, max(0.25, 1.4 / rr), bold);
+    if d > 1.0 + ring {
+        return vec4<f32>(0.0);
+    }
+    if d > 1.0 {
+        return vec4<f32>(dark, 1.0);
+    }
+    if lid > 0.85 {
+        return select(vec4<f32>(lid_col, 1.0), vec4<f32>(dark, 1.0), abs(q.y - 0.1) < 0.3);
+    }
+    if q.y < 2.0 * lid - 1.0 {
+        return vec4<f32>(lid_col, 1.0);
+    }
+    let beady = luma(pupil) > luma(white);
+    let pc = clamp(look, vec2<f32>(-1.0), vec2<f32>(1.0)) * 0.35;
+    if length(q - pc - vec2<f32>(-0.22, -0.25)) < 0.2 {
+        return vec4<f32>(0.98, 0.96, 0.86, 1.0);
+    }
+    if beady || length(q - pc) < 0.55 {
+        return vec4<f32>(dark, 1.0);
+    }
+    let w = select(vec3<f32>(0.96, 0.93, 0.85), vec3<f32>(1.0, 0.97, 0.8), bold);
+    return vec4<f32>(w, 1.0);
+}
+
+// A dark-bodied visitor (a beetle) is lifted so it reads as painted colour, not murk.
+fn paint_lift() -> f32 {
+    return clamp(0.32 / max(luma(rig.body_col.rgb), 0.01), 1.0, 2.5);
+}
+
+// Broken colour for a monet stroke: shadows lean violet-blue, lights warm yellow or pink,
+// jittered per stroke; never black.
+fn monet_colour(c: vec3<f32>, h: vec4<f32>) -> vec3<f32> {
+    let l = luma(c);
+    var col = c;
+    if l < 0.45 {
+        let violet = mix(vec3<f32>(0.42, 0.34, 0.68), vec3<f32>(0.3, 0.38, 0.7), h.z);
+        col = mix(c, violet * max(l, 0.2) / luma(violet), 0.35 + 0.3 * h.w);
+    } else {
+        let warm = mix(vec3<f32>(1.0, 0.9, 0.55), vec3<f32>(1.0, 0.76, 0.78), h.z);
+        col = mix(c, warm * min(l * 1.15, 1.0), 0.15 + 0.3 * h.w);
+    }
+    col += (vec3<f32>(h.y, h.w, h.x) - 0.5) * 0.16;
+    return max(col, vec3<f32>(0.16, 0.13, 0.26));
+}
+
+fn monet_creature(p: vec2<f32>) -> vec4<f32> {
+    let cs = 5.0;
+    let lp = p - rig.body.xy;
+    let cell = floor(lp / cs);
+    let axes = array<vec2<f32>, 4>(vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(0.0, -1.0));
+    var g = vec2<f32>(0.0);
+    var own = vec4<f32>(0.0);
+    var own_eye = false;
+    var best = -1.0;
+    var bc = vec3<f32>(0.0);
+    var bv = 0.0;
+    var dir = normalize(vec2<f32>(1.0, -0.6));
+    // One `creature_at` call site in a loop the driver can't unroll (u.style.w is 0): four
+    // gradient samples, the pixel itself, then the nine strokes round it.
+    for (var k = 0u; k < 14u + u32(u.style.w); k++) {
+        var q = p;
+        var h = vec4<f32>(0.0);
+        var ci = vec2<f32>(0.0);
+        if k < 4u {
+            q = p + axes[k] * 5.0;
+        } else if k > 4u {
+            let j = i32(k) - 5;
+            ci = cell + vec2<f32>(f32(j % 3 - 1), f32(j / 3 - 1));
+            h = paint_hash(ci, 0x51u);
+            q = rig.body.xy + (ci + 0.5 + (h.xy - 0.5) * 0.9) * cs;
+        }
+        eye_hit = false;
+        let s = creature_at(q);
+        if k < 4u {
+            g += axes[k] * s.a;
+            if k == 3u {
+                let gl = length(g);
+                if gl > 0.15 {
+                    var t = vec2<f32>(-g.y, g.x) / gl;
+                    t = select(t, -t, dot(t, dir) < 0.0);
+                    dir = normalize(mix(dir, t, smoothstep(0.15, 0.7, gl)));
+                }
+            }
+            continue;
+        }
+        if k == 4u {
+            own = s;
+            own_eye = eye_hit;
+            continue;
+        }
+        if s.a < 0.4 {
+            continue;
+        }
+        let ang = (h.z - 0.5) * 0.7;
+        let sd = rot(dir, ang);
+        let st = paint_stroke(p - q, sd, 6.0 + 4.0 * h.w, 3.0 + h.x);
+        if st.x < 0.0 && h.y > best {
+            best = h.y;
+            bc = monet_colour(unpremul(s) * paint_lift(), h);
+            bv = st.y + h.z * 6.0;
+        }
+    }
+    let a = u.opacity;
+    if own_eye && own.a > 0.5 {
+        let c = unpremul(own);
+        return vec4<f32>(c * a, a);
+    }
+    var col = bc;
+    var cover = 0.0;
+    if best >= 0.0 {
+        cover = 1.0;
+        // Bristle marks along the stroke.
+        col *= 0.95 + 0.06 * sin(bv * 3.0);
+    } else if own.a > 0.5 {
+        // Underpainting between strokes: the colour here, softened.
+        col = monet_colour(unpremul(own) * paint_lift(), vec4<f32>(0.5)) * 0.92;
+        cover = 0.9;
+    }
+    // Dark features (pupils, nostrils, mouths) as deliberate deep-violet dabs.
+    if own.a > 0.5 && luma(unpremul(own)) < 0.1 && luma(col) > 0.25 {
+        col = vec3<f32>(0.17, 0.12, 0.3);
+        cover = 1.0;
+    }
+    col *= paint_canvas(p);
+    let ca = cover * a;
+    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * ca, ca);
 }
 
 struct ParticleOut {
@@ -2001,6 +2182,12 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
         let q = in.uv;
         let on = select(abs(q.x) + abs(q.y) < 0.95, abs(q.x) < 0.95 && abs(q.y + 0.9 * abs(q.x) - 0.3) < 0.34, in.heart == 3u);
         let a = select(0.0, u.opacity, on);
+        return vec4<f32>(in.col * a, a);
+    }
+    if m == STYLE_MONET && in.heart != 1u {
+        // Monet: one soft paint dab.
+        let q = rot(in.uv, 0.6);
+        let a = (1.0 - smoothstep(0.75, 1.0, length(q / vec2<f32>(1.0, 0.5)))) * u.opacity;
         return vec4<f32>(in.col * a, a);
     }
     if in.heart == 1u {

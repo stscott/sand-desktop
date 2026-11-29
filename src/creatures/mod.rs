@@ -122,6 +122,7 @@ pub fn shader_source(base: &str, style: crate::config::VisitorStyle) -> String {
         V::Sand => "sand_creature(in.px, pixel_creature(in.px))",
         V::Constellation => "constellation_creature(in.px)",
         V::Deco => "deco_creature(in.px)",
+        V::Monet => "monet_creature(in.px)",
     };
     s += &format!("\n@fragment\nfn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {{\n    return {body};\n}}\n");
     let mut dispatch = String::from("fn creature_at(p: vec2<f32>) -> vec4<f32> {\n    switch rig.on {\n");
@@ -882,6 +883,8 @@ impl PoseClock {
             V::Cutout if cfg.visitor_fps <= 0.0 => 16.0,
             // Stop-motion: clay steps at 12 fps unless `visitor_fps` says otherwise.
             V::Clay if cfg.visitor_fps <= 0.0 => 12.0,
+            // Monet holds each pose's brush strokes for a 12 fps step.
+            V::Monet if cfg.visitor_fps <= 0.0 => 12.0,
             _ => cfg.visitor_fps,
         }
     }
