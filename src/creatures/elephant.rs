@@ -72,8 +72,16 @@ const LEG_SLACK: f32 = 1.04;
 /// bends forward as the foot swings back under it; the elbow, high near the body, points back.
 const WRIST_H: f32 = 66.0;
 
-/// Dali style: the body rides this much higher (local px) on long, thin, jointed stilt legs.
-const STILT_LIFT: f32 = 400.0;
+/// Dali style: the body rides this much higher (local px) on very long, spindly, many-jointed
+/// legs, and the whole elephant is drawn this much smaller (a lean body high above the sand).
+const STILT_LIFT: f32 = 1000.0;
+const STILT_BODY: f32 = 0.6;
+/// Dali style: the body's height and the head's size over the ordinary elephant's (lean and
+/// bony, a small head), and the monument carried on its back: height, half-width at the foot,
+/// and how far it floats above the saddle (local px).
+const STILT_BELLY: f32 = 0.74;
+const STILT_HEAD: f32 = 0.8;
+const OBELISK: [f32; 3] = [380.0, 30.0, 28.0];
 
 /// Hip to foot along leg `i` (local) for a body raised by `lift`. The hind legs have almost
 /// no slack: they stay straight.
@@ -187,10 +195,9 @@ pub struct Elephant {
 
 impl Elephant {
     pub fn new(env: &Env, scale: f32, speed: f32, reach: f32, wanted: u64, stilts: bool, rng: &mut Rng) -> Elephant {
-        let s = scale;
+        // On stilts the whole elephant is smaller; it walks slowly and delicately.
+        let s = if stilts { scale * STILT_BODY } else { scale };
         let lift = if stilts { STILT_LIFT } else { 0.0 };
-        // On stilts it walks slowly and delicately.
-        let speed = if stilts { speed * 0.6 } else { speed };
         let margin = REACH_X * s + 60.0 * s;
         let (hx, _) = env.best_heap(margin, env.w_px - margin);
         let facing = if hx < env.w_px * 0.5 { 1.0 } else { -1.0 };
@@ -276,12 +283,17 @@ impl Elephant {
 
     /// Trunk segment length (local px): on stilts the trunk is long enough to reach the sand.
     fn seg(&self) -> f32 {
-        SEG + self.lift * 0.125
+        SEG + self.lift * 0.11
     }
 
     /// Tail link length (local px): on stilts the tail hangs long.
     fn tail_link(&self) -> f32 {
         if self.lift > 0.0 { TAIL_LINK * 2.6 } else { TAIL_LINK }
+    }
+
+    /// Stride length (local px): long stately steps on stilts.
+    fn stride(&self) -> f32 {
+        STRIDE + 0.18 * self.lift
     }
 
     fn bob(&self) -> f32 {
@@ -328,7 +340,7 @@ impl Elephant {
             // Hips tilt with the body; each foot steps straight under its hip (legs stay
             // upright on a slope) and stands on the sand there.
             self.hips[i] = self.world([HIPS[i][0], HIPS[i][1] + bob / s]);
-            let fx = self.hips[i][0] + u * STRIDE * self.walk_blend * s * f;
+            let fx = self.hips[i][0] + u * self.stride() * self.walk_blend * s * f;
             let step_h = 20.0 + 0.08 * self.lift;
             let fy = env.ground(fx.clamp(0.0, env.w_px - 1.0)) + 7.0 * s - lift * step_h * s * self.walk_blend;
             // A leg reaches no further than its length (into a hole it digs, the foot hangs).
@@ -360,9 +372,13 @@ impl Elephant {
             }
             c
         };
-        // On stilts the long trunk hangs in a gentle forward curve, clear of the sand.
-        let bend = if self.lift > 0.0 { (1.45, 0.12) } else { (1.32, 0.05) };
-        let rest = chain(l, &|k| bend.0 + sway - bend.1 * k);
+        // On stilts the long thin trunk hangs nearly straight down, curling forward and up at
+        // the tip, clear of the sand.
+        let rest = if self.lift > 0.0 {
+            chain(l, &|k| 1.5 + sway - 0.04 * k - 0.3 * (k - 7.0).max(0.0))
+        } else {
+            chain(l, &|k| 1.32 + sway - 0.05 * k)
+        };
         // The curl keeps the ordinary segment length, so the tip still lands on the mouth (a
         // long trunk draws itself in as it curls).
         let curl = chain(SEG * s, &|k| 0.8 + 0.3 * k + 0.02 * k * k);
@@ -469,7 +485,7 @@ impl Creature for Elephant {
             };
             let step = (self.speed * s * dt).min((goal - self.x).abs());
             self.x += step * (goal - self.x).signum();
-            self.phase += step / (STRIDE * s * 2.0);
+            self.phase += step / (self.stride() * s * 2.0);
             match self.state {
                 State::Exit => {
                     let off = (offscreen(self.lift) + 50.0) * s;
@@ -724,31 +740,37 @@ impl Creature for Elephant {
         let bob = self.bob();
         let w = |l: V2| -> V2 { self.world([l[0], l[1] + bob / s]) };
         rig.on = id_of("elephant");
-        let b = w([BODY[0], BODY[1]]);
-        rig.body = [b[0], b[1], BODY[2] * s * f.abs().max(0.25), BODY[3] * s];
+        let belly = if self.lift > 0.0 { STILT_BELLY } else { 1.0 };
+        let head = if self.lift > 0.0 { STILT_HEAD } else { 1.0 };
+        let b = w([BODY[0], BODY[1] + (1.0 - belly) * 0.3 * BODY[3]]);
+        rig.body = [b[0], b[1], BODY[2] * s * f.abs().max(0.25), BODY[3] * belly * s];
         // The body ellipse turns with the slope.
         rig._p[0] = self.slope.to_bits();
         let h = w([HEAD[0], HEAD[1]]);
-        rig.head = [h[0], h[1], HEAD[2] * s, 26.0 * s];
+        rig.head = [h[0], h[1], HEAD[2] * head * s, 26.0 * head * s];
         let puff = if self.state == State::Chew { 1.0 + 0.25 * (self.chew * 10.0).sin().abs() } else { 1.0 };
         let c = w([CHEEK[0], CHEEK[1]]);
-        rig.cheek = [c[0], c[1], CHEEK[2] * s * puff, (self.state == State::Chew) as i32 as f32];
-        let e = w([EAR[0], EAR[1]]);
-        rig.ear = [e[0], e[1], EAR[2] * s * f.abs().max(0.3), EAR[3] * s];
-        let ear_ang = (-0.12 + 0.13 * (self.t * 2.3).sin() + 0.07 * (6.2832 * self.phase).sin() * self.walk_blend) * f.signum();
+        rig.cheek = [c[0], c[1], CHEEK[2] * head * s * puff, (self.state == State::Chew) as i32 as f32];
+        // On stilts the ears are narrower and hang lower, drooping.
+        let (e, ear_w, droop) = if self.lift > 0.0 { (w([EAR[0] + 6.0, EAR[1] + 22.0]), 0.62, 0.22) } else { (w([EAR[0], EAR[1]]), 1.0, 0.0) };
+        rig.ear = [e[0], e[1], EAR[2] * ear_w * s * f.abs().max(0.3), EAR[3] * s];
+        let ear_ang = (-0.12 - droop + 0.13 * (1.0 - droop * 2.5) * (self.t * 2.3).sin() + 0.07 * (6.2832 * self.phase).sin() * self.walk_blend) * f.signum();
         let blink = {
             let k = (self.t % 3.7) / 3.7;
             if k > 0.96 { 1.0 - ((k - 0.98).abs() / 0.02) } else { 0.0 }
         };
-        rig.misc = [ear_ang, f, blink.clamp(0.0, 1.0), 3.0 * s];
+        // Stilts: no cartoon outline (the shading carries the form).
+        rig.misc = [ear_ang, f, blink.clamp(0.0, 1.0), if self.lift > 0.0 { 0.6 } else { 3.0 * s }];
         let ey = w([EYE[0], EYE[1]]);
         // eye.w: 1 = stilt legs (the shader draws them thin and jointed).
         rig.eye = [ey[0], ey[1], EYE[2] * s, (self.lift > 0.0) as i32 as f32];
         let ta = w([TUSK[0], TUSK[1]]);
         let tb = w([TUSK[2], TUSK[3]]);
+        // Stilts: small tusks.
+        let tb = if self.lift > 0.0 { lerp(ta, tb, 0.55) } else { tb };
         rig.tusk = [ta[0], ta[1], tb[0], tb[1]];
-        // Stilts bend more at every joint, like an insect's legs.
-        let slack = if self.lift > 0.0 { 1.12 } else { 1.0 };
+        // Stilts stay near straight, bending delicately at each joint.
+        let slack = if self.lift > 0.0 { 1.04 } else { 1.0 };
         for i in 0..4 {
             rig.legs[i] = [self.hips[i][0], self.hips[i][1], self.feet[i][0], self.feet[i][1]];
             if i % 2 == 1 {
@@ -786,7 +808,8 @@ impl Creature for Elephant {
         rig._p[2] = t2[1].to_bits();
         for i in 0..TRUNK_JOINTS {
             let k = i as f32 / (TRUNK_JOINTS - 1) as f32;
-            let base_r = (25.0 - 13.0 * k) * s;
+            // Stilts: a long thin trunk.
+            let base_r = (25.0 - 13.0 * k) * s * if self.lift > 0.0 { 0.72 } else { 1.0 };
             let pulse = (6.2832 * (2.2 * self.t + i as f32 * 0.13)).sin().max(0.0);
             let bulge = 1.0 + 0.28 * pulse * pulse * self.suck_w;
             let j = self.joints[i];
@@ -819,6 +842,19 @@ impl Creature for Elephant {
         grow([rig.body[0], rig.body[1]], BODY[2] * s + 4.0);
         grow([rig.head[0], rig.head[1]], (HEAD[2] + 10.0) * s);
         grow([rig.ear[0], rig.ear[1]], EAR[3] * s + 4.0);
+        if self.lift > 0.0 {
+            // The monument floating on its back: foot (x, y), height and half-width ride in
+            // the unused trunk joint slots 8..11 (the shader tilts it with the body).
+            let gap = OBELISK[2] + 4.0 * (self.t * 1.3).sin();
+            let top = BODY[1] + BODY[3] * ((1.0 - STILT_BELLY) * 0.3 - STILT_BELLY);
+            let foot = w([BODY[0] + 8.0, top - 4.0 - gap]);
+            rig.trunk[8][3] = foot[0];
+            rig.trunk[9][3] = foot[1];
+            rig.trunk[10][3] = OBELISK[0] * s;
+            rig.trunk[11][3] = OBELISK[1] * s;
+            grow(foot, OBELISK[1] * 1.6 * s);
+            grow([foot[0], foot[1] - OBELISK[0] * s], OBELISK[1] * s + OBELISK[0] * s * self.slope.abs());
+        }
         for l in &rig.legs {
             grow([l[0], l[1]], 36.0 * s);
             grow([l[2], l[3]], 36.0 * s);

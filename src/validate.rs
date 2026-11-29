@@ -640,7 +640,9 @@ fn check_visitor(cx: &mut Ctx, name: &str) {
     if let Some(p) = petted {
         detail += if p { "; petting registered" } else { "; petting did NOT register" };
     }
-    let mut pass = drawn > 0.15 && left_at.is_some() && changed > 0.0002 && petted != Some(false);
+    // The dali elephant is mostly thin legs and trunk: little of its tall box is drawn.
+    let min_drawn = if name == "elephant" && rig.cfg.visitor_style == VisitorStyle::Dali { 0.06 } else { 0.15 };
+    let mut pass = drawn > min_drawn && left_at.is_some() && changed > 0.0002 && petted != Some(false);
     if name == "elephant" {
         let blue_after = after.count([0, 0, W as i32, H as i32], |_, _, p| bluish(p)).0;
         detail += &format!("; window-coloured (blue) grain pixels {blue_before} -> {blue_after}");

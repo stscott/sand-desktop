@@ -11,25 +11,64 @@ fn el_fold(p: vec2<f32>, i: u32, r_hip: f32) -> f32 {
     return sd_cone(p, belly, knee + vec2<f32>(facing * 0.2 * r_hip, 0.0), 0.75 * r_hip, 0.6 * r_hip);
 }
 
-// A stilt leg (rig.eye.w = 1, the dali style): long and spindly like an insect's or a
-// stork's. Hip to knee (a thigh tapering out of the body), knee to the lowest joint (front:
-// the wrist, rig.trunk[0..3].w; hind: the hock, rig.trunk[4..7].w), then down to a small
-// rounded foot, with knobbly joints along the way.
+// A stilt leg (rig.eye.w = 1, the dali style): very long and spindly, like a crane fly's.
+// Hip to knee (a thin thigh out of the body), knee to the lowest joint (front: the wrist,
+// rig.trunk[0..3].w; hind: the hock, rig.trunk[4..7].w), then down to a pointed tip barely
+// touching the sand. Small knobbly joints at uneven spacing along the way, each segment kinked
+// very slightly backward; the leg tapers to almost nothing.
 fn el_stilt(p: vec2<f32>, i: u32) -> f32 {
-    let s = rig.head.z / 80.0;
+    let s = rig.leg_r.x / 33.0;
+    let facing = select(-1.0, 1.0, rig.misc.y >= 0.0);
     let hip = rig.legs[i].xy;
-    let foot = rig.legs[i].zw;
+    let foot = rig.legs[i].zw + vec2<f32>(0.0, -5.0 * s);
     let knee = leg_knee(i);
     let k = select(select(6u, 4u, i == 0u), select(2u, 0u, i == 1u), i % 2u == 1u);
     let low = vec2<f32>(rig.trunk[k].w, rig.trunk[k + 1u].w);
-    var d = sd_cone(p, hip, knee, 20.0 * s, 6.0 * s);
-    d = min(d, sd_cone(p, knee, low, 5.0 * s, 4.2 * s));
-    d = min(d, sd_cone(p, low, foot + vec2<f32>(0.0, -6.0 * s), 4.2 * s, 3.4 * s));
-    d = min(d, sd_circle(p, knee, 9.0 * s));
-    d = min(d, sd_circle(p, low, 7.5 * s));
-    d = min(d, sd_circle(p, mix(knee, low, 0.5), 5.5 * s));
-    d = min(d, sd_circle(p, mix(low, foot, 0.45), 5.0 * s));
-    return smin(d, sd_ellipse(p, foot + vec2<f32>(0.0, -4.0 * s), vec2<f32>(11.0 * s, 7.0 * s)), 3.0 * s);
+    // Backward (away from facing), across each segment.
+    let a = low - knee;
+    var na = normalize(vec2<f32>(-a.y, a.x) + vec2<f32>(0.0, 1e-4));
+    na *= select(1.0, -1.0, na.x * facing > 0.0);
+    let b = foot - low;
+    var nb = normalize(vec2<f32>(-b.y, b.x) + vec2<f32>(0.0, 1e-4));
+    nb *= select(1.0, -1.0, nb.x * facing > 0.0);
+    let j1 = mix(knee, low, 0.36) + na * 0.014 * length(a);
+    let j2 = mix(knee, low, 0.71) + na * 0.008 * length(a);
+    let j3 = mix(low, foot, 0.27) + nb * 0.012 * length(b);
+    let j4 = mix(low, foot, 0.61) + nb * 0.007 * length(b);
+    let m = 0.7;
+    var d = sd_cone(p, hip, knee, 13.0 * s, max(3.6 * s, m));
+    d = min(d, sd_cone(p, knee, j1, max(3.2 * s, m), max(2.8 * s, m)));
+    d = min(d, sd_cone(p, j1, j2, max(2.7 * s, m), max(2.4 * s, m)));
+    d = min(d, sd_cone(p, j2, low, max(2.3 * s, m), max(2.1 * s, m)));
+    d = min(d, sd_cone(p, low, j3, max(2.0 * s, m), max(1.7 * s, m)));
+    d = min(d, sd_cone(p, j3, j4, max(1.6 * s, m), max(1.2 * s, m)));
+    d = min(d, sd_cone(p, j4, foot, max(1.1 * s, m), m * 0.6));
+    // Knobbly joints.
+    d = min(d, sd_circle(p, knee, 5.2 * s));
+    d = min(d, sd_circle(p, j1, max(3.7 * s, 1.0)));
+    d = min(d, sd_circle(p, j2, max(3.2 * s, 1.0)));
+    d = min(d, sd_circle(p, low, max(3.9 * s, 1.0)));
+    d = min(d, sd_circle(p, j3, max(2.7 * s, 0.9)));
+    return min(d, sd_circle(p, j4, max(2.1 * s, 0.8)));
+}
+
+// The monument floating on the stilt elephant's back (dali): foot (rig.trunk[8..9].w),
+// height and half-width (rig.trunk[10..11].w), tilting with the body. A generic stepped
+// plinth, a tall tapering shaft and a pointed cap. Returns (distance, x across, height up).
+fn el_obelisk(p: vec2<f32>) -> vec3<f32> {
+    let foot = vec2<f32>(rig.trunk[8].w, rig.trunk[9].w);
+    let h = rig.trunk[10].w;
+    let w = rig.trunk[11].w;
+    let o = rot(p - foot, -bitcast<f32>(rig._p0));
+    let x = abs(o.x);
+    let y = -o.y;
+    var d = max(x - 1.55 * w, max(-y, y - 0.045 * h));
+    d = min(d, max(x - 1.22 * w, max(0.045 * h - y, y - 0.095 * h)));
+    let ws = mix(w, 0.6 * w, clamp((y - 0.095 * h) / (0.8 * h), 0.0, 1.0));
+    d = min(d, max(x - ws, max(0.095 * h - y, y - 0.895 * h)));
+    let wc = 0.64 * w * clamp((h - y) / (0.105 * h), 0.0, 1.0);
+    d = min(d, max((x - wc) * 0.95, max(0.895 * h - y, y - h)));
+    return vec3<f32>(d, o.x, y);
 }
 
 // An elephant leg. Hind: hip, knee, foot. Front: hip (high in the shoulder), elbow, wrist
@@ -55,7 +94,8 @@ fn el_leg(p: vec2<f32>, i: u32, r_hip: f32, r_foot: f32) -> f32 {
 }
 
 fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
-    let s = rig.head.z / 80.0;
+    let s = rig.leg_r.x / 33.0;
+    let stilts = rig.eye.w > 0.5;
     let facing = select(-1.0, 1.0, rig.misc.y >= 0.0);
     let body = rig.body_col.rgb;
     let dark = rig.dark_col.rgb;
@@ -92,6 +132,24 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
     // The body in its own (slope-tilted) frame.
     let pb = rig.body.xy + rot(p - rig.body.xy, -bitcast<f32>(rig._p0));
     var d = sd_ellipse(pb, rig.body.xy, rig.body.zw);
+    let bc = rig.body.xy;
+    let br = rig.body.zw;
+    if stilts {
+        // Lean and bony: shoulder and hip bones, a ridge of vertebrae along the back, and
+        // loose skin sagging in folds under the belly.
+        d = smin(d, sd_circle(pb, bc + vec2<f32>(0.5 * br.x * facing, -0.72 * br.y), 0.4 * br.y), 8.0 * s);
+        d = smin(d, sd_circle(pb, bc + vec2<f32>(-0.62 * br.x * facing, -0.62 * br.y), 0.36 * br.y), 8.0 * s);
+        for (var n = 0; n < 7; n++) {
+            let fx = -0.6 + 0.17 * f32(n);
+            let top = bc + vec2<f32>(fx * br.x * facing, -br.y * sqrt(1.0 - fx * fx) - 1.0 * s);
+            d = min(d, sd_circle(pb, top, 4.5 * s));
+        }
+        for (var n = 0; n < 3; n++) {
+            let fx = -0.42 + 0.38 * f32(n) + 0.05 * f32(n * n);
+            let fold = bc + vec2<f32>(fx * br.x * facing, (0.84 - 0.05 * f32(n)) * br.y);
+            d = smin(d, sd_ellipse(pb, fold, vec2<f32>(0.15 * br.x, (0.24 - 0.04 * f32(n)) * br.y)), 10.0 * s);
+        }
+    }
     d = smin(d, sd_circle(p, rig.head.xy, rig.head.z), rig.head.w);
     d = smin(d, sd_circle(p, rig.cheek.xy, rig.cheek.z), 10.0 * s);
     let dl2 = el_leg(p, 2u, lr.x, lr.y);
@@ -135,6 +193,29 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
         if dthigh < 0.0 && rig.eye.w < 0.5 {
             c *= 1.0 - 0.10 * smoothstep(-2.0 * s, 0.0, dthigh) * smoothstep(-2.0 * s, 8.0 * s, el_fold(p, 2u, lr.x));
         }
+        if stilts && dtr > d + 1.5 {
+            // Bony form: ribs across the flank, wrinkles low on the legs and belly folds.
+            let bq = (pb - bc) / br;
+            let ribs = (1.0 - smoothstep(0.55, 0.95, length(bq - vec2<f32>(0.2 * facing, 0.0))));
+            c *= 1.0 - 0.09 * ribs * smoothstep(0.35, 0.9, sin(bq.x * facing * 26.0 + bq.y * 3.0));
+            let low = smoothstep(0.4, 1.1, bq.y);
+            c *= 1.0 - 0.07 * low * smoothstep(0.2, 1.0, sin(bq.y * 40.0 + 6.0 * sin(bq.x * 9.0)));
+            c *= 1.0 + 0.12 * (1.0 - smoothstep(-0.95, -0.55, bq.y));
+            // An ornate saddle cloth over the back: crimson with a gold border and lozenges,
+            // its lower edge hanging in scallops.
+            let cq = vec2<f32>((pb.x - bc.x) * facing, pb.y - bc.y);
+            let sc = 18.0 * s;
+            let fs = fract(cq.x / sc) * 2.0 - 1.0;
+            let yb = 0.08 * br.y + 6.0 * s * sqrt(max(1.0 - fs * fs, 0.0));
+            let dc = max(max(-0.56 * br.x - cq.x, cq.x - 0.26 * br.x), cq.y - yb);
+            if dc < 1.0 {
+                var cc = vec3<f32>(0.5, 0.09, 0.11) * (0.8 + 0.35 * (1.0 - smoothstep(-br.y, 0.2 * br.y, cq.y)));
+                let lz = abs(fract((cq.x + cq.y) / (14.0 * s)) - 0.5) + abs(fract((cq.x - cq.y) / (14.0 * s)) - 0.5);
+                cc = mix(cc, vec3<f32>(0.62, 0.16, 0.14), 0.5 * smoothstep(0.42, 0.5, lz));
+                cc = mix(cc, vec3<f32>(0.86, 0.66, 0.28), smoothstep(-4.5 * s, -3.0 * s, dc) * 0.9);
+                c = mix(c, cc, cov(dc));
+            }
+        }
         // Rosy cheek.
         let dch = sd_circle(p, rig.cheek.xy + vec2<f32>(-4.0 * s * facing, -2.0 * s), rig.cheek.z * 0.55);
         c = mix(c, mix(c, rig.ear_col.rgb * 1.15, 0.6), (1.0 - smoothstep(-8.0 * s, 6.0 * s, dch)) * (0.35 + 0.35 * rig.cheek.w));
@@ -142,6 +223,32 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
         c *= 1.0 - 0.14 * smoothstep(-22.0 * s, 0.0, d);
         c = mix(c, dark * 0.75, smoothstep(-outline, -0.3, d));
         col = over(col, c, cov(d));
+    }
+
+    if stilts {
+        // Gold tassels on cords from the saddle cloth's scallops.
+        let cq = vec2<f32>((pb.x - bc.x) * facing, pb.y - bc.y);
+        let sc = 18.0 * s;
+        let tx = (floor(cq.x / sc) + 0.5) * sc;
+        if tx > -0.56 * br.x && tx < 0.26 * br.x {
+            let y0 = 0.08 * br.y + 6.0 * s;
+            let dt = min(sd_cone(cq, vec2<f32>(tx, y0), vec2<f32>(tx, y0 + 6.0 * s), 0.9 * s, 0.9 * s), sd_cone(cq, vec2<f32>(tx, y0 + 6.0 * s), vec2<f32>(tx, y0 + 13.0 * s), 1.6 * s, 3.2 * s));
+            if dt < 1.0 {
+                col = over(col, vec3<f32>(0.84, 0.62, 0.24) * (1.05 - 0.4 * clamp((cq.x - tx) / (3.0 * s) + 0.5, 0.0, 1.0)), cov(dt));
+            }
+        }
+        // The monument, floating just above the saddle: pale stone lit from the left, the
+        // right face in shade, the step tops catching the light.
+        let ob = el_obelisk(p);
+        if ob.x < 1.0 {
+            let hh = rig.trunk[10].w;
+            var c = vec3<f32>(0.82, 0.75, 0.62);
+            let ridge = rig.trunk[11].w * 0.12;
+            c *= mix(1.06, 0.66, smoothstep(ridge - 1.0, ridge + 1.0, ob.y));
+            c *= 1.0 + 0.12 * (1.0 - smoothstep(0.0, 2.0 * s, abs(ob.z - 0.045 * hh))) + 0.12 * (1.0 - smoothstep(0.0, 2.0 * s, abs(ob.z - 0.095 * hh)));
+            c *= 0.9 + 0.12 * clamp(ob.z / hh, 0.0, 1.0);
+            col = over(col, c, cov(ob.x));
+        }
     }
 
     // Toenails on the near feet (stilt feet have none).
@@ -176,7 +283,8 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
         let di = sd_ellipse(q, vec2<f32>(-0.06 * rig.ear.z * facing, 0.06 * rig.ear.w), rig.ear.zw * vec2<f32>(0.7, 0.74));
         c = mix(c, rig.ear_col.rgb, (1.0 - smoothstep(-6.0 * s, 4.0 * s, di)) * 0.8);
         // Pixel style: the rim a solid line one block wide instead of a broken thin one.
-        let rim = select(smoothstep(-outline, -0.3, de), step(-0.75 * px_block(), de), pixel_style());
+        // Stilts (dali): no rim, the ear shaded darker toward its lower edge instead.
+        let rim = select(select(smoothstep(-outline, -0.3, de), step(-0.75 * px_block(), de), pixel_style()), 0.25 * smoothstep(-12.0 * s, 0.0, de), stilts);
         c = mix(c, dark * 0.75, rim);
         col = over(col, c, cov(de));
     }

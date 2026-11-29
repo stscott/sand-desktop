@@ -2299,25 +2299,41 @@ fn dali_ring(j: u32) -> vec2<f32> {
     return vec2<f32>(cos(a), sin(a)) * select(5.0, 16.0, j >= 6u);
 }
 
-// How far the underside droops at x: in some columns counted from the body (so they stay put
-// on it), a rounded drip.
-fn dali_drip(x: f32, h: f32) -> f32 {
-    let w = max(0.05 * h, 7.0);
+// The drip hanging from the underside at x, in some columns counted from the body (so they
+// stay put on it): a rounded drop on a narrowing neck. Counted down from the underside: the
+// neck covers 0..x, the drop y..z (z = 0: no drip here), w = across the drip (-1..1).
+fn dali_drip(x: f32, h: f32) -> vec4<f32> {
+    let w = max(0.06 * h, 9.0);
     let k = (x - rig.body.x) / w;
     let i = floor(k);
-    if dali_rand(i) < 0.5 {
-        return 0.0;
+    if dali_rand(i) < 0.4 {
+        return vec4<f32>(0.0);
     }
-    let len = h * (0.04 + 0.1 * dali_rand(i + 31.0));
-    let wf = 0.25 + 0.2 * dali_rand(i + 7.0);
-    let f = (fract(k) - 0.5) / wf;
-    return len * sqrt(max(1.0 - f * f, 0.0));
+    let len = max(h * (0.07 + 0.13 * dali_rand(i + 31.0)), 10.0);
+    let r = min(w * (0.28 + 0.1 * dali_rand(i + 7.0)), 0.38 * len);
+    let c = len - r;
+    let dx = (fract(k) - 0.5) * w;
+    let ax = abs(dx);
+    let sw = 0.55 * r;
+    let wt = 0.47 * w;
+    var neck = 0.0;
+    if ax <= sw {
+        neck = c;
+    } else if ax < wt {
+        neck = c * (1.0 - sqrt((ax - sw) / (wt - sw)));
+    }
+    var drop = vec2<f32>(1e9, 0.0);
+    if ax < r {
+        let hb = sqrt(r * r - ax * ax);
+        drop = vec2<f32>(c - hb, c + hb);
+    }
+    return vec4<f32>(neck, drop.x, max(drop.y, neck), dx / r);
 }
 
 // Shadow geometry: sand `d` px under its surface shows the visitor's outline at height
 // d / DALI_SHADOW_DEPTH, thrown DALI_SHADOW_LEN times that height to the right.
 const DALI_SHADOW_DEPTH: f32 = 0.16;
-const DALI_SHADOW_LEN: f32 = 1.5;
+const DALI_SHADOW_LEN: f32 = 2.2;
 
 fn dali_creature(p: vec2<f32>) -> vec4<f32> {
     let h = dali_height();
@@ -2326,7 +2342,9 @@ fn dali_creature(p: vec2<f32>) -> vec4<f32> {
     let hq = yb - q0.y;
     let e = rig.geo[1].y;
     let in_legs = hq > 0.0 && hq < rig.geo[0].w && e > 0.3;
-    let drip = dali_drip(p.x, h);
+    // Drips sized for a visitor of ordinary height (the stilt elephant is mostly legs).
+    let dv = dali_drip(p.x, min(h, 300.0));
+    let drip = dv.z;
     // Only a thick part's underside drips (not thin limbs or the trunk).
     let thick = 0.08 * h;
     let drip_ok = drip > 0.5 && rig.geo[1].z > 0.0 && hq + drip > rig.geo[1].z;
@@ -2361,11 +2379,19 @@ fn dali_creature(p: vec2<f32>) -> vec4<f32> {
     var inner = vec4<f32>(0.0);
     var above = false;
     var dripc = vec4<f32>(0.0);
+    var gap = false;
+    var line_ok = false;
+    var ldark = 0u;
+    var drop = false;
     var shadow = 0.0;
+    // Inner ring: brightness and colour of each sample (thin dark line art is softened).
+    var lum6 = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    var col6 = array<vec3<f32>, 6>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
     // 0: the pixel; 1-2: either side (thinned legs); 3-14: two rings (form and edges);
     // 15: just inside the edge (its colour, no outline); 16: well above the drip (is the part
-    // thick?); 17-18: up the drip; 19: the shadow's source.
-    for (var k = 0u; k < 20u + u32(u.style.w); k++) {
+    // thick?); 17: up the neck; 18: the gap above the drop (must be clear); 19: up through the
+    // drop; 20: the shadow's source; 21-28: a close ring (is a dark pixel a thin line?).
+    for (var k = 0u; k < 29u + u32(u.style.w); k++) {
         var q = q0;
         if k == 0u {
             if !inside {
@@ -2391,16 +2417,42 @@ fn dali_creature(p: vec2<f32>) -> vec4<f32> {
                 continue;
             }
             q = q0 - vec2<f32>(0.0, drip + thick);
-        } else if k <= 18u {
-            if !above || dripc.a > 0.5 {
+        } else if k == 17u {
+            if !above || dv.x < 0.5 {
                 continue;
             }
-            q = q0 - vec2<f32>(0.0, drip * f32(k - 16u) * 0.5);
-        } else {
+            q = q0 - vec2<f32>(0.0, dv.x);
+        } else if k == 18u {
+            if !above || dripc.a > 0.5 || dv.y > 1e8 {
+                continue;
+            }
+            q = q0 - vec2<f32>(0.0, max(dv.y - 0.5, 0.0));
+        } else if k == 19u {
+            if !above || dripc.a > 0.5 || dv.y > 1e8 || gap {
+                continue;
+            }
+            q = q0 - vec2<f32>(0.0, dv.z);
+        } else if k == 20u {
             if src.x < -1e4 || amin * c0.a > 0.99 {
                 continue;
             }
             q = src;
+        } else {
+            if k == 21u {
+                // Close around a dark interior pixel with lighter form around it: is it a
+                // thin line?
+                let l0 = luma(unpremul(c0));
+                var nl = 0u;
+                for (var j = 0u; j < 6u; j++) {
+                    nl += u32(lum6[j] > l0 + 0.12 && lum6[j] < 8.0);
+                }
+                line_ok = c0.a > 0.5 && rim < 0.1 && nl >= 2u;
+            }
+            if !line_ok {
+                continue;
+            }
+            let a = f32(k - 21u) * 0.7853982;
+            q = q0 + vec2<f32>(cos(a), sin(a)) * 2.5;
         }
         let s = creature_at(q);
         if k == 0u {
@@ -2411,6 +2463,8 @@ fn dali_creature(p: vec2<f32>) -> vec4<f32> {
             let o = dali_ring(k - 3u);
             let a = clamp(s.a, 0.0, 1.0);
             if k < 9u {
+                lum6[k - 3u] = select(9.0, luma(unpremul(s)), a > 0.5);
+                col6[k - 3u] = unpremul(s);
                 g1 += o / dot(o, o) * a;
                 rim += (1.0 - a) / 6.0;
             } else {
@@ -2420,12 +2474,17 @@ fn dali_creature(p: vec2<f32>) -> vec4<f32> {
             inner = s;
         } else if k == 16u {
             above = s.a > 0.5;
-        } else if k <= 18u {
+        } else if k == 18u {
+            gap = s.a > 0.5;
+        } else if k <= 19u {
             if s.a > dripc.a {
                 dripc = s;
+                drop = k == 19u;
             }
-        } else {
-            shadow = select(0.0, 0.45, s.a > 0.5);
+        } else if k == 20u {
+            shadow = select(0.0, 0.6, s.a > 0.5);
+        } else if s.a > 0.5 && luma(unpremul(s)) < luma(unpremul(c0)) + 0.06 {
+            ldark |= 1u << (k - 21u);
         }
     }
     let a0 = clamp(c0.a * min(amin, 1.0), 0.0, 1.0);
@@ -2442,6 +2501,25 @@ fn dali_creature(p: vec2<f32>) -> vec4<f32> {
         if inner.a > 0.5 && rim > 0.05 {
             c = mix(c, unpremul(inner), smoothstep(0.05, 0.3, rim));
         }
+        // Thin dark line art inside the form (darker than the samples on either side, but
+        // continuing along a line through it, unlike an eye) fades into the surrounding colour.
+        if rim < 0.1 {
+            let l0 = luma(c);
+            var lsum = vec3<f32>(0.0);
+            var nl = 0.0;
+            for (var j = 0u; j < 6u; j++) {
+                if lum6[j] > l0 + 0.12 && lum6[j] < 8.0 {
+                    lsum += col6[j];
+                    nl += 1.0;
+                }
+            }
+            // Dark on both sides along one or two directions only: a line (a dot or a pupil
+            // is dark all round or not at all).
+            let pairs = countOneBits(ldark & (ldark >> 4u) & 15u);
+            if line_ok && pairs >= 1u && pairs <= 2u && nl >= 2.0 {
+                c = mix(c, lsum / nl, 0.8);
+            }
+        }
         let n = normalize(vec3<f32>(-(g1 * 1.5 + g2 * 6.0), 1.0));
         let ndl = dot(n, l) + 0.3 * (0.45 - xr);
         let lit = smoothstep(0.0, 1.0, clamp(0.55 + 1.1 * (ndl - 0.3), 0.0, 1.0));
@@ -2454,9 +2532,12 @@ fn dali_creature(p: vec2<f32>) -> vec4<f32> {
         out = vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a0, a0);
     }
     if dripc.a > 0.02 && out.a < 0.99 {
-        // A drip: the underside's colour in shade.
+        // A drip: the underside's colour in shade, rounded (lit on its left, a glint on the
+        // drop).
         let c = unpremul(dripc);
-        let col = mix(c * 0.55, blue * (0.5 + luma(c)), 0.45);
+        var col = mix(c * 0.72, blue * (0.5 + luma(c)), 0.28);
+        col *= 0.8 + 0.5 * clamp(0.5 - 0.6 * dv.w, 0.0, 1.0);
+        col += vec3<f32>(1.0, 0.92, 0.8) * 0.3 * (1.0 - smoothstep(0.1, 0.3, abs(dv.w + 0.4))) * select(0.0, 1.0, drop);
         let a = clamp(dripc.a, 0.0, 1.0);
         out += vec4<f32>(col * a, a) * (1.0 - out.a);
     }
