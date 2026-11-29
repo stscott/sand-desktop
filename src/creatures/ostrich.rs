@@ -904,6 +904,10 @@ impl Creature for Ostrich {
         }
     }
 
+    fn foot_width(&self) -> f32 {
+        22.0 * self.s
+    }
+
     fn feet(&self) -> Vec<[f32; 2]> {
         self.leg_feet().iter().map(|f| f.0).collect()
     }

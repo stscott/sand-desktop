@@ -813,6 +813,10 @@ impl Creature for Pug {
         }
     }
 
+    fn foot_width(&self) -> f32 {
+        18.0 * self.s
+    }
+
     fn feet(&self) -> Vec<[f32; 2]> {
         if self.roll > 0.0 { Vec::new() } else { self.paws().to_vec() }
     }

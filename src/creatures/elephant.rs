@@ -703,6 +703,10 @@ impl Creature for Elephant {
         }
     }
 
+    fn foot_width(&self) -> f32 {
+        56.0 * self.s
+    }
+
     fn feet(&self) -> Vec<[f32; 2]> {
         self.feet.to_vec()
     }

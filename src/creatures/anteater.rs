@@ -1063,6 +1063,10 @@ impl Creature for Anteater {
         self.set(State::Rear);
     }
 
+    fn foot_width(&self) -> f32 {
+        16.0 * self.s
+    }
+
     fn feet(&self) -> Vec<[f32; 2]> {
         let paws = self.paws();
         // Front paws spread wide while rearing are in the air.

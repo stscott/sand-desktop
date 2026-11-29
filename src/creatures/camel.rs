@@ -1034,6 +1034,10 @@ impl Creature for Camel {
         }
     }
 
+    fn foot_width(&self) -> f32 {
+        24.0 * self.s
+    }
+
     fn feet(&self) -> Vec<[f32; 2]> {
         self.feet_world().to_vec()
     }

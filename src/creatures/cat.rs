@@ -908,6 +908,10 @@ impl Creature for Cat {
         }
     }
 
+    fn foot_width(&self) -> f32 {
+        14.0 * self.s
+    }
+
     fn feet(&self) -> Vec<[f32; 2]> {
         let (feet, _) = Cat::feet(self);
         feet.iter().map(|f| self.world(*f)).collect()
