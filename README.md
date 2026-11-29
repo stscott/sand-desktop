@@ -61,6 +61,65 @@ The layers, bottom to top, are public-domain paintings from Wikimedia Commons: T
 Fighting Temeraire*, Van Gogh's *The Starry Night* and *Sunflowers*, Monet's *Water Lilies*
 (1906), and Hokusai's *The Great Wave off Kanagawa*.
 
+## Styles
+
+Visitors and sand can each be drawn in a different style, and the two settings are
+independent: pixel-art visitors on painted sand is fine. Styles only change the look; the
+sand keeps its real colours underneath, switching back restores the normal look exactly, and
+settled sand still stops being drawn. `mono`, `term`, `crt`, `blueprint` and `woodcut` take
+their colours from the Omarchy theme and follow it when it changes.
+
+```
+sand-desktop ctl visitors STYLE|toggle   # toggle steps to the next style
+sand-desktop ctl sand STYLE|toggle
+```
+
+```toml
+# ~/.config/sand-desktop/config.toml (ctl changes are kept across restarts too)
+visitor_style = "smooth"  # smooth pixel ascii mono term cutout comic crt blueprint woodcut clay sand
+                          # constellation deco monet vangogh dali psychedelic mosaic marble
+sand_style = "normal"     # normal pixel term mono ascii crt blueprint woodcut comic cutout clay
+                          # constellation deco monet vangogh dali psychedelic mosaic marble
+```
+
+![The camel drawn in each visitor style, plus the dali elephant on stilt legs](docs/styles-visitors.jpg)
+
+![The same settled dune and dissolved-window grains drawn in each sand style](docs/styles-sand.jpg)
+
+| family | style | looks like |
+| --- | --- | --- |
+| default | `smooth` / `normal` | soft shaded drawing and lit, speckled sand |
+| pixel | `pixel` | chunky pixel art with hard edges and a dark outline |
+| | `mono` | 1-bit pixel art in the theme's foreground and background, dithered |
+| | `term` | pixel art in the theme's 16 terminal colours |
+| | `crt` | an old handheld screen: four accent shades, dot grid, scanlines |
+| | `mosaic` | small stone tiles with dark mortar; the sand gets a Greek-key border |
+| line | `ascii` | text characters in the grain or visitor colours |
+| | `blueprint` | thin glowing accent lines over a faint fill |
+| | `constellation` | stars joined by thin lines; the sand is a star field |
+| print and paper | `comic` | flat colour, halftone dots, black ink outline |
+| | `woodcut` | a two-ink print with carved hatching |
+| | `cutout` | torn construction paper with small drop shadows |
+| | `deco` | Art Deco poster: gold outlines, fans and chevrons |
+| | `psychedelic` | a 1960s poster: swirling bands of saturated colour |
+| painting | `monet` | short Impressionist brush dabs |
+| | `vangogh` | thick swirling impasto strokes |
+| | `dali` | smooth surrealist light with long hard shadows; visitors get long thin legs |
+| sculpted | `clay` | lumpy matte modelling clay |
+| | `marble` | polished veined marble |
+| | `sand` (visitors only) | visitors sculpted from the dune sand itself |
+
+- `cutout` steps visitor poses at 16 frames per second, and `clay`, `monet` and `vangogh` at
+  12, for a stop-motion feel. `visitor_fps` sets one rate for every style but `smooth` (0 =
+  these defaults, every other style every frame).
+- `mono`, `crt`, `blueprint`, `psychedelic` and `mosaic` sand draw every grain from a few
+  fixed colours, so dissolved windows lose their own colours while one of them is active
+  (they come back when you switch).
+- In `dali` the elephant walks on towering stilt legs. Its shape is chosen when it arrives,
+  so after switching it applies from its next visit.
+
+More detail per sand style is in [Sand styles](#sand-styles) under Config.
+
 ## Status: an experiment, lightly tested
 
 It was also a test of how quickly this could be built with AI: it was written in about a day,
