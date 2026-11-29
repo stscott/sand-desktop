@@ -6,7 +6,8 @@
 // the foot pad is a little wider than the wrist.
 fn el_leg(p: vec2<f32>, i: u32, r_hip: f32, r_foot: f32) -> f32 {
     if i % 2u == 0u {
-        return sd_leg(p, i, r_hip, r_foot);
+        // Hind: a broad thigh, the flank skin running down to the knee.
+        return sd_leg(p, i, r_hip * 1.35, r_foot);
     }
     let hip = rig.legs[i].xy;
     let foot = rig.legs[i].zw;

@@ -61,18 +61,18 @@ const TUSK: [f32; 4] = [168.0, -222.0, 198.0, -209.0];
 const TRUNK_BASE: V2 = [196.0, -250.0];
 const MOUTH: [f32; 3] = [160.0, -210.0, 13.0];
 const SEG: f32 = 24.0;
-/// Hips: far back, far front, near back, near front. The front legs start high in the
-/// shoulder.
-const HIPS: [V2; 4] = [[-95.0, -180.0], [78.0, -215.0], [-70.0, -176.0], [104.0, -211.0]];
+/// Hips: far back, far front, near back, near front. Both pairs start high in the body; the
+/// belly reaches down to the hind knees, so the hind legs show as near-straight columns.
+const HIPS: [V2; 4] = [[-95.0, -208.0], [78.0, -215.0], [-70.0, -204.0], [104.0, -211.0]];
 /// Leg length over standing height: a planted leg keeps a slight bend, a lifted one folds.
 const LEG_SLACK: f32 = 1.04;
 /// Front legs: the wrist sits about a fifth of the shoulder height above the ground and
 /// bends forward as the foot swings back under it; the elbow, high near the body, points back.
 const WRIST_H: f32 = 66.0;
 
-/// Hip to foot along leg `i` (local).
+/// Hip to foot along leg `i` (local). The hind legs have almost no slack: they stay straight.
 fn leg_len(i: usize) -> f32 {
-    (-HIPS[i][1] + 7.0) * LEG_SLACK
+    (-HIPS[i][1] + 7.0) * if i % 2 == 1 { LEG_SLACK } else { 1.01 }
 }
 
 /// Walk-cycle phase offsets (lateral sequence).
@@ -671,8 +671,10 @@ impl Creature for Elephant {
                 rig.trunk[k][3] = self.wrists[i][0];
                 rig.trunk[k + 1][3] = self.wrists[i][1];
             } else {
-                // Hind: one knee, bending forward.
-                let len = leg_len(i) * s;
+                // Hind: a near-straight column whatever the sand under the foot, with only a
+                // slight forward knee.
+                let (dx, dy) = (self.feet[i][0] - self.hips[i][0], self.feet[i][1] - self.hips[i][1]);
+                let len = (dx * dx + dy * dy).sqrt() * 1.03;
                 rig.set_knee(i, leg_joint(self.hips[i], self.feet[i], len * 0.5, len * 0.5, f));
             }
         }
