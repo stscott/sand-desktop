@@ -25,9 +25,13 @@ bar widget is just an on/off switch for it.
 
 ## Why it exists
 
-The question behind this project was whether you can add a long-lived change to the
-environment of a desktop: something that stays on all the time and becomes part of the place
-rather than an app you open. For that it has to:
+Things that live on the desktop have a long history: [xsnow](https://sourceforge.net/projects/xsnow)
+and XPenguins on X11, and today [Snowhush](https://github.com/mbezruchko/Snowhush),
+[LayerSnow](https://github.com/flipkips/desktop-snow-overlay), [Toplings](https://toplings.com/en)
+and many others, where snow settles on your windows or creatures walk along them. sand-desktop
+asks a narrower question: what happens if that layer is a persistent, conserved world, a
+falling-sand simulation where closed windows become sand that stays and visitors change the
+terrain, and can it live there all the time without getting in your way? For that it has to:
 
 - **persist**: the dunes and the ant colony are saved and restored across restarts and
   logins, so the desert you come back to is the one you left;
@@ -40,6 +44,21 @@ rather than an app you open. For that it has to:
 
 Once that worked, there was room for things that live there: ants that dig a colony in sand
 left alone, and visitors that wander in now and then.
+
+## Sand art
+
+Because a dissolved window becomes grains in its own colours, and every grain keeps its
+colour as it moves, you can build layered sand art: open pictures one after another in the
+same spot and close each with `sand-desktop ctl dissolve`. Each one pours onto the heap and
+avalanches down its slopes as a new stratum.
+
+![Sunflowers open in a window, crumbling into yellow sand, and the finished layered heap](docs/sand-art-steps.jpg)
+
+![A heap of five strata, each one a dissolved painting](docs/sand-art.jpg)
+
+The layers, bottom to top, are public-domain paintings from Wikimedia Commons: Turner's *The
+Fighting Temeraire*, Van Gogh's *The Starry Night* and *Sunflowers*, Monet's *Water Lilies*
+(1906), and Hokusai's *The Great Wave off Kanagawa*.
 
 ## Status: an experiment, lightly tested
 
