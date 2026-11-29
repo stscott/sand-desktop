@@ -49,24 +49,35 @@ fn approach(v: f32, target: f32, rate: f32) -> f32 {
     if v < target { (v + rate).min(target) } else { (v - rate).max(target) }
 }
 
-// Local rig (right-facing, feet at y = 0, before scaling).
-const BODY: [f32; 4] = [-10.0, -205.0, 150.0, 108.0];
-const HEAD: [f32; 3] = [128.0, -252.0, 80.0];
-const CHEEK: [f32; 3] = [150.0, -214.0, 36.0];
-const EAR: [f32; 4] = [92.0, -250.0, 60.0, 76.0];
-const EYE: [f32; 3] = [168.0, -276.0, 7.5];
-const TUSK: [f32; 4] = [168.0, -212.0, 198.0, -199.0];
-const TRUNK_BASE: V2 = [196.0, -240.0];
-const MOUTH: [f32; 3] = [160.0, -200.0, 13.0];
+// Local rig (right-facing, feet at y = 0, before scaling). Proportions from a side-on photo of
+// an African elephant: about 40% of the shoulder height is leg below the belly, the body is
+// about as long as the elephant is tall, the legs are thick columns.
+const BODY: [f32; 4] = [-10.0, -228.0, 150.0, 94.0];
+const HEAD: [f32; 3] = [128.0, -262.0, 80.0];
+const CHEEK: [f32; 3] = [150.0, -224.0, 36.0];
+const EAR: [f32; 4] = [92.0, -260.0, 60.0, 76.0];
+const EYE: [f32; 3] = [168.0, -286.0, 7.5];
+const TUSK: [f32; 4] = [168.0, -222.0, 198.0, -209.0];
+const TRUNK_BASE: V2 = [196.0, -250.0];
+const MOUTH: [f32; 3] = [160.0, -210.0, 13.0];
 const SEG: f32 = 24.0;
-/// Hips: far back, far front, near back, near front.
-const HIPS: [V2; 4] = [[-95.0, -168.0], [78.0, -168.0], [-70.0, -164.0], [104.0, -164.0]];
-/// Hip to foot along the leg (local): a little longer than standing height, so a planted leg
-/// keeps a slight bend and a lifted one folds at the knee.
-const LEG_LEN: f32 = 184.0;
+/// Hips: far back, far front, near back, near front. The front legs start high in the
+/// shoulder.
+const HIPS: [V2; 4] = [[-95.0, -180.0], [78.0, -215.0], [-70.0, -176.0], [104.0, -211.0]];
+/// Leg length over standing height: a planted leg keeps a slight bend, a lifted one folds.
+const LEG_SLACK: f32 = 1.04;
+/// Front legs: the wrist sits about a fifth of the shoulder height above the ground and
+/// bends forward as the foot swings back under it; the elbow, high near the body, points back.
+const WRIST_H: f32 = 66.0;
+
+/// Hip to foot along leg `i` (local).
+fn leg_len(i: usize) -> f32 {
+    (-HIPS[i][1] + 7.0) * LEG_SLACK
+}
+
 /// Walk-cycle phase offsets (lateral sequence).
 const LEG_PHASE: [f32; 4] = [0.5, 0.75, 0.0, 0.25];
-const TAIL_BASE: V2 = [-158.0, -228.0];
+const TAIL_BASE: V2 = [-158.0, -238.0];
 const STRIDE: f32 = 72.0;
 /// Trunk tip sits this far in front of the root when vacuuming.
 const REACH_X: f32 = 235.0;
@@ -140,6 +151,8 @@ pub struct Elephant {
     ik_joints: [V2; TRUNK_JOINTS],
     feet: [V2; 4],
     hips: [V2; 4],
+    /// Front-leg wrists (legs 1 and 3; world pixels).
+    wrists: [V2; 4],
     tip_target: V2,
     w_px: f32,
 }
@@ -189,6 +202,7 @@ impl Elephant {
             ik_joints: [[0.0; 2]; TRUNK_JOINTS],
             feet: [[0.0; 2]; 4],
             hips: [[0.0; 2]; 4],
+            wrists: [[0.0; 2]; 4],
             tip_target: [0.0; 2],
             w_px: env.w_px,
         };
@@ -259,7 +273,14 @@ impl Elephant {
             let fx = self.hips[i][0] + u * STRIDE * self.walk_blend * s * f;
             let fy = env.ground(fx.clamp(0.0, env.w_px - 1.0)) + 7.0 * s - lift * 20.0 * s * self.walk_blend;
             // A leg reaches no further than its length (into a hole it digs, the foot hangs).
-            self.feet[i] = [fx, fy.min(self.hips[i][1] + LEG_LEN * s * 0.99)];
+            self.feet[i] = [fx, fy.min(self.hips[i][1] + leg_len(i) * s * 0.99)];
+            if i % 2 == 1 {
+                // The wrist: straight above the planted foot; as the foot lifts it swings back
+                // under the wrist, which then leads it.
+                let flex = lift * self.walk_blend * 1.1;
+                let (sn, cs) = flex.sin_cos();
+                self.wrists[i] = [self.feet[i][0] + sn * WRIST_H * s * f, self.feet[i][1] - cs * WRIST_H * s];
+            }
         }
         // Trunk: parametric chain (rest <-> curl) blended with IK toward the tip target.
         let base = self.world([TRUNK_BASE[0], TRUNK_BASE[1] + bob / s]);
@@ -641,9 +662,19 @@ impl Creature for Elephant {
         rig.tusk = [ta[0], ta[1], tb[0], tb[1]];
         for i in 0..4 {
             rig.legs[i] = [self.hips[i][0], self.hips[i][1], self.feet[i][0], self.feet[i][1]];
-            // Front knees sit high and fold backward; hind knees bend forward.
-            let (upper, toward) = if i % 2 == 1 { (0.4, -f) } else { (0.5, f) };
-            rig.set_knee(i, leg_joint(self.hips[i], self.feet[i], LEG_LEN * s * upper, LEG_LEN * s * (1.0 - upper), toward));
+            if i % 2 == 1 {
+                // Front: hip to elbow (high, pointing back) to wrist; the wrist to the foot is
+                // drawn by the shader. The wrist rides in the unused trunk joint slots.
+                let len = (-HIPS[i][1] - WRIST_H + 7.0) * LEG_SLACK * s;
+                rig.set_knee(i, leg_joint(self.hips[i], self.wrists[i], len * 0.4, len * 0.6, -f));
+                let k = if i == 1 { 0 } else { 2 };
+                rig.trunk[k][3] = self.wrists[i][0];
+                rig.trunk[k + 1][3] = self.wrists[i][1];
+            } else {
+                // Hind: one knee, bending forward.
+                let len = leg_len(i) * s;
+                rig.set_knee(i, leg_joint(self.hips[i], self.feet[i], len * 0.5, len * 0.5, f));
+            }
         }
         rig.leg_r = [33.0 * s, 31.0 * s, 0.0, 0.0];
         let tb_ = w(TAIL_BASE);
@@ -656,7 +687,8 @@ impl Creature for Elephant {
             let pulse = (6.2832 * (2.2 * self.t + i as f32 * 0.13)).sin().max(0.0);
             let bulge = 1.0 + 0.28 * pulse * pulse * self.suck_w;
             let j = self.joints[i];
-            rig.trunk[i] = [j[0], j[1], base_r * bulge, 0.0];
+            // `w` stays: it carries the front wrists (set above).
+            rig.trunk[i] = [j[0], j[1], base_r * bulge, rig.trunk[i][3]];
         }
         let m = self.mouth();
         let open = if matches!(self.state, State::Shoot) { 1.0 } else if self.state == State::Chew { 0.4 * (self.chew * 12.0).sin().abs() } else { 0.0 };

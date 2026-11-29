@@ -1,20 +1,22 @@
 // The elephant's drawing (appended to render.wgsl; called by the generated fs_creature
 // dispatch). Rig fields as named: body, head, cheek, ear, misc = (ear angle, facing, blink,
 // outline), eye, tusk, legs, leg_r, tail, trunk joints, mouth, colours.
-// An elephant leg: hip, knee, foot. The front legs also narrow at an ankle a little above a
-// flared foot, which flexes as the foot lifts.
+// An elephant leg. Hind: hip, knee, foot. Front: hip (high in the shoulder), elbow, wrist
+// (rig.trunk[0..1].w for leg 1, [2..3].w for leg 3), foot. Thick columns that barely taper;
+// the foot pad is a little wider than the wrist.
 fn el_leg(p: vec2<f32>, i: u32, r_hip: f32, r_foot: f32) -> f32 {
     if i % 2u == 0u {
         return sd_leg(p, i, r_hip, r_foot);
     }
     let hip = rig.legs[i].xy;
     let foot = rig.legs[i].zw;
-    let knee = leg_knee(i);
-    let ankle = foot + normalize(knee - foot + vec2<f32>(0.0, -1e-3)) * r_foot * 1.9;
-    let rk = mix(r_hip, r_foot, 0.55);
-    let ra = r_foot * 0.6;
-    var d = smin(sd_cone(p, hip, knee, r_hip, rk), sd_cone(p, knee, ankle, rk, ra), 0.3 * rk);
-    return smin(d, sd_cone(p, ankle, foot + vec2<f32>(0.0, -0.15 * r_foot), ra, r_foot * 1.15), 0.2 * ra);
+    let elbow = leg_knee(i);
+    let k = select(2u, 0u, i == 1u);
+    let wrist = vec2<f32>(rig.trunk[k].w, rig.trunk[k + 1u].w);
+    let re = mix(r_hip, r_foot, 0.3);
+    let rw = r_foot * 0.9;
+    var d = smin(sd_cone(p, hip, elbow, r_hip, re), sd_cone(p, elbow, wrist, re, rw), 0.3 * re);
+    return smin(d, sd_cone(p, wrist, foot + vec2<f32>(0.0, -0.2 * r_foot), rw, r_foot * 1.08), 0.3 * rw);
 }
 
 fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
