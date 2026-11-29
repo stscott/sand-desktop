@@ -236,7 +236,16 @@ struct App {
     cursor_dev: Option<WpCursorShapeDeviceV1>,
 }
 
-fn to_cells(rects: &[hypr::Rect], cell: u32, skip: &HashSet<u64>) -> Vec<[i32; 4]> {
+/// The layer the sand lives on: above normal windows, or under them (behind_windows).
+fn layer_for(behind: bool) -> Layer {
+    if behind { Layer::Bottom } else { Layer::Top }
+}
+
+/// Window rects as glass (cells), or none when the sand is drawn behind the windows.
+fn to_cells(rects: &[hypr::Rect], cell: u32, skip: &HashSet<u64>, behind: bool) -> Vec<[i32; 4]> {
+    if behind {
+        return Vec::new();
+    }
     let c = cell as i32;
     rects
         .iter()
@@ -407,7 +416,7 @@ impl App {
             o.ant_req = false;
             o.ant_awake_until = Instant::now() + Duration::from_secs_f32(self.cfg.ants_awake_secs);
             if let Some(m) = self.mons.get(&o.name) {
-                o.wins = to_cells(&m.rects, cell, &self.dissolving);
+                o.wins = to_cells(&m.rects, cell, &self.dissolving, self.cfg.behind_windows);
                 o.fullscreen = m.fullscreen;
             }
             sim.set_windows(gpu, &o.wins);
@@ -875,7 +884,7 @@ impl App {
         }
         for i in 0..self.outs.len() {
             let Some(m) = mons.get(&self.outs[i].name) else { continue };
-            let wins = to_cells(&m.rects, self.cfg.cell_px, &self.dissolving);
+            let wins = to_cells(&m.rects, self.cfg.cell_px, &self.dissolving, self.cfg.behind_windows);
             let o = &mut self.outs[i];
             let mut here = false;
             if m.fullscreen != o.fullscreen {
@@ -1001,6 +1010,21 @@ impl App {
                 };
                 self.set_input_regions();
                 format!("draw {}\n", if self.draw { "on" } else { "off" })
+            }
+            ["layer", mode] => {
+                self.cfg.behind_windows = match *mode {
+                    "front" => false,
+                    "behind" => true,
+                    "toggle" => !self.cfg.behind_windows,
+                    _ => return "error: layer front|behind|toggle\n".into(),
+                };
+                for o in &self.outs {
+                    o.layer.set_layer(layer_for(self.cfg.behind_windows));
+                    o.layer.commit();
+                }
+                // Windows become glass again, or stop being glass.
+                self.refresh_hypr();
+                format!("layer {}\n", if self.cfg.behind_windows { "behind" } else { "front" })
             }
             ["carve", x1, y1, x2, y2] => {
                 let p: Vec<f32> = [x1, y1, x2, y2].iter().filter_map(|s| s.parse().ok()).collect();
@@ -1194,7 +1218,7 @@ impl App {
                 self.exit = true;
                 "bye\n".into()
             }
-            _ => "error: commands: draw on|off|toggle, carve x1 y1 x2 y2, pour x y amount, feed [amount|all], pug, pet, ants on|off|spawn|grow N, dissolve <address|active>, status, quit\n".into(),
+            _ => "error: commands: draw on|off|toggle, layer front|behind|toggle, carve x1 y1 x2 y2, pour x y amount, feed [amount|all], pug, pet, ants on|off|spawn|grow N, dissolve <address|active>, status, quit\n".into(),
         }
     }
 
@@ -1676,9 +1700,10 @@ impl OutputHandler for App {
         let name = info.as_ref().and_then(|i| i.name.clone()).unwrap_or_default();
         let scale = info.as_ref().map_or(1, |i| i.scale_factor);
         let surface = self.compositor.create_surface(qh);
-        // Top layer, above normal windows. Exclusive zone 0 keeps us out of the bar's
-        // reserved area; the input region stays empty unless draw mode is on.
-        let layer = self.layer_shell.create_layer_surface(qh, surface, Layer::Top, Some("sand-desktop"), Some(&output));
+        // Top layer, above normal windows (or Bottom, under them, with behind_windows).
+        // Exclusive zone 0 keeps us out of the bar's reserved area; the input region stays
+        // empty unless draw mode is on.
+        let layer = self.layer_shell.create_layer_surface(qh, surface, layer_for(self.cfg.behind_windows), Some("sand-desktop"), Some(&output));
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(0);
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -2022,7 +2047,7 @@ fn main() {
         None | Some("run") => run(),
         _ => {
             eprintln!(
-                "usage: sand-desktop [run]\n       sand-desktop on|off|toggle\n       sand-desktop ctl draw on|off|toggle | carve X1 Y1 X2 Y2 | pour X Y AMOUNT | dissolve ADDRESS|active | feed [AMOUNT|all] | visit NAME | pet | ants on|off|spawn|grow N | status | quit\n       sand-desktop debug-render --scenario NAME [--frames N] [--out PREFIX]"
+                "usage: sand-desktop [run]\n       sand-desktop on|off|toggle\n       sand-desktop ctl draw on|off|toggle | layer front|behind|toggle | carve X1 Y1 X2 Y2 | pour X Y AMOUNT | dissolve ADDRESS|active | feed [AMOUNT|all] | visit NAME | pet | ants on|off|spawn|grow N | status | quit\n       sand-desktop debug-render --scenario NAME [--frames N] [--out PREFIX]"
             );
             2
         }

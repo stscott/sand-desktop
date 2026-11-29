@@ -29,6 +29,9 @@ pub struct Config {
     pub window_slip: f32,
     /// Opacity of grains over windows.
     pub window_opacity: f32,
+    /// Draw the sand behind windows (on the desktop only) instead of on top of them; windows
+    /// are then not glass, sand falls straight past them.
+    pub behind_windows: bool,
     /// Cap on the total number of grains (dissolved windows add grains).
     pub max_grains: usize,
     /// Fraction of a dissolved window's cells that become grains (1 = one per cell).
@@ -89,6 +92,7 @@ impl Default for Config {
             wind_steps: 300,
             window_slip: 1.0,
             window_opacity: 0.85,
+            behind_windows: false,
             max_grains: 600_000,
             dissolve_density: 0.4,
             repose_deg: 32.0,

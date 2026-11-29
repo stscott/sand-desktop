@@ -7,7 +7,8 @@ whatever is below. On the bare desktop the sand forms wind-shaped dunes. Closing
 crumbles it into sand in the window's own colours, which then mixes into the desert. Now and
 then a visitor wanders in: an elephant that vacuums up heaps, a pug, a cat, an ostrich, a
 dung beetle, an ant colony and its anteater, a camel, a sandworm, and a robot groundskeeper
-that rakes the dunes flat.
+that rakes the dunes flat. If you'd rather keep your windows clear, set `behind_windows = true`
+(or run `sand-desktop ctl layer behind`) and the sand lives on the desktop behind them instead.
 
 ![Sand poured onto two windows slides off their sides and settles into dunes below](docs/over-windows.jpg)
 
@@ -66,8 +67,9 @@ It was also a test of how quickly this could be built with AI: it was written in
 almost entirely by an AI coding agent working from prompts and feedback. It has been run on
 exactly one machine: Omarchy (Arch, Hyprland) with an NVIDIA RTX 4090 at 4K, 120 Hz, a
 single monitor. It has not been tried on AMD or Intel GPUs, multiple monitors, fractional
-scaling, or any other distro or compositor. Expect rough edges. It draws over your windows
-(with no input unless you turn draw mode on), and `sand-desktop off` turns it off.
+scaling, or any other distro or compositor. Expect rough edges. By default it draws over your
+windows (with no input unless you turn draw mode on); `behind_windows = true` keeps it under
+them, and `sand-desktop off` turns it off.
 
 Issues and pull requests are welcome; there is no roadmap or promise of maintenance.
 
@@ -118,7 +120,8 @@ Try `./demo.sh` in a terminal for a guided tour of every trick.
 
 ## How it works
 
-- One `zwlr_layer_shell_v1` surface per output on the **Top** layer (above normal windows),
+- One `zwlr_layer_shell_v1` surface per output on the **Top** layer (above normal windows;
+  the **Bottom** layer, under them and above the wallpaper, with `behind_windows`),
   anchored on all edges with exclusive zone 0, so it stays out of the bar's reserved strip.
   No keyboard; the input region is empty unless draw mode is on, so every click goes to the
   windows underneath.
@@ -234,6 +237,7 @@ Try `./demo.sh` in a terminal for a guided tour of every trick.
 ```
 sand-desktop on|off|toggle             # start/stop the service (persists across logins)
 sand-desktop ctl draw on|off|toggle    # mouse carving; off by default
+sand-desktop ctl layer front|behind|toggle  # sand over windows (front) or behind them, until restart
 sand-desktop ctl carve X1 Y1 X2 Y2     # carve a groove (logical px, first output)
 sand-desktop ctl pour X Y AMOUNT       # drop a heap of AMOUNT grains centred on X,Y
 sand-desktop ctl dissolve ADDRESS|active  # crumble a window into sand, then close it (target required)
@@ -295,6 +299,7 @@ o.bind("SUPER + ALT + D", "Toggle sand drawing", "sand-desktop ctl draw toggle")
 | `opacity` | 0.92 | opacity of sand over the desktop |
 | `window_opacity` | 0.85 | opacity of sand over windows |
 | `window_slip` | 1.0 | how freely sand slides off windows (0.05..1; 1 clears a window in ~1-3 s) |
+| `behind_windows` | false | draw the sand behind windows instead of over them; windows are then not glass and sand falls past them |
 | `stroke_width` | 32.0 | carved groove width in logical px |
 | `steps_per_sec` | 60 | simulation steps per second (capped at 60) |
 | `accent_strength` | 0.15 | how strongly the theme accent tints some grains |
