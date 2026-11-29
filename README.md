@@ -13,6 +13,8 @@ that rakes the dunes flat.
 
 ![Close-up: sand sliding across a live btop window and pouring off its side edges](docs/glass.jpg)
 
+![Depth: the dunes on the desktop floor sit in front of a window that reaches down into them, hiding its lower lines](docs/depth.jpg)
+
 ![A window crumbling into sand](docs/dissolve.jpg)
 
 ![Visitors: the sandworm and a pug](docs/visitors.jpg)
