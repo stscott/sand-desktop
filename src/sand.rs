@@ -48,6 +48,8 @@ const STYLES: &[(SandStyle, &str)] = &[
     (SandStyle::Monet, include_str!("sand/monet.wgsl")),
 
     (SandStyle::Vangogh, include_str!("sand/vangogh.wgsl")),
+
+    (SandStyle::Dali, include_str!("sand/dali.wgsl")),
 ];
 
 /// The sand fragment entry point for an addendum from `shader_addendum`.
