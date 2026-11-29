@@ -6,7 +6,8 @@
 // back), mouth = snout tip (xy, r, open), cheek = (xy, puff r, chew -1..1), misc = (lid,
 // facing (sign; magnitude = turn foreshortening), blink, outline), eye.zw = (eye r, pupil dx),
 // tail = root xy, joint 1 xy (joint 2 = trunk[9].zw, tip = trunk[10].zw), tusk = blanket
-// (centre x, bottom y, half width in body frame; tassel swing), ear = note (xy, alpha), second
+// (centre x, hem y, hem half width in body frame; tassel swing), _p2 = blanket narrowing over
+// the hump crown, ear = note (xy, alpha), second
 // note = trunk[7].zw + alpha trunk[8].z. Colours: body coat, dark outline, ear = blanket
 // (accent), tip = tassels.
 
@@ -118,27 +119,37 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
             let dk = sd_circle(p, rig.trunk[7 + i].xy, lr.z * 0.7);
             c = mix(c, c * 0.72, (1.0 - smoothstep(-2.0 * s, 2.0 * s, dk)) * 0.8);
         }
-        // Saddle blanket over the back, in the body frame (x unforeshortened).
+        // Saddle blanket draped over the back and hump, in the body frame (x unforeshortened):
+        // its top edge is the torso's own outline, the sides hang down the flank flaring a
+        // little, to a wavy hem over the thigh tops. The neck stays in front of it.
         let bq = vec2<f32>(q.x * f / kb, q.y);
         let bl = rig.tusk;
         let wavy = (bl.y + 3.0 * sin(bq.x / (9.0 * s))) * s;
-        let btop = bitcast<f32>(rig._p2) * s;
-        let inb = step(abs(bq.x - bl.x * s), bl.z * s) * step(bq.y, wavy) * step(btop, bq.y);
+        // Hump crown (HUMP y - r in camel.rs).
+        let bcrown = -114.0 * s;
+        let bt = clamp((bq.y - bcrown) / (bl.y * s - bcrown), 0.0, 1.0);
+        let bhw = (bl.z - bitcast<f32>(rig._p2) * (1.0 - bt) * (1.0 - bt)) * s;
+        let front = step(-0.5, dneck - 2.0 * s) * step(-0.5, dnl - 1.0 * s);
+        let inb = step(abs(bq.x - bl.x * s), bhw) * step(bq.y, wavy);
         let blanket_mask = inb * step(dtorso, 0.5) * step(-0.5, dneck - 2.0 * s);
-        // Tied on: a girth strap from the blanket down round the belly behind the front legs,
-        // and a breast rope from its front corner across the chest (both under the blanket).
-        let gx = (bl.x + bl.z - 13.0) * s + 0.12 * (bq.y - wavy);
+        // Tied on (both under the blanket): a girth strap from under the hem down round the
+        // barrel to the belly outline, bowing forward as it wraps under; and a breast rope from
+        // the blanket's front edge round the base of the neck, over the chest to the outline.
+        let gu = max(bq.y - wavy, 0.0) / (40.0 * s);
+        let gx = (bl.x + bl.z - 21.0) * s + 7.0 * s * gu * gu;
         let dg = abs(bq.x - gx) - 4.5 * s;
-        let girth = (1.0 - smoothstep(-0.6, 0.6, dg)) * step(wavy - 3.0 * s, bq.y) * step(dtorso, 0.0) * step(0.0, dneck - 1.0 * s);
-        let cr0 = vec2<f32>((bl.x + bl.z - 6.0) * s, -26.0 * s);
-        let cr1 = vec2<f32>(121.0 * s, 9.0 * s);
-        let dr = sd_cone(bq, cr0, cr1, 3.4 * s, 3.4 * s);
-        let rope = (1.0 - smoothstep(-0.6, 0.6, dr)) * step(min(dtorso, dneck), 0.0);
+        let girth = (1.0 - smoothstep(-0.6, 0.6, dg)) * step(wavy - 6.0 * s, bq.y) * step(dtorso, 0.0) * front;
+        let cr0 = vec2<f32>((bl.x + bl.z - 6.0) * s, -36.0 * s);
+        let cr1 = vec2<f32>(104.0 * s, -14.0 * s);
+        let cr2 = vec2<f32>(190.0 * s, 20.0 * s);
+        let dr = smin(sd_cone(bq, cr0, cr1, 3.4 * s, 3.4 * s), sd_cone(bq, cr1, cr2, 3.4 * s, 3.4 * s), 6.0 * s);
+        let rope = (1.0 - smoothstep(-0.6, 0.6, dr)) * step(min(dtorso, dneck), 0.0) * step(-0.5, dnl - 1.0 * s);
         if girth + rope > 0.0 {
             let leather = mix(dark * 1.9, dark * 1.2, smoothstep(-2.0 * s, 0.0, dg));
             var sc = mix(c, leather, girth);
-            // Brass buckle on the girth, low on the flank.
-            let bk = max(abs(bq.x - gx), abs(bq.y - (wavy + 22.0 * s))) - 5.5 * s;
+            // Brass buckle on the girth, halfway down the flank (the belly is the body ellipse).
+            let belly = rig.body.w * sqrt(max(1.0 - pow(gx / (125.0 * s), 2.0), 0.0));
+            let bk = max(abs(bq.x - gx), abs(bq.y - 0.5 * (wavy + belly))) - 5.5 * s;
             sc = mix(sc, rig.tip_col.rgb * 0.85, girth * (1.0 - smoothstep(-0.6, 0.6, abs(bk) - 1.2 * s)));
             // Twisted rope: diagonal light/dark bands.
             let tw = 0.5 + 0.5 * sin((bq.x + bq.y) / (2.2 * s));
@@ -148,11 +159,13 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
         }
         if blanket_mask > 0.0 {
             var bc = rig.ear_col.rgb;
-            let edge = min(bl.z * s - abs(bq.x - bl.x * s), wavy - bq.y);
+            let edge = min(min(bhw - abs(bq.x - bl.x * s), wavy - bq.y), -dtorso);
             bc = mix(bc * 0.6, bc, smoothstep(5.0 * s, 7.0 * s, edge));
             bc = mix(rig.tip_col.rgb, bc, smoothstep(1.0 * s, 2.5 * s, abs(edge - 11.0 * s)));
-            // Diamond pattern in the middle.
-            let dm = abs(bq.x - bl.x * s) + abs(bq.y - (wavy - 28.0 * s)) - 12.0 * s;
+            // Folds hanging down the flank below the back.
+            bc *= 1.0 - 0.08 * bt * (0.5 + 0.5 * sin(bq.x / (7.0 * s)));
+            // Diamond pattern on the flank.
+            let dm = abs(bq.x - bl.x * s) + abs(bq.y - (wavy - 34.0 * s)) - 12.0 * s;
             bc = mix(rig.tip_col.rgb, bc, smoothstep(-0.5 * s, 1.0 * s, abs(dm) - 1.5 * s));
             c = mix(c, bc, blanket_mask);
         }
@@ -198,8 +211,8 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
         let by = (bl.y + 3.0 * sin(bx / s / 9.0)) * s;
         let a = rig.body.xy + rot(vec2<f32>(bx * f * kb, by), th);
         let sw = bl.w * sin(f32(i) * 1.7) + bl.w;
-        let b = a + rot(vec2<f32>(0.0, 16.0 * s), sw * f + th);
-        let dt = min(sd_cone(p, a, b, 1.6 * s, 1.4 * s), sd_circle(p, b + rot(vec2<f32>(0.0, 3.0 * s), sw * f + th), 4.2 * s));
+        let b = a + rot(vec2<f32>(0.0, 16.0 * s), sw * f);
+        let dt = min(sd_cone(p, a, b, 1.6 * s, 1.4 * s), sd_circle(p, b + rot(vec2<f32>(0.0, 3.0 * s), sw * f), 4.2 * s));
         if dt < 2.0 {
             col = over(col, mix(rig.tip_col.rgb, dark, smoothstep(-ol * 0.7, -0.2, dt)), cov(dt));
         }

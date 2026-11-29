@@ -79,8 +79,9 @@ const HUMP: [f32; 3] = [-12.0, -56.0, 58.0];
 const TAIL_BASE: V2 = [-120.0, -6.0];
 /// Tail length to the tuft (local px).
 const TAIL_LEN: f32 = 78.0;
-/// Saddle blanket: centre x, bottom y, half width, top y (body frame).
-const BLANKET: [f32; 4] = [-14.0, 14.0, 50.0, -46.0];
+/// Saddle blanket: centre x, hem y, half width at the hem, how much narrower it is over the
+/// hump crown (body frame). Its top edge is the back's own outline: it drapes over the hump.
+const BLANKET: [f32; 4] = [-14.0, 18.0, 80.0, 30.0];
 /// Leg depth across the body (local px, + = toward the viewer): far, far, near, near.
 const LEG_Z: [f32; 4] = [-26.0, -26.0, 26.0, 26.0];
 /// Seconds for the walk-round turn before it leaves the way it came.

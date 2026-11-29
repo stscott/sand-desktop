@@ -87,6 +87,10 @@ const TROT: f32 = 380.0;
 /// DIG_SCRAPE seconds; the dug sand lands in a spoil heap between and behind the hind legs.
 const DIG_X: f32 = 80.0;
 const DIG_SCRAPE: f32 = 0.15;
+/// A lick takes a shallow, wide scoop (a cap of a big circle, local px): the dent's walls stay
+/// well below the angle of repose, so the sand around it does not slide straight back in.
+const LICK_R: f32 = 160.0;
+const LICK_DEPTH: f32 = 5.0;
 const GRAVITY: f32 = 900.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -521,7 +525,13 @@ impl Creature for Pug {
                     let gy = env.ground(x);
                     self.ground_at_mouth = gy;
                     let left = self.appetite as u64 - self.eaten.min(self.appetite as u64);
-                    suck = Some(Suck { x: x / env.cell, y: (gy + 8.0 * s) / env.cell, r: 14.0 * s / env.cell, max: (left as u32).clamp(1, 220) });
+                    // The scoop's circle sits above the surface along its normal, so it shaves
+                    // an even, shallow layer parallel to the local slope instead of notching it.
+                    let span = 10.0 * s;
+                    let sl = (env.ground((x + span).min(env.w_px - 1.0)) - env.ground((x - span).max(0.0))) / (2.0 * span);
+                    let up = mul([sl, -1.0], 1.0 / (1.0 + sl * sl).sqrt());
+                    let c = add([x, gy], mul(up, (LICK_R - LICK_DEPTH) * s));
+                    suck = Some(Suck { x: c[0] / env.cell, y: c[1] / env.cell, r: LICK_R * s / env.cell, max: (left as u32).clamp(1, (400.0 * s * s) as u32) });
                     self.dig_suck = false;
                     if !self.bitten && (self.bite_t - dt) < 0.16 {
                         let n = self.nose();

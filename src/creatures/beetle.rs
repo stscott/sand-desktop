@@ -88,6 +88,10 @@ const NCOL: usize = 48;
 const POOP_R: f32 = 24.0;
 /// Most grains it digs to get a buried poop out (a few scoops, not a quarry).
 const DIG_MAX: u32 = 360;
+/// Slope (dy/dx along the push) too steep to get a ball up, and the slips back down it before
+/// it gives that way up.
+const STEEP: f32 = 0.85;
+const TRIES: u32 = 2;
 
 /// The poop it came for (a copy of the world object).
 struct Target {
@@ -117,6 +121,12 @@ enum State {
     Exit,
     /// Knocked on its back by a click.
     Flipped,
+    /// Lost its grip on a slope too steep for it: the ball rolls back down, the beetle
+    /// dragged along behind it, legs scrabbling, until it stops on gentler ground.
+    Slip,
+    /// Gave up on that slope: climbs over the top of its ball (head first, as real ones do
+    /// to get their bearings) and pushes it off the other way.
+    Over,
     Gone,
 }
 
@@ -194,6 +204,14 @@ pub struct Beetle {
     eaten: u64,
     returned: u64,
     pushed: f32,
+    /// Too-steep handling: seconds spent grinding on a slope it can't climb, roll-back speed
+    /// (px/s), slips so far, run-up boost after a slip (0..1), and where the climb over the
+    /// ball started (angle round it from behind, radius).
+    steep_t: f32,
+    vb: f32,
+    tries: u32,
+    runup: f32,
+    over_from: (f32, f32),
     climbed: bool,
     w_px: f32,
     cell: f32,
@@ -291,6 +309,11 @@ impl Beetle {
             eaten: 0,
             returned: 0,
             pushed: 0.0,
+            steep_t: 0.0,
+            vb: 0.0,
+            tries: 0,
+            runup: 0.0,
+            over_from: (0.0, 0.0),
             climbed: false,
             w_px: w,
             cell: env.cell,
@@ -337,15 +360,22 @@ impl Beetle {
         [q[0] / fs, q[1] / self.squash]
     }
 
+    /// Ground at x, interpolated between cell centres: per-cell steps would make the body and
+    /// ball hop a cell at a time (a judder on slopes, where every few pixels is a step).
     fn ground(env: &Env, x: f32) -> f32 {
-        env.ground(x.clamp(0.0, env.w_px - 1.0))
+        let u = x.clamp(0.0, env.w_px - 1.0) / env.cell - 0.5;
+        let (i, k) = (u.floor(), u - u.floor());
+        let g = |c: f32| env.ground(((c + 0.5) * env.cell).clamp(0.0, env.w_px - 1.0));
+        g(i) + (g(i + 1.0) - g(i)) * k
     }
 
-    /// Centre height of a ball of radius r resting at x on the sand.
+    /// Centre height of a ball of radius r resting at x on the sand (sampled every cell, so it
+    /// rolls over the pile smoothly instead of rocking between sample points).
     fn ball_rest_y(env: &Env, x: f32, r: f32) -> f32 {
+        let n = ((r * 0.95 / env.cell).ceil() as i32).max(8);
         let mut y = f32::MAX;
-        for k in -8..=8 {
-            let dx = k as f32 / 8.0 * r * 0.95;
+        for k in -n..=n {
+            let dx = k as f32 / n as f32 * r * 0.95;
             y = y.min(Self::ground(env, x + dx) - (r * r - dx * dx).max(0.0).sqrt());
         }
         y
@@ -420,7 +450,8 @@ impl Beetle {
     /// Feet and knees for this frame (world), from the pose.
     fn legs(&mut self, env: &Env) {
         let s = self.s;
-        let pushing = matches!(self.state, State::Push | State::Strain | State::Heave);
+        let pushing = matches!(self.state, State::Push | State::Strain | State::Heave | State::Slip);
+        let over = self.state == State::Over;
         let gather = self.state == State::Gather;
         for i in 0..6 {
             let hip_l = HIPS[i];
@@ -431,6 +462,12 @@ impl Beetle {
                     let back = i == 2 || i == 5;
                     let front = i == 0 || i == 3;
                     match (&self.ball, back && pushing, front && gather) {
+                        (Some(b), _, _) if over => {
+                            // Climbing over the ball: every foot on its surface, under the hip.
+                            let k = (u * 2.0 * PI).sin();
+                            let d = sub(self.world([hip_l[0] + REST_X[i] * 0.3 + 6.0 * k, hip_l[1] + 18.0]), [b.x, b.y]);
+                            add([b.x, b.y], mul(d, b.r / len(d).max(1e-3)))
+                        }
                         (Some(b), _, true) => {
                             // Patting and shaping the clump: front feet slap the top and front.
                             let k = (self.t * 9.0 + i as f32 * 1.9).sin();
@@ -507,21 +544,30 @@ impl Beetle {
         self.hit = [b[0] - m, b[1] - m, b[2] + m, b[3] + m];
     }
 
+    /// Body centre height and ground slope (dy/dx) standing at x facing f, each foot end
+    /// averaged over a few cells so single steps in the pile don't jolt it.
+    fn stand_at(env: &Env, x: f32, f: f32, s: f32, lift: f32) -> (f32, f32) {
+        let at = |x: f32| (Self::ground(env, x - env.cell) + Self::ground(env, x) + Self::ground(env, x + env.cell)) / 3.0;
+        let (gf, gb) = (at(x + f * 22.0 * s), at(x - f * 22.0 * s));
+        (0.5 * (gf + gb) - (STAND_H + lift) * s, (gf - gb) / (44.0 * s))
+    }
+
     /// Stand on the sand: body centre and pitch from the ground under it.
     fn stand(&mut self, env: &Env, dt: f32, extra_pitch: f32, lift: f32) {
         let s = self.s;
-        let gf = Self::ground(env, self.c[0] + self.f * 22.0 * s);
-        let gb = Self::ground(env, self.c[0] - self.f * 22.0 * s);
-        let slope = ((gf - gb) / (44.0 * s)).atan();
+        let (y, slope) = Self::stand_at(env, self.c[0], self.f, s, lift);
         let bob = -(2.0 * PI * self.phase * 2.0).sin().abs() * 1.2 * s;
-        let y = 0.5 * (gf + gb) - (STAND_H + lift) * s + bob;
-        self.c[1] = approach(self.c[1], y, 900.0 * s * dt);
-        self.ang = approach(self.ang, (slope + extra_pitch).clamp(-0.6, 0.95), 5.0 * dt);
-        // Never bury the head, shovel or rear in the sand.
+        self.c[1] = approach(self.c[1], y + bob, 900.0 * s * dt);
+        self.ang = approach(self.ang, (slope.atan() + extra_pitch).clamp(-0.6, 0.95), 5.0 * dt);
+        self.unbury(env);
+    }
+
+    /// Never bury the head, shovel or rear in the sand.
+    fn unbury(&mut self, env: &Env) {
         let mut dig = 0.0f32;
         for l in [[44.0, 9.0], [32.0, 11.0], [-34.0, 6.0]] {
             let w = self.world(l);
-            dig = dig.max(w[1] - (Self::ground(env, w[0]) - 1.5 * s));
+            dig = dig.max(w[1] - (Self::ground(env, w[0]) - 1.5 * self.s));
         }
         self.c[1] -= dig.max(0.0);
     }
@@ -531,16 +577,54 @@ impl Beetle {
         let Some(b) = &self.ball else { return };
         let (bx, by, br) = (b.x, b.y, b.r);
         let s = self.s;
-        let pitch = 0.45 + 0.2 * (br / (60.0 * s)).min(1.0);
-        let lift = 3.0 + 4.0 * (br / (60.0 * s)).min(1.0);
+        let (pitch, lift) = self.push_stance(br);
         self.stand(env, dt, pitch, lift);
-        let rear = self.world(REAR);
-        let dy = (by - rear[1]).abs();
-        let surf = (br * br - dy * dy).max(0.0).sqrt();
-        let rear_dx = (rear[0] - self.c[0]).abs();
-        let x = bx - self.dir * (surf + rear_dx - 3.0 * s);
-        // Slides into place (after turning round from patting).
-        self.c[0] = approach(self.c[0], x, (400.0 * s + 3.0 * (x - self.c[0]).abs()) * dt);
+        let x = self.contact_x(env, [bx, by, br], self.dir, self.ang, lift);
+        // Slides into place (after turning round from patting), keeping up with the ball.
+        let rate = 400.0 * s + self.vb.abs() + 3.0 * (x - self.c[0]).abs();
+        self.c[0] = approach(self.c[0], x, rate * dt);
+    }
+
+    /// Where to stand pushing ball [x, y, r] toward dir at pitch ang: the first spot, coming
+    /// from well back, where the rear meets the ball. Solved from the ground and the ball alone
+    /// (not from last frame's body), so the contact can't feed back on itself and judder on a
+    /// steep slope, and with the facing it is turning to, so turning round doesn't swing it.
+    fn contact_x(&self, env: &Env, ball: [f32; 3], dir: f32, ang: f32, lift: f32) -> f32 {
+        let (s, f) = (self.s, -dir);
+        let [bx, by, br] = ball;
+        let rear = mul(rot([f * REAR[0], REAR[1]], f * ang), s);
+        // How far the rear is behind the ball's surface at its height (that height kept off
+        // the very top and bottom, where the surface turns vertical and a small ball would let
+        // the rear flick over it).
+        let gap = |x: f32| {
+            let p = add([x, Self::stand_at(env, x, f, s, lift).0], rear);
+            let h = (p[1] - by).clamp(-0.7 * br, 0.7 * br);
+            dir * (bx - dir * ((br * br - h * h).sqrt() - 3.0 * s) - p[0])
+        };
+        // From well back (clear of the ball) to the rear right under or over its centre, in
+        // steps to the first touch (on a slope there can be two), then bisect that step.
+        let (from, to) = (bx - dir * (br + 120.0 * s), bx - rear[0]);
+        let n = 24;
+        let (mut far, mut near) = (from, to);
+        for k in 1..=n {
+            let x = from + (to - from) * k as f32 / n as f32;
+            if gap(x) <= 0.0 {
+                near = x;
+                break;
+            }
+            far = x;
+        }
+        for _ in 0..12 {
+            let mid = 0.5 * (far + near);
+            if gap(mid) > 0.0 { far = mid } else { near = mid }
+        }
+        0.5 * (far + near)
+    }
+
+    /// Pushing stance for a ball of radius br: extra head-down pitch and body lift.
+    fn push_stance(&self, br: f32) -> (f32, f32) {
+        let k = (br / (60.0 * self.s)).min(1.0);
+        (0.45 + 0.2 * k, 3.0 + 4.0 * k)
     }
 
     fn add_grains(&mut self, grains: &[[u32; 4]], rng: &mut Rng) {
@@ -727,13 +811,20 @@ impl Creature for Beetle {
                     if k > 0.0 { 10.0 * s * k } else { 22.0 * s * k }
                 } else if heave {
                     // Wind-up (a last little slide back), then the lunge.
-                    if self.state_t < 0.35 { -30.0 * s } else { self.speed * s * 2.2 * (1.0 - smooth((self.state_t - 0.5) / 0.6)).max(0.35) }
+                    let lunge = self.speed * s * 2.2 * (1.0 - smooth((self.state_t - 0.5) / 0.6)).max(0.35);
+                    -30.0 * s + (lunge + 30.0 * s) * smooth((self.state_t - 0.3) / 0.12)
                 } else {
                     let hurry = if self.hurry { 5.0 } else { 1.0 };
                     // Over the top it trots the ball home, proud and quick.
                     let (over, heavy) = if self.crested { (1.8, 0.0) } else { (1.0, 0.35) };
-                    self.speed * s * hurry * over * (1.0 - 1.4 * sl).clamp(0.12, 2.2) * (1.0 - heavy * size)
+                    let v = self.speed * s * hurry * over * (1.0 - 1.4 * sl).clamp(0.25, 2.2) * (1.0 - heavy * size);
+                    // Steep: heave by heave with each stride (never stalling), and after a slip
+                    // the run-up carries it further.
+                    let heaves = 1.0 + 0.45 * (sl * 2.5).clamp(0.0, 1.0) * (2.0 * PI * self.phase).sin();
+                    // Gets going (and eases off) over a moment rather than in a frame.
+                    approach(self.vb, v * heaves * (1.0 + 1.5 * self.runup), 900.0 * s * dt)
                 };
+                self.vb = v;
                 let dx = self.dir * v * dt;
                 if let Some(b) = &mut self.ball {
                     b.x += dx;
@@ -749,8 +840,8 @@ impl Creature for Beetle {
                 let effort = if strain || heave { 1.0 } else { (sl * 2.5).clamp(0.0, 1.0) };
                 self.phase += v.abs() * dt / (STRIDE * s * 1.2) + dt * (0.6 + 6.0 * effort);
                 self.behind_ball(env, dt);
+                self.runup = approach(self.runup, 0.0, dt / 2.0);
                 if strain || (heave && self.state_t < 0.35) {
-                    self.c[0] += (self.t * 55.0).sin() * 0.8 * s;
                     want_mode = 1.0;
                     if (self.state_t * 5.0).fract() < dt * 5.0 {
                         let ft = self.feet[3];
@@ -784,7 +875,13 @@ impl Creature for Beetle {
                     let frac = (self.base_y - Self::ground(env, bx + self.dir * br * 0.6)) / (self.base_y - self.crest_y).max(1.0);
                     let near_crest = self.dir * (self.crest_x - bx) < br * 0.6 + 40.0 * s;
                     let tall = self.base_y - self.crest_y > 50.0 * s;
-                    if tall && self.climbed && (frac > 0.78 || near_crest) {
+                    // Grinding on a slope too steep for it: it loses its grip.
+                    self.steep_t = if sl > STEEP { self.steep_t + dt } else { approach(self.steep_t, 0.0, dt) };
+                    if self.steep_t > 1.4 && self.ball.is_some() {
+                        self.steep_t = 0.0;
+                        self.vb = 0.0;
+                        self.set(State::Slip);
+                    } else if tall && self.climbed && (frac > 0.78 || near_crest) {
                         self.set(State::Strain);
                     } else if self.climbed && sl < -0.05 {
                         // Over the top without a fuss.
@@ -806,6 +903,69 @@ impl Creature for Beetle {
                         self.f = -self.dir;
                         self.set(State::Regrab);
                     }
+                }
+            }
+            State::Slip => {
+                // The ball rolls back down, gathering speed while the slope is steep, then slows
+                // to a stop on gentler ground; the beetle is dragged along behind, scrabbling.
+                let (bx, br) = self.ball.as_ref().map_or((self.c[0], 4.0 * s), |b| (b.x, b.r));
+                let sl = -Self::slope(env, bx, br.max(10.0)) * self.dir;
+                let rate = 260.0 * s * dt;
+                self.vb = if sl > 0.3 && self.state_t < 2.5 { approach(self.vb, 160.0 * s * sl.min(1.2), rate) } else { approach(self.vb, 0.0, 1.4 * rate) };
+                let dx = -self.dir * self.vb * dt;
+                if let Some(b) = &mut self.ball {
+                    b.x += dx;
+                    b.rot += dx / b.r;
+                    b.y = Self::ball_rest_y(env, b.x, b.r);
+                }
+                self.phase += self.vb * dt / (STRIDE * s * 1.2) + dt * 6.6;
+                self.behind_ball(env, dt);
+                want_mode = 1.0;
+                if (self.state_t * 5.0).fract() < dt * 5.0 {
+                    let ft = self.feet[3];
+                    self.dust(ft, 3, 0.9, rng);
+                }
+                if self.vb == 0.0 && self.state_t > 0.4 {
+                    self.tries += 1;
+                    if self.tries >= TRIES {
+                        // Turns to face the ball and climbs over it.
+                        self.f = self.dir;
+                        self.set(State::Over);
+                    } else {
+                        // Another go, with a run-up.
+                        self.runup = 1.0;
+                        self.set(State::Push);
+                    }
+                }
+            }
+            State::Over => {
+                // Up one side of the ball, over the top and down the other, along an arc from
+                // where it stood to the mirror of that; then pushes it off the other way.
+                let (bx, by, br) = self.ball.as_ref().map_or((self.c[0], self.c[1], 4.0 * s), |b| (b.x, b.y, b.r));
+                if self.state_t <= dt {
+                    let rel = [-self.dir * (self.c[0] - bx), by - self.c[1]];
+                    self.over_from = (rel[1].atan2(rel[0]), len(rel));
+                }
+                let (a0, r0) = self.over_from;
+                let dur = 1.8;
+                let u = smooth(self.state_t / dur);
+                let a = a0 + (PI - 2.0 * a0) * u;
+                let r = r0 + (br + 14.0 * s - r0) * (PI * u).sin();
+                let arc = [bx - self.dir * r * a.cos(), by - r * a.sin()];
+                // Coming down the far side it settles into its pushing stance there.
+                let k = smooth((u - 0.6) / 0.4);
+                let (pitch, lift) = self.push_stance(br);
+                let tilt = (a - PI * 0.5) * 0.85;
+                let end = (Self::stand_at(env, arc[0], self.f, s, lift).1.atan() + pitch).clamp(-0.6, 0.95);
+                self.ang = approach(self.ang, tilt + (end - tilt) * k, 6.0 * dt);
+                let x = arc[0] + (self.contact_x(env, [bx, by, br], -self.dir, self.ang, lift) - arc[0]) * k;
+                self.c = [x, arc[1] + (Self::stand_at(env, x, self.f, s, lift).0 - arc[1]) * k];
+                self.unbury(env);
+                self.phase += dt * 2.5;
+                if self.state_t > dur {
+                    self.dir = -self.dir;
+                    self.crested = true;
+                    self.set(State::Push);
                 }
             }
             State::Regrab => {
@@ -860,7 +1020,13 @@ impl Creature for Beetle {
                 }
                 if self.pose == Pose::Ground && self.pose_t > 0.2 {
                     let r = self.resume;
-                    self.set(r);
+                    if r == State::Over {
+                        // Knocked off the ball mid-climb: back behind it, and over again.
+                        self.f = -self.dir;
+                        self.set(State::Slip);
+                    } else {
+                        self.set(r);
+                    }
                 }
             }
             State::Gone => {}
@@ -946,7 +1112,7 @@ impl Creature for Beetle {
                 let l = sub(self.local(p), [33.0, 0.0]);
                 mul(l, 1.0 / len(l).max(1.0))
             }
-            None => [1.0, if matches!(self.state, State::Push | State::Strain | State::Heave) { 0.6 } else { 0.0 }],
+            None => [1.0, if matches!(self.state, State::Push | State::Strain | State::Heave | State::Slip) { 0.6 } else { 0.0 }],
         };
         self.flyers.update(dt, env, self.c, 0.0, 1000.0 * s);
         self.emotes.update(dt, s);
