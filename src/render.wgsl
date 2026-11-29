@@ -1072,7 +1072,7 @@ fn ring_off(k: u32, r1: f32, r2: f32) -> vec2<f32> {
 }
 
 // ---- blueprint style --------------------------------------------------------------------
-// Thin glowing lines in the theme accent over a dark fill. The smooth drawing (the final
+// Thin glowing lines in the theme accent over a faint see-through tint. The smooth drawing (the final
 // composited creature, so a part behind a nearer one only shows where it shows in colour) is
 // sampled at the pixel and on two rings of 8 (1.1 and 3.2 px, same directions); a line wherever
 // the inner ring crosses the silhouette (coverage at half its local peak, so a fading emote
@@ -1161,10 +1161,9 @@ fn blueprint_creature(p: vec2<f32>) -> vec4<f32> {
     let fade = smoothstep(0.02, 0.5, amax) * u.opacity;
     let la = max(core, 0.32 * halo) * fade;
     let lc = mix(u.accent.rgb, vec3<f32>(1.0), 0.45 * core * core);
-    // A dark fill inside hides whatever is behind the creature.
-    let paper = select(u.ink.rgb, u.paper.rgb, luma(u.paper.rgb) < luma(u.ink.rgb));
-    let fa = 0.86 * clamp(al[0] / amax, 0.0, 1.0) * fade;
-    let fc = mix(paper, u.accent.rgb, 0.1);
+    // A faint accent tint inside; sand and windows show through.
+    let fa = 0.08 * clamp(al[0] / amax, 0.0, 1.0) * fade;
+    let fc = u.accent.rgb;
     return vec4<f32>(lc * la + fc * fa * (1.0 - la), la + fa * (1.0 - la));
 }
 
