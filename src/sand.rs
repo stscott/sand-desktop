@@ -26,6 +26,8 @@ const STYLES: &[(SandStyle, &str)] = &[
     (SandStyle::Term, include_str!("sand/term.wgsl")),
 
     (SandStyle::Mono, include_str!("sand/mono.wgsl")),
+
+    (SandStyle::Ascii, include_str!("sand/ascii.wgsl")),
 ];
 
 /// The sand fragment entry point for an addendum from `shader_addendum`.

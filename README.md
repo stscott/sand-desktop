@@ -351,6 +351,7 @@ stops being redrawn, and switching back to `normal` gives exactly the normal loo
 | `pixel` | flat blocks `sand_pixel` cells wide in one sand tone with a few lighter and darker blocks, three flat light bands, a stepped dune edge with a one-block dark surface line | keep their colours, one grain per block |
 | `term` | the theme's 16 terminal colours: every cell snapped to the nearest one (bright twin where lit, normal twin in shade); terminal black is skipped | snapped to the nearest terminal colour (similar colours merge) |
 | `mono` | 1-bit: the theme foreground on the background, a solid surface line and ordered-dither shading | flattened to the two colours (brightness only) |
+| `ascii` | text: character cells (2 by 4 blocks) of `. : ~ ^ #` by brightness, `^ _ ~` along the surface, in the grain colours on dimmed cells; loose grains are small dots | keep their colours, one per character cell |
 
 ## Running
 
