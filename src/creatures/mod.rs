@@ -108,6 +108,7 @@ pub fn shader_source(base: &str, style: crate::config::VisitorStyle) -> String {
         V::Pixel => "pixel_creature(in.px)",
         V::Ascii => "ascii_creature(in.px)",
         V::Mono => "mono_creature(in.px, pixel_creature(in.px))",
+        V::Term => "term_creature(pixel_creature(in.px))",
     };
     s += &format!("\n@fragment\nfn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {{\n    return {body};\n}}\n");
     let mut dispatch = String::from("fn creature_at(p: vec2<f32>) -> vec4<f32> {\n    switch rig.on {\n");
@@ -828,7 +829,7 @@ impl Zoo {
     }
 }
 
-/// Steps the shown pose at `visitor_fps` in the pixel, ascii and mono styles for a sprite feel: the rig is held
+/// Steps the shown pose at `visitor_fps` in every style but smooth for a sprite feel: the rig is held
 /// between steps while the creature (and its particles) keep moving every frame.
 #[derive(Default)]
 pub struct PoseClock {

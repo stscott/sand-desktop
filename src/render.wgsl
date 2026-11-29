@@ -25,6 +25,8 @@ struct U {
     // Theme foreground and background: mono ink and paper, ascii text shade.
     ink: vec4<f32>,
     paper: vec4<f32>,
+    // The theme's 16 terminal colours: the term style's palette.
+    ansi: array<vec4<f32>, 16>,
 };
 
 struct Win {
@@ -357,7 +359,7 @@ fn sd_heart(q: vec2<f32>) -> f32 {
 // Each creature's `fn fs_<name>(p: vec2<f32>) -> vec4<f32>` (src/creatures/<name>.wgsl) is
 // appended after this file, followed by the generated `creature_at(p)` that switches on rig.on
 // (the creature's id in the registry), and `fs_creature`, which calls the path for `STYLE`
-// (0 smooth, 1 pixel, 2 ascii, 3 mono; prepended to this file): every `creature_at` call
+// (0 smooth, 1 pixel, 2 ascii, 3 mono, 4 term; prepended to this file): every `creature_at` call
 // inlines all the creatures, so each style's shader holds only its own.
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -444,8 +446,10 @@ fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>,
 // sub-samples per block keep small features: inside, a sub-sample that contrasts strongly with
 // the centre (a pupil, a tooth) wins; outside, one covered away from the body (a whisker, a
 // thin leg) fills the block with its colour.
-// Set by `pixel_creature`: the block and its four neighbours are all covered (mono uses it).
+// Set by `pixel_creature`: the block and its four neighbours are all covered (mono uses it),
+// and the block is the dark outline (term uses it).
 var<private> px_inside: bool;
+var<private> px_outline: bool;
 
 fn pixel_creature(p: vec2<f32>) -> vec4<f32> {
     let b = max(u.style.y, 1.0);
@@ -509,6 +513,7 @@ fn pixel_creature(p: vec2<f32>) -> vec4<f32> {
             return vec4<f32>(posterize(unpremul(s)), 1.0);
         }
         // The dark colour, at most as bright as a deep shadow so every outline reads.
+        px_outline = true;
         let d = select(unpremul(s) * 0.3, rig.dark_col.rgb, luma(rig.dark_col.rgb) < 0.4);
         return vec4<f32>(d * min(1.0, 0.1 / max(luma(d), 1e-3)), 1.0);
     }
@@ -644,6 +649,74 @@ fn mono_creature(p: vec2<f32>, s: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(select(u.paper.rgb, u.ink.rgb, lit), 1.0);
 }
 
+// OKLab of an sRGB colour (perceptual: equal steps look equally different).
+fn oklab(c: vec3<f32>) -> vec3<f32> {
+    let l = select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+    let lms = vec3<f32>(
+        dot(l, vec3<f32>(0.4122214708, 0.5363325363, 0.0514459929)),
+        dot(l, vec3<f32>(0.2119034982, 0.6806995451, 0.1073969566)),
+        dot(l, vec3<f32>(0.0883024619, 0.2817188376, 0.6299787005)),
+    );
+    let g = pow(max(lms, vec3<f32>(0.0)), vec3<f32>(1.0 / 3.0));
+    return vec3<f32>(
+        dot(g, vec3<f32>(0.2104542553, 0.7936177850, -0.0040720468)),
+        dot(g, vec3<f32>(1.9779984951, -2.4285922050, 0.4505937099)),
+        dot(g, vec3<f32>(0.0259040371, 0.7827717662, -0.8086757660)),
+    );
+}
+
+// The theme terminal colour closest to `c` in OKLab. The creature's lightness (0..1) is first
+// stretched over the palette's own lightness range and weighted double, so light and dark parts
+// keep their order and shading bands land on different entries. The darkest entry is the
+// outline's: only near-black features (pupils, mouths) may use it inside; near-white ones
+// (eye whites, teeth) take the lightest.
+fn term_snap(c: vec3<f32>) -> vec3<f32> {
+    var lo = 0u;
+    var hi = 0u;
+    var lab: array<vec3<f32>, 16>;
+    for (var i = 0u; i < 16u; i++) {
+        lab[i] = oklab(u.ansi[i].rgb);
+        if lab[i].x < lab[lo].x {
+            lo = i;
+        }
+        if lab[i].x > lab[hi].x {
+            hi = i;
+        }
+    }
+    let l = luma(c);
+    if l < 0.08 {
+        return u.ansi[lo].rgb;
+    }
+    if l > 0.88 {
+        return u.ansi[hi].rgb;
+    }
+    var q = oklab(c);
+    q.x = mix(q.x, mix(lab[lo].x, lab[hi].x, clamp(q.x, 0.0, 1.0)), 0.3);
+    var best = hi;
+    var bd = 1e9;
+    for (var i = 0u; i < 16u; i++) {
+        let d = lab[i] - q;
+        let e = 2.0 * d.x * d.x + 3.0 * (d.y * d.y + d.z * d.z);
+        if e < bd && (l < 0.2 || distance(lab[i], lab[lo]) > 1e-3) {
+            bd = e;
+            best = i;
+        }
+    }
+    return u.ansi[best].rgb;
+}
+
+// Term style (`s`: `pixel_creature` just run for this pixel): the pixel-art blocks in the
+// theme's 16 terminal colours; the outline in the darkest of them.
+fn term_creature(s: vec4<f32>) -> vec4<f32> {
+    if s.a < 0.5 {
+        return vec4<f32>(0.0);
+    }
+    if px_outline {
+        return vec4<f32>(term_snap(vec3<f32>(0.0)), 1.0);
+    }
+    return vec4<f32>(term_snap(s.rgb), 1.0);
+}
+
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -664,10 +737,10 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     let pt = parts[n];
     let c = corners[i];
     var o: ParticleOut;
-    // Pixel and mono style: centred on a block, spanning whole blocks. Ascii: one character cell.
+    // Pixel, mono and term style: centred on a block, spanning whole blocks. Ascii: one character cell.
     let m = STYLE;
     let b = max(u.style.y, 1.0);
-    let px = m == 1u || m == 3u;
+    let px = m == 1u || m == 3u || m == 4u;
     let p0 = vec2<f32>(pt.x, pt.y);
     var centre = select(p0, (floor(p0 / b) + 0.5) * b, px);
     let half = select(pt.size, (max(round(pt.size / b - 0.5), 0.0) + 0.5) * b, px);
@@ -691,6 +764,9 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
         o.col = select(grain_colour(pt.v), u.ink.rgb, m == 3u);
         o.alpha = 1.0;
     }
+    if m == 4u {
+        o.col = term_snap(o.col);
+    }
     return o;
 }
 
@@ -707,8 +783,8 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
         let a = select(0.0, select(u.opacity, in.alpha, in.heart == 1u), glyph_on(gl, (in.uv * 0.5 + 0.5) * cs, cs.x / 6.0));
         return vec4<f32>(in.col * a, a);
     }
-    if m == 1u || m == 3u {
-        // Pixel style: one flat sample per block, hard edges.
+    if m == 1u || m == 3u || m == 4u {
+        // Pixel, mono and term style: one flat sample per block, hard edges.
         let b = max(u.style.y, 1.0);
         let q = (floor(in.uv * in.half / b) + 0.5) * b / in.half;
         if in.heart == 1u {

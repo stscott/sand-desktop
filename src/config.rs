@@ -10,11 +10,12 @@ pub enum VisitorStyle {
     Pixel,
     Ascii,
     Mono,
+    Term,
 }
 
 impl VisitorStyle {
     /// Every style, in `ctl visitors toggle` order; the index is the shader's style number.
-    pub const ALL: [VisitorStyle; 4] = [VisitorStyle::Smooth, VisitorStyle::Pixel, VisitorStyle::Ascii, VisitorStyle::Mono];
+    pub const ALL: [VisitorStyle; 5] = [VisitorStyle::Smooth, VisitorStyle::Pixel, VisitorStyle::Ascii, VisitorStyle::Mono, VisitorStyle::Term];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -22,6 +23,7 @@ impl VisitorStyle {
             VisitorStyle::Pixel => "pixel",
             VisitorStyle::Ascii => "ascii",
             VisitorStyle::Mono => "mono",
+            VisitorStyle::Term => "term",
         }
     }
 
@@ -225,6 +227,9 @@ pub struct Palette {
     pub background: [f32; 4],
     /// Theme foreground: ink of the mono and ascii visitor styles.
     pub foreground: [f32; 4],
+    /// The theme's 16 terminal colours (black, red, green, yellow, blue, magenta, cyan, white,
+    /// then the bright ones), as its terminal configs map them: the term visitor style's palette.
+    pub ansi: [[f32; 4]; 16],
 }
 
 pub fn theme_dir() -> PathBuf {
@@ -254,8 +259,15 @@ impl Palette {
             accent: [0.90, 0.56, 0.05, 1.0],
             background: [0.07, 0.07, 0.07, 1.0],
             foreground: [0.85, 0.85, 0.85, 1.0],
+            ansi: [0x121212, 0xcc5555, 0x77aa66, 0xd8b060, 0x6688cc, 0xb077b0, 0x66aaaa, 0xd8d8d8, 0x707070, 0xee8888, 0xa8d090, 0xf0d890, 0x99b8ee, 0xd8a8d8, 0x99d8d8, 0xf0f0f0]
+                .map(|v| [((v >> 16) & 255) as f32 / 255.0, ((v >> 8) & 255) as f32 / 255.0, (v & 255) as f32 / 255.0, 1.0]),
         };
-        let path = theme_dir().join("theme/colors.toml");
+        // `SAND_THEME` (a theme directory holding colors.toml) overrides the current theme, for
+        // checking the look in other themes offscreen.
+        let path = match std::env::var_os("SAND_THEME") {
+            Some(d) => PathBuf::from(d).join("colors.toml"),
+            None => theme_dir().join("theme/colors.toml"),
+        };
         if let Ok(s) = std::fs::read_to_string(&path) {
             if let Ok(t) = s.parse::<toml::Table>() {
                 let get = |k: &str| t.get(k).and_then(|v| v.as_str()).and_then(parse_hex);
@@ -276,6 +288,19 @@ impl Palette {
                 }
                 if let Some(c) = get("foreground") {
                     p.foreground = c;
+                }
+                // The theme's terminal colours, as Omarchy's terminal templates map them; a
+                // missing bright colour falls back to its normal one.
+                const NORMAL: [&str; 8] = ["background", "red", "green", "yellow", "blue", "magenta", "cyan", "foreground"];
+                const BRIGHT: [&str; 8] = ["muted", "bright_red", "bright_green", "bright_yellow", "bright_blue", "bright_magenta", "bright_cyan", "bright_foreground"];
+                for i in 0..8 {
+                    if let Some(c) = get(NORMAL[i]) {
+                        p.ansi[i] = c;
+                        p.ansi[i + 8] = c;
+                    }
+                    if let Some(c) = get(BRIGHT[i]) {
+                        p.ansi[i + 8] = c;
+                    }
                 }
             }
         }

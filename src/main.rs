@@ -120,7 +120,7 @@ struct Out {
     heights: Vec<u32>,
     colored: Vec<u32>,
     rig: Rig,
-    /// Holds the shown pose between `visitor_fps` steps (pixel, ascii and mono style).
+    /// Holds the shown pose between `visitor_fps` steps (every style but smooth).
     pose: PoseClock,
     parts: Vec<Particle>,
     /// Ant colony and its tick plumbing.
@@ -1036,7 +1036,7 @@ impl App {
                     "toggle" => self.cfg.visitor_style.next(),
                     s => match VisitorStyle::parse(s) {
                         Some(v) => v,
-                        None => return "error: visitors smooth|pixel|ascii|mono|toggle\n".into(),
+                        None => return "error: visitors smooth|pixel|ascii|mono|term|toggle\n".into(),
                     },
                 };
                 // The style survives a restart.
