@@ -8,7 +8,8 @@ struct U {
     win_opacity: f32,
     accent_strength: f32,
     hidden: u32,
-    _p0: u32,
+    // Dissolve ghost cells with a band above this are still drawn.
+    ghost_t: u32,
     brown: vec4<f32>,
     yellow: vec4<f32>,
     orange: vec4<f32>,
@@ -40,6 +41,7 @@ struct Wins {
 @group(0) @binding(2) var shade: texture_2d<f32>;
 @group(0) @binding(3) var samp: sampler;
 @group(0) @binding(4) var<storage, read> wins: Wins;
+@group(0) @binding(8) var<storage, read> ghost: array<u32>;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -118,6 +120,18 @@ fn tunnel_wall(pos: vec2<f32>, cx: i32, cy: i32) -> vec4<f32> {
     return vec4<f32>(col * a, a);
 }
 
+// What shows under the sand: a dissolving window's not-yet-crumbled pixel (opaque, as the
+// window was), else the colony's tunnel wall, else nothing.
+fn under(pos: vec2<f32>, cx: i32, cy: i32) -> vec4<f32> {
+    if cx >= 0 && cy >= 0 && cx < i32(u.w) && cy < i32(u.h) {
+        let g = ghost[u32(cy) * u.w + u32(cx)];
+        if (g >> 24u) > u.ghost_t {
+            return vec4<f32>(f32((g >> 16u) & 255u), f32((g >> 8u) & 255u), f32(g & 255u), 255.0) / 255.0;
+        }
+    }
+    return tunnel_wall(pos, cx, cy);
+}
+
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if u.hidden != 0u {
@@ -143,7 +157,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let bead = select(0.0, 1.0 - smoothstep(0.40, 0.62, length(f - vec2<f32>(0.5))), v != 0u);
     let alpha = max(body, bead);
     if alpha <= 0.003 {
-        return tunnel_wall(gpos, cx, cy);
+        return under(gpos, cx, cy);
     }
     if v == 0u {
         // Fringe pixel of the smoothed surface: borrow a neighbour's grain colour.
@@ -181,7 +195,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let a = alpha * op;
     let sand = vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
     if a < 0.999 {
-        return sand + tunnel_wall(gpos, cx, cy) * (1.0 - a);
+        return sand + under(gpos, cx, cy) * (1.0 - a);
     }
     return sand;
 }

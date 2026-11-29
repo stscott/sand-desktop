@@ -68,7 +68,8 @@ struct RenderParams {
     win_opacity: f32,
     accent_strength: f32,
     hidden: u32,
-    _p: u32,
+    /// Dissolve ghosts with a band above this are still drawn (see `Sim::set_ghost`).
+    ghost_t: u32,
     brown: [f32; 4],
     yellow: [f32; 4],
     orange: [f32; 4],
@@ -174,6 +175,7 @@ impl Gpu {
             entry(5, vf, uniform(false)),
             entry(6, wgpu::ShaderStages::VERTEX, storage(true)),
             entry(7, vf, storage(true)),
+            entry(8, fr, storage(true)),
         ]);
         let cells_bgl = bgl("cells", &[
             entry(0, c, storage(false)),
@@ -369,6 +371,9 @@ pub struct Sim {
     render_params: wgpu::Buffer,
     pane_params: wgpu::Buffer,
     wins: wgpu::Buffer,
+    /// Per cell: a dissolving window's pixel, `band << 24 | rgb`, 0 = none.
+    ghost: wgpu::Buffer,
+    ghost_t: std::cell::Cell<u32>,
     heights: wgpu::Buffer,
     sim_bg: wgpu::BindGroup,
     hop_bg: wgpu::BindGroup,
@@ -473,6 +478,7 @@ impl Sim {
         gpu.queue.write_buffer(&prep_params, 0, bytemuck::cast_slice(&[gw, gh, 0u32, 0u32]));
         let wins = buf("wins", std::mem::size_of::<Wins>() as u64, B::STORAGE | B::COPY_DST);
         gpu.queue.write_buffer(&wins, 0, bytemuck::bytes_of(&Wins::zeroed()));
+        let ghost = buf("ghost", size, B::STORAGE | B::COPY_DST);
         let shade = d.create_texture(&wgpu::TextureDescriptor {
             label: Some("shade"),
             size: wgpu::Extent3d { width: gw, height: gh, depth_or_array_layers: 1 },
@@ -519,6 +525,7 @@ impl Sim {
             e(5, rig.as_entire_binding()),
             e(6, particles.as_entire_binding()),
             e(7, ants.as_entire_binding()),
+            e(8, ghost.as_entire_binding()),
         ]);
         let pane_bg = bg("pane", &gpu.render_bgl, &[
             e(0, grid.as_entire_binding()),
@@ -529,6 +536,7 @@ impl Sim {
             e(5, rig.as_entire_binding()),
             e(6, particles.as_entire_binding()),
             e(7, ants.as_entire_binding()),
+            e(8, ghost.as_entire_binding()),
         ]);
         let suck_bg = bg("suck", &gpu.suck_bgl, &[
             e(0, grid.as_entire_binding()),
@@ -555,6 +563,8 @@ impl Sim {
             render_params,
             pane_params,
             wins,
+            ghost,
+            ghost_t: std::cell::Cell::new(0),
             heights,
             sim_bg,
             hop_bg,
@@ -596,7 +606,7 @@ impl Sim {
             win_opacity: cfg.window_opacity,
             accent_strength: cfg.accent_strength,
             hidden: hidden as u32,
-            _p: 0,
+            ghost_t: self.ghost_t.get(),
             brown: pal.brown,
             yellow: pal.yellow,
             orange: pal.orange,
@@ -604,6 +614,40 @@ impl Sim {
         };
         gpu.queue.write_buffer(&self.render_params, 0, bytemuck::bytes_of(&p));
         gpu.queue.write_buffer(&self.pane_params, 0, bytemuck::bytes_of(&p));
+    }
+
+    /// Show a dissolving window's image (cells; `vals` row-major `cw` wide, `band << 24 | rgb`)
+    /// until the ghost threshold passes each cell's band.
+    pub fn set_ghost(&self, gpu: &Gpu, x0: i32, y0: i32, cw: i32, vals: &[u32]) {
+        let (gw, gh) = (self.gw as i32, self.gh as i32);
+        let (xa, xb) = (x0.max(0), (x0 + cw).min(gw));
+        if xa >= xb {
+            return;
+        }
+        for (r, row) in vals.chunks_exact(cw as usize).enumerate() {
+            let y = y0 + r as i32;
+            if y < 0 || y >= gh {
+                continue;
+            }
+            let src = &row[(xa - x0) as usize..(xb - x0) as usize];
+            gpu.queue.write_buffer(&self.ghost, ((y * gw + xa) * 4) as u64, bytemuck::cast_slice(src));
+        }
+    }
+
+    /// Ghost cells with a band at or below `t` have crumbled and are no longer drawn.
+    pub fn set_ghost_t(&self, gpu: &Gpu, t: u32) {
+        self.ghost_t.set(t);
+        let off = std::mem::offset_of!(RenderParams, ghost_t) as u64;
+        gpu.queue.write_buffer(&self.render_params, off, bytemuck::bytes_of(&t));
+        gpu.queue.write_buffer(&self.pane_params, off, bytemuck::bytes_of(&t));
+    }
+
+    /// Drop every ghost and reset the threshold (no dissolve in progress).
+    pub fn clear_ghost(&self, gpu: &Gpu) {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.clear_buffer(&self.ghost, 0, None);
+        gpu.queue.submit([enc.finish()]);
+        self.set_ghost_t(gpu, 0);
     }
 
     /// The ant colony's rect (cells, x0 y0 x1 y1): empty cells under sand in it are drawn as

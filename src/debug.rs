@@ -368,20 +368,22 @@ pub fn main(args: &[String]) -> i32 {
             let win = [1200, 600, 2600, 1500];
             rig.set_windows(&[win]);
             rig.snapshot(&p("before"));
-            // Window closes: no longer glass; release bands top to bottom, ~75 ms apart.
+            // Window closes: no longer glass; its image crumbles bottom-up into grains in place,
+            // a band every ~45 ms (3 steps).
             rig.set_windows(&[]);
             let (x0, y0, cw, ch) = (win[0] / c, win[1] / c, (win[2] - win[0]) / c, (win[3] - win[1]) / c);
             let img = test_image(cw, ch);
-            let centre = ((x0 + cw / 2) as f32, (y0 + ch / 2) as f32);
-            let bands = Grid::crumble_bands(x0, y0, cw, ch, 6, rig.cfg.dissolve_density, |x, y| img[(y * cw + x) as usize], &mut rng);
+            let (bands, ghost) = Grid::crumble_bands(x0, y0, cw, ch, 20, rig.cfg.dissolve_density, |x, y| img[(y * cw + x) as usize], &mut rng);
+            rig.sim.set_ghost(&rig.gpu, x0, y0, cw, &ghost);
             for (band, grains) in bands.into_iter().enumerate() {
                 rig.edit(|g| {
-                    g.insert(&grains, centre, 6.0, &mut rng);
+                    g.insert(&grains);
                 });
+                rig.sim.set_ghost_t(&rig.gpu, band as u32 + 1);
                 rig.gust();
-                rig.run(4);
-                if band == 3 {
-                    rig.snapshot(&p("mid"));
+                rig.run(3);
+                if band == 4 || band == 10 || band == 15 {
+                    rig.snapshot(&p(&format!("band{band}")));
                 }
             }
             rig.run(60);
@@ -451,7 +453,7 @@ pub fn main(args: &[String]) -> i32 {
                         (x, y, crate::grid::OCC | [0x3060e0u32, 0xe0c040, 0x40c070][(k / 50) % 3])
                     })
                     .collect();
-                g.insert(&grains, (575.0, 400.0), 4.0, &mut rng);
+                g.insert(&grains);
             });
             rig.run(400);
             let pal = Palette::load();

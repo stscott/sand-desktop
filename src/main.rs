@@ -54,9 +54,9 @@ use grid::{Grid, Rng};
 use hypr::MonState;
 
 const BTN_LEFT: u32 = 0x110;
-/// Dissolve: rows release top to bottom in this many bands, this far apart.
-const DISSOLVE_BANDS: usize = 6;
-const DISSOLVE_BAND_GAP: Duration = Duration::from_millis(75);
+/// Dissolve: the window crumbles bottom-up in clumps, in this many bands, this far apart.
+const DISSOLVE_BANDS: usize = 20;
+const DISSOLVE_BAND_GAP: Duration = Duration::from_millis(45);
 /// Focus-out snapshots of the same window are at least this far apart.
 const CACHE_MIN_AGE: Duration = Duration::from_millis(2500);
 const CACHE_MAX: usize = 16;
@@ -67,8 +67,9 @@ const TRACK_STABLE: Duration = Duration::from_millis(500);
 enum Edit {
     Carve((f32, f32), (f32, f32)),
     Pour(f32, f32, usize),
-    /// Dissolved window grains (cell coords, value) and the burst centre.
-    Insert(Vec<(i32, i32, u32)>, (f32, f32)),
+    /// Dissolved window grains (cell coords, value), the window centre, and the ghost band
+    /// they replace (its image stops being drawn once they land).
+    Insert(Vec<(i32, i32, u32)>, (f32, f32), u32),
     /// Disturbance: unpack the damp tunnel walls in a rect (cells) so they collapse.
     Unpack([i32; 4]),
     /// Write the grid (and colony) to disk.
@@ -137,6 +138,9 @@ struct Out {
     colony_shaken: bool,
     save_dirty: bool,
     last_save: Instant,
+    /// Dissolve ghost bands: drawn while above `ghost_t`; `ghost_next` is the last one handed out.
+    ghost_t: u32,
+    ghost_next: u32,
     pressed: bool,
     last_ptr: (f64, f64),
     /// The ant colony's own sub-surface: ant frames redraw (and damage) only its rect.
@@ -181,6 +185,8 @@ struct Dissolve {
     out: usize,
     bands: VecDeque<Vec<(i32, i32, u32)>>,
     centre: (f32, f32),
+    /// Ghost band of the next release.
+    band: u32,
     next_at: Instant,
 }
 
@@ -407,6 +413,8 @@ impl App {
             sim.set_windows(gpu, &o.wins);
             o.sim = Some(sim);
             o.edits.clear();
+            o.ghost_t = 0;
+            o.ghost_next = 0;
             o.running = true;
             o.idle_steps = 0;
             o.wind_left = self.cfg.wind_steps;
@@ -770,6 +778,7 @@ impl App {
                 let crect = o.colony.as_ref().map(|c| [c.x0, c.y0, c.x0 + c.w, c.y0 + c.h]);
                 let near = |x: f32, y: f32| crect.is_some_and(|r| x >= (r[0] - 40) as f32 && x < (r[2] + 40) as f32 && y >= (r[1] - 80) as f32 && y < r[3] as f32);
                 let mut shake = false;
+                let mut ghost_t = o.ghost_t;
                 for e in o.edits.drain(..) {
                     if !matches!(e, Edit::Save) {
                         changed = true;
@@ -786,7 +795,7 @@ impl App {
                             let n = n.min(hard_cap.saturating_sub(count));
                             count += g.pour(x, y, n, &mut self.rng);
                         }
-                        Edit::Insert(mut grains, centre) => {
+                        Edit::Insert(mut grains, centre, band) => {
                             shake |= near(centre.0, centre.1);
                             // Budget: a sparser sample when near the cap (at least a quarter of
                             // the window). Without the elephant, old palette grains make room.
@@ -799,7 +808,8 @@ impl App {
                             if over > 0 {
                                 count -= g.cull_palette(over, &mut self.rng);
                             }
-                            count += g.insert(&grains, centre, 6.0, &mut self.rng);
+                            count += g.insert(&grains);
+                            ghost_t = ghost_t.max(band);
                         }
                     }
                 }
@@ -835,6 +845,11 @@ impl App {
                 }
                 if changed {
                     sim.upload(gpu, &g.data);
+                    if ghost_t != o.ghost_t {
+                        // Same submit as the grains: each pixel turns into its grain.
+                        o.ghost_t = ghost_t;
+                        sim.set_ghost_t(gpu, ghost_t);
+                    }
                     o.running = true;
                     o.idle_steps = 0;
                     o.save_dirty = true;
@@ -908,8 +923,9 @@ impl App {
         self.outs.iter().position(|o| o.name == name)
     }
 
-    /// Turn a window's area into sand: one grain per cell coloured from `img` (or the theme
-    /// background), released top to bottom over ~0.45 s with a small outward burst.
+    /// Turn a window's area into sand: its image (or the theme background) stays on screen
+    /// and crumbles bottom-up in clumps over ~0.9 s, each pixel replaced by a grain of its
+    /// colour where it was.
     fn start_dissolve(&mut self, addr: u64, img: Option<Image>) {
         let Some((name, r)) = self.known.get(&addr).cloned() else { return };
         let Some(i) = self.out_by_name(&name) else { return };
@@ -927,7 +943,23 @@ impl App {
             Some(im) => im.rgb[(y * cw + x) as usize],
             None => flat,
         };
-        let bands: VecDeque<_> = Grid::crumble_bands(x0, y0, cw, ch, DISSOLVE_BANDS, self.cfg.dissolve_density, rgb, &mut self.rng).into();
+        let (bands, mut ghost) = Grid::crumble_bands(x0, y0, cw, ch, DISSOLVE_BANDS, self.cfg.dissolve_density, rgb, &mut self.rng);
+        let o = &mut self.outs[i];
+        let Some(sim) = o.sim.as_ref() else { return };
+        let gpu = self.gpu.as_ref().expect("an output with a sim has a GPU");
+        // Nothing else crumbling on this output: start the ghost bands over.
+        if o.ghost_t == o.ghost_next && !self.dissolves.iter().any(|d| d.out == i) {
+            sim.clear_ghost(gpu);
+            o.ghost_t = 0;
+            o.ghost_next = 0;
+        }
+        let base = o.ghost_next;
+        for v in &mut ghost {
+            let band = ((*v >> 24) + base).min(255);
+            *v = band << 24 | (*v & 0xFF_FFFF);
+        }
+        sim.set_ghost(gpu, x0, y0, cw, &ghost);
+        o.ghost_next = (base + DISSOLVE_BANDS as u32).min(255);
         eprintln!(
             "sand-desktop: dissolving {addr:x} ({}x{} cells, {})",
             cw,
@@ -936,8 +968,9 @@ impl App {
         );
         self.dissolves.push(Dissolve {
             out: i,
-            bands,
+            bands: bands.into(),
             centre: ((x0 + cw / 2) as f32, (y0 + ch / 2) as f32),
+            band: (base + 1).min(255),
             next_at: Instant::now(),
         });
         self.gust(i);
@@ -1500,15 +1533,16 @@ impl App {
         for d in &mut self.dissolves {
             if d.next_at <= now {
                 if let Some(band) = d.bands.pop_front() {
-                    released.push((d.out, band, d.centre));
+                    released.push((d.out, band, d.centre, d.band));
+                    d.band = (d.band + 1).min(255);
                 }
                 d.next_at = now + DISSOLVE_BAND_GAP;
             }
         }
         self.dissolves.retain(|d| !d.bands.is_empty());
-        for (i, band, centre) in released {
+        for (i, band, centre, ghost_band) in released {
             if i < self.outs.len() {
-                self.outs[i].edits.push(Edit::Insert(band, centre));
+                self.outs[i].edits.push(Edit::Insert(band, centre, ghost_band));
                 self.gust(i);
             }
         }
@@ -1696,6 +1730,8 @@ impl OutputHandler for App {
             colony_shaken: false,
             save_dirty: false,
             last_save: Instant::now(),
+            ghost_t: 0,
+            ghost_next: 0,
             pressed: false,
             last_ptr: (0.0, 0.0),
             pane: None,

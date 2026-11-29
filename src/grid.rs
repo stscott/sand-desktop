@@ -182,44 +182,35 @@ impl Grid {
         placed
     }
 
-    /// Insert dissolved window grains (cell coords, value), blown outward from `centre`: each
-    /// moves away by up to `burst` cells plus a share of its distance from the centre (so the
-    /// cloud widens by up to ~35%), with some lift and sideways scatter. Occupied targets take
-    /// the nearest free cell close by.
-    pub fn insert(&mut self, grains: &[(i32, i32, u32)], centre: (f32, f32), burst: f32, rng: &mut Rng) -> usize {
-        let mut placed = 0;
-        for &(x, y, v) in grains {
-            let (dx, dy) = (x as f32 - centre.0, y as f32 - centre.1);
-            let len = (dx * dx + dy * dy).sqrt().max(1.0);
-            let push = (burst + 0.35 * len) * (0.2 + 0.8 * rng.f());
-            let scatter = (rng.f() - 0.5) * burst * 2.0;
-            let tx = (x as f32 + dx / len * push + scatter).round() as i32;
-            let ty = (y as f32 + dy / len * push * 0.6 - rng.f() * (burst + 0.1 * len)).round() as i32;
-            if self.place_near(tx, ty, v, 3) {
-                placed += 1;
-            }
-        }
-        placed
+    /// Insert dissolved window grains (cell coords, value) where their pixel was, so the window
+    /// reads as turning into sand in place. Occupied targets take the nearest free cell close by.
+    pub fn insert(&mut self, grains: &[(i32, i32, u32)]) -> usize {
+        grains.iter().filter(|&&(x, y, v)| self.place_near(x, y, v, 3)).count()
     }
 
     /// Split a dissolving window (origin x0,y0; cw x ch cells; colour per cell) into `n`
-    /// release bands that crumble from the edges inward, with jitter so the slab breaks up
-    /// instead of dropping as one block. `density`: fraction of cells that become a grain.
+    /// release bands that crumble from the bottom up in clumps. `density`: fraction of cells
+    /// that become a grain. Also returns the window image for the render shader to show until
+    /// each cell crumbles: per cell `(band + 1) << 24 | rgb`, band relative to this dissolve.
     #[allow(clippy::too_many_arguments)]
-    pub fn crumble_bands(x0: i32, y0: i32, cw: i32, ch: i32, n: usize, density: f32, rgb: impl Fn(i32, i32) -> u32, rng: &mut Rng) -> Vec<Vec<(i32, i32, u32)>> {
+    pub fn crumble_bands(x0: i32, y0: i32, cw: i32, ch: i32, n: usize, density: f32, rgb: impl Fn(i32, i32) -> u32, rng: &mut Rng) -> (Vec<Vec<(i32, i32, u32)>>, Vec<u32>) {
         let mut bands = vec![Vec::new(); n];
-        let half = (cw.min(ch) as f32 / 2.0).max(1.0);
+        let mut ghost = vec![0u32; (cw * ch).max(0) as usize];
+        let seed = rng.next();
         for y in 0..ch {
             for x in 0..cw {
-                if rng.f() >= density {
-                    continue;
+                let up = 1.0 - (y as f32 + 0.5) / ch as f32;
+                let clump = value_noise(x as f32 / 14.0, y as f32 / 14.0, seed);
+                let t = (0.55 * up + 0.32 * clump + 0.13 * rng.f()).clamp(0.0, 0.999);
+                let band = (t * n as f32) as usize;
+                let c = rgb(x, y) & 0xFF_FFFF;
+                ghost[(y * cw + x) as usize] = ((band as u32 + 1) << 24) | c;
+                if rng.f() < density {
+                    bands[band].push((x0 + x, y0 + y, OCC | c));
                 }
-                let edge = x.min(y).min(cw - 1 - x).min(ch - 1 - y) as f32 / half;
-                let t = (edge * 0.7 + rng.f() * 0.45).min(0.999);
-                bands[(t * n as f32) as usize].push((x0 + x, y0 + y, OCC | (rgb(x, y) & 0xFF_FFFF)));
             }
         }
-        bands
+        (bands, ghost)
     }
 
     /// Remove up to `n` random palette grains (new coloured grains take their place in the
@@ -345,4 +336,21 @@ impl Grid {
             }
         }
     }
+}
+
+/// Smooth 2D value noise in 0..1 (bilinear between hashed lattice points).
+fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
+    let lattice = |ix: i32, iy: i32| {
+        let mut h = (ix as u32).wrapping_mul(0x9E37_79B1) ^ (iy as u32).wrapping_mul(0x85EB_CA77) ^ seed;
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        (h & 0xFFFF) as f32 / 65535.0
+    };
+    let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+    let (fx, fy) = (x - ix as f32, y - iy as f32);
+    let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+    let top = lattice(ix, iy) + (lattice(ix + 1, iy) - lattice(ix, iy)) * sx;
+    let bottom = lattice(ix, iy + 1) + (lattice(ix + 1, iy + 1) - lattice(ix, iy + 1)) * sx;
+    top + (bottom - top) * sy
 }

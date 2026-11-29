@@ -15,7 +15,7 @@ that rakes the dunes flat.
 
 ![Depth: the dunes on the desktop floor sit in front of a window that reaches down into them, hiding its lower lines](docs/depth.jpg)
 
-![A window crumbling into sand](docs/dissolve.jpg)
+![A painting in a window crumbling into sand of its own colours and pouring into a heap](docs/dissolve.jpg)
 
 ![Visitors: the sandworm and a pug](docs/visitors.jpg)
 
@@ -148,11 +148,12 @@ Try `./demo.sh` in a terminal for a guided tour of every trick.
   window smoothly while it moves. Rect changes are a small upload; no grid edits are needed.
 - **Dissolving windows:** `sand-desktop ctl dissolve` captures the window alone with
   Hyprland's `hyprland_toplevel_export_v1` protocol (our own layer is not in the capture),
-  downsamples it to grid resolution, closes the window, and releases its area as grains in
-  the window's colours, crumbling from the edges inward over ~0.45 s, blown outward in a
-  widening cloud (up to ~35% wider than the window) with a gust of wind. A grain's colour is
-  part of its cell value, so it travels with the
-  grain through every move. Windows closed any other way (app quit, the X button, a crash)
+  downsamples it to grid resolution and closes the window. The layer keeps drawing the
+  captured image where the window was and crumbles it from the bottom up in clumps over
+  ~0.9 s: each pixel is replaced, in the same frame, by a grain of its colour in the same
+  place (a `dissolve_density` share of the pixels; the rest just vanish), so the picture visibly
+  turns into sand and pours down as a curtain. A grain's colour is part of its cell value, so
+  it travels with the grain through every move. Windows closed any other way (app quit, the X button, a crash)
   crumble from a snapshot taken when they last lost focus (at most one per window per 2.5 s,
   only on focus-change events, never on a timer), or in the theme's background colour if there
   is no snapshot. The total is capped at `max_grains`: near the cap a dissolve uses a sparser
