@@ -639,10 +639,11 @@ impl Creature for Elephant {
         let ta = w([TUSK[0], TUSK[1]]);
         let tb = w([TUSK[2], TUSK[3]]);
         rig.tusk = [ta[0], ta[1], tb[0], tb[1]];
-        // Knees: both pairs bend forward (as an elephant's do), straightening as the foot plants.
         for i in 0..4 {
             rig.legs[i] = [self.hips[i][0], self.hips[i][1], self.feet[i][0], self.feet[i][1]];
-            rig.set_knee(i, leg_joint(self.hips[i], self.feet[i], LEG_LEN * s * 0.5, LEG_LEN * s * 0.5, f));
+            // Front knees sit high and fold backward; hind knees bend forward.
+            let (upper, toward) = if i % 2 == 1 { (0.4, -f) } else { (0.5, f) };
+            rig.set_knee(i, leg_joint(self.hips[i], self.feet[i], LEG_LEN * s * upper, LEG_LEN * s * (1.0 - upper), toward));
         }
         rig.leg_r = [33.0 * s, 31.0 * s, 0.0, 0.0];
         let tb_ = w(TAIL_BASE);

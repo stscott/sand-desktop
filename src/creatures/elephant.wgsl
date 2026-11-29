@@ -1,6 +1,22 @@
 // The elephant's drawing (appended to render.wgsl; called by the generated fs_creature
 // dispatch). Rig fields as named: body, head, cheek, ear, misc = (ear angle, facing, blink,
 // outline), eye, tusk, legs, leg_r, tail, trunk joints, mouth, colours.
+// An elephant leg: hip, knee, foot. The front legs also narrow at an ankle a little above a
+// flared foot, which flexes as the foot lifts.
+fn el_leg(p: vec2<f32>, i: u32, r_hip: f32, r_foot: f32) -> f32 {
+    if i % 2u == 0u {
+        return sd_leg(p, i, r_hip, r_foot);
+    }
+    let hip = rig.legs[i].xy;
+    let foot = rig.legs[i].zw;
+    let knee = leg_knee(i);
+    let ankle = foot + normalize(knee - foot + vec2<f32>(0.0, -1e-3)) * r_foot * 1.9;
+    let rk = mix(r_hip, r_foot, 0.55);
+    let ra = r_foot * 0.6;
+    var d = smin(sd_cone(p, hip, knee, r_hip, rk), sd_cone(p, knee, ankle, rk, ra), 0.3 * rk);
+    return smin(d, sd_cone(p, ankle, foot + vec2<f32>(0.0, -0.15 * r_foot), ra, r_foot * 1.15), 0.2 * ra);
+}
+
 fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
     let s = rig.head.z / 80.0;
     let facing = select(-1.0, 1.0, rig.misc.y >= 0.0);
@@ -12,8 +28,8 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
     // Far legs, a shade darker (in shadow behind the body).
     let lr = rig.leg_r;
     let dfar = min(
-        sd_leg(p, 0u, lr.x, lr.y),
-        sd_leg(p, 1u, lr.x, lr.y),
+        el_leg(p, 0u, lr.x, lr.y),
+        el_leg(p, 1u, lr.x, lr.y),
     );
     if dfar < 2.0 {
         var c = mix(body, dark, 0.45);
@@ -36,8 +52,8 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
     var d = sd_ellipse(pb, rig.body.xy, rig.body.zw);
     d = smin(d, sd_circle(p, rig.head.xy, rig.head.z), rig.head.w);
     d = smin(d, sd_circle(p, rig.cheek.xy, rig.cheek.z), 10.0 * s);
-    let dl2 = sd_leg(p, 2u, lr.x, lr.y);
-    let dl3 = sd_leg(p, 3u, lr.x, lr.y);
+    let dl2 = el_leg(p, 2u, lr.x, lr.y);
+    let dl3 = el_leg(p, 3u, lr.x, lr.y);
     d = smin(d, min(dl2, dl3), 12.0 * s);
     var dtr = 1e9;
     var seg = 0.0;
@@ -86,7 +102,7 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
         let foot = rig.legs[i].zw;
         for (var n = 0; n < 3; n++) {
             let nc = foot + vec2<f32>((f32(n) - 0.6) * 0.42 * lr.y * facing, 0.62 * lr.y);
-            let dn = max(sd_circle(p, nc, 0.26 * lr.y), sd_leg(p, u32(i), lr.x, lr.y));
+            let dn = max(sd_circle(p, nc, 0.26 * lr.y), el_leg(p, u32(i), lr.x, lr.y));
             if dn < 1.0 {
                 col = over(col, vec3<f32>(0.86, 0.82, 0.74) * (0.75 + 0.5 * body.r), cov(dn));
             }
