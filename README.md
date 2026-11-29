@@ -11,7 +11,7 @@ that rakes the dunes flat.
 
 ![Sand poured onto two windows slides off their sides and settles into dunes below](docs/over-windows.jpg)
 
-![Close-up: sand sliding across a live btop window and pouring off its side edges](docs/glass.jpg)
+![Close-up: sand sliding across a live terminal window and pouring off its side edges](docs/glass.jpg)
 
 ![Depth: the dunes on the desktop floor sit in front of a window that reaches down into them, hiding its lower lines](docs/depth.jpg)
 
