@@ -134,7 +134,7 @@ pub struct Config {
     pub visitor_style: VisitorStyle,
     /// Pixel, mono, term, crt and sand style: block size in sand cells; ascii character cells are 3 blocks wide.
     pub visitor_pixel: u32,
-    /// Every style but smooth: visitor poses step at this rate for a sprite feel (0 = every frame; cutout then steps at 10 fps and clay at 12).
+    /// Every style but smooth: visitor poses step at this rate for a sprite feel (0 = every frame; cutout then steps at 16 fps and clay at 12).
     pub visitor_fps: f32,
     // Visitor creatures read their own keys (`<name>_scale`, `<name>_visits_per_hour`, ...)
     // from the raw table via `Config::num`.

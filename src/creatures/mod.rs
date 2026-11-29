@@ -864,12 +864,12 @@ impl PoseClock {
     }
 
     /// The pose rate for `cfg` (0 = every frame; smooth style never steps; cutout steps at a
-    /// stop-motion 10 fps unless `visitor_fps` is set).
+    /// stop-motion 16 fps unless `visitor_fps` is set).
     pub fn fps(cfg: &Config) -> f32 {
         use crate::config::VisitorStyle as V;
         match cfg.visitor_style {
             V::Smooth => 0.0,
-            V::Cutout if cfg.visitor_fps <= 0.0 => 10.0,
+            V::Cutout if cfg.visitor_fps <= 0.0 => 16.0,
             // Stop-motion: clay steps at 12 fps unless `visitor_fps` says otherwise.
             V::Clay if cfg.visitor_fps <= 0.0 => 12.0,
             _ => cfg.visitor_fps,
