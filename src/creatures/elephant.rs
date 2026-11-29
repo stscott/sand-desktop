@@ -50,9 +50,9 @@ fn approach(v: f32, target: f32, rate: f32) -> f32 {
 }
 
 // Local rig (right-facing, feet at y = 0, before scaling). Proportions from a side-on photo of
-// an African elephant: about 40% of the shoulder height is leg below the belly, the body is
-// about as long as the elephant is tall, the legs are thick columns.
-const BODY: [f32; 4] = [-10.0, -228.0, 150.0, 94.0];
+// an African elephant: the belly hangs to about a third of the shoulder height, down to the
+// hind knees; the body is about as long as the elephant is tall; the legs are thick columns.
+const BODY: [f32; 4] = [-10.0, -217.0, 150.0, 105.0];
 const HEAD: [f32; 3] = [128.0, -262.0, 80.0];
 const CHEEK: [f32; 3] = [150.0, -224.0, 36.0];
 const EAR: [f32; 4] = [92.0, -260.0, 60.0, 76.0];
