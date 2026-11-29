@@ -644,7 +644,8 @@ impl Sim {
         // grid. z: the ascii character cell width, or the comic halftone dot pitch.
         use crate::config::VisitorStyle as V;
         let full = matches!(cfg.visitor_style, V::Cutout | V::Comic);
-        style[1] = if full { 1.0 } else { block };
+        // Mosaic: tiles 1.5 blocks across (3 cells by default, matching the mosaic sand tiles).
+        style[1] = if full { 1.0 } else if cfg.visitor_style == V::Mosaic { cell_phys * (1.5 * cfg.visitor_pixel as f32).round() } else { block };
         style[2] = if cfg.visitor_style == V::Comic { (1.25 * block).max(4.0) } else { 3.0 * block };
         style[4..8].copy_from_slice(&pal.foreground);
         style[8..12].copy_from_slice(&pal.background);

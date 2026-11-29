@@ -24,11 +24,12 @@ pub enum VisitorStyle {
     Vangogh,
     Dali,
     Psychedelic,
+    Mosaic,
 }
 
 impl VisitorStyle {
     /// Every style, in `ctl visitors toggle` order; the index is the shader's style number.
-    pub const ALL: [VisitorStyle; 18] = [
+    pub const ALL: [VisitorStyle; 19] = [
         VisitorStyle::Smooth,
         VisitorStyle::Pixel,
         VisitorStyle::Ascii,
@@ -47,6 +48,7 @@ impl VisitorStyle {
         VisitorStyle::Vangogh,
         VisitorStyle::Dali,
         VisitorStyle::Psychedelic,
+        VisitorStyle::Mosaic,
     ];
 
     pub fn name(self) -> &'static str {
@@ -69,6 +71,7 @@ impl VisitorStyle {
             VisitorStyle::Vangogh => "vangogh",
             VisitorStyle::Dali => "dali",
             VisitorStyle::Psychedelic => "psychedelic",
+            VisitorStyle::Mosaic => "mosaic",
         }
     }
 

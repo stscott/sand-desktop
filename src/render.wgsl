@@ -566,7 +566,9 @@ fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>,
     if k.y < floor(lid * n + 0.5) {
         return vec4<f32>(lid_col, 1.0);
     }
-    let m = select(max(1.0, floor(0.5 * n)), 1.0, luma(pupil) > luma(white));
+    // Mosaic: white tiles round a single dark tile pupil.
+    let mosaic = STYLE == STYLE_MOSAIC && luma(pupil) < luma(white);
+    let m = select(max(1.0, floor(0.5 * n)), 1.0, luma(pupil) > luma(white) || mosaic);
     let mid = floor(0.5 * (n - m));
     // From 4x4 up the pupil stays one block in from the edge (the corners are cut).
     let inset = select(0.0, 1.0, n >= 4.0 && m < n - 2.0);
@@ -579,7 +581,7 @@ fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>,
         let glint = m >= 2.0 && all(pk == vec2<f32>(0.0));
         return vec4<f32>(select(pupil, white, glint), 1.0);
     }
-    return vec4<f32>(white, 1.0);
+    return vec4<f32>(select(white, MOSAIC_STONES[0], mosaic), 1.0);
 }
 
 // Pixel style: the creature sampled once per block (u.style.y px, aligned to the sand grid so
@@ -2557,6 +2559,234 @@ fn psy_creature(p: vec2<f32>) -> vec4<f32> {
     return out * u.opacity;
 }
 
+// ---- mosaic style -----------------------------------------------------------------------
+// An ancient floor mosaic (opus vermiculatum): the simplified drawing laid in small stone
+// tesserae one style block across (u.style.y: 1.5 `visitor_pixel` blocks, on the same grid as
+// the mosaic sand) with dark mortar between them. Near the silhouette and strong colour
+// boundaries two rows of tiles follow the contour (found by marching along the coverage and
+// colour gradient; the outer silhouette row in darker stone, the darker side of a boundary a
+// little darker); the rest sit on the regular grid. Each tile takes the colour at its centre,
+// snapped to a few natural stones, with a little tone of its own, a faint speckle and a
+// bevelled edge. Eyes come from `px_eye` on the tile grid (a white tile with a dark tile pupil).
+
+var<private> MOSAIC_STONES: array<vec3<f32>, 8> = array<vec3<f32>, 8>(
+    vec3<f32>(0.95, 0.93, 0.87), // white
+    vec3<f32>(0.86, 0.79, 0.63), // cream
+    vec3<f32>(0.80, 0.59, 0.30), // ochre
+    vec3<f32>(0.67, 0.33, 0.22), // terracotta red
+    vec3<f32>(0.42, 0.42, 0.18), // olive
+    vec3<f32>(0.49, 0.53, 0.57), // slate blue-grey
+    vec3<f32>(0.37, 0.26, 0.17), // umber
+    vec3<f32>(0.11, 0.10, 0.09), // black
+);
+
+const MOSAIC_MORTAR: vec3<f32> = vec3<f32>(0.25, 0.23, 0.21);
+
+// The natural stone closest to `c` in OKLab, hue weighted over lightness so a part keeps its
+// stone family (grey to slate, orange to ochre), lighter parts still on lighter stones.
+fn mosaic_stone(c: vec3<f32>) -> vec3<f32> {
+    let q = oklab(c);
+    // A grey (any lightness) stays among the neutral stones: white, slate, black; only a
+    // greenish colour takes olive (a shaded tan goes to umber).
+    let grey = length(q.yz) < 0.03;
+    let green = q.y < 0.005;
+    var best = 0u;
+    var bd = 1e9;
+    for (var i = 0u; i < 8u; i++) {
+        if (grey && i != 0u && i != 5u && i != 7u) || (i == 4u && !green) {
+            continue;
+        }
+        let d = oklab(MOSAIC_STONES[i]) - q;
+        let e = d.x * d.x + 4.0 * (d.y * d.y + d.z * d.z);
+        if e < bd {
+            bd = e;
+            best = i;
+        }
+    }
+    return MOSAIC_STONES[best];
+}
+
+// A fixed random number 0..1 for tile `h`, draw `k`.
+fn mosaic_rnd(h: u32, k: u32) -> f32 {
+    return f32(hash(h ^ (k * 0x9e3779b9u)) & 0xffffu) / 65535.0;
+}
+
+// The id of grid tile `c` (tile coordinates), shared by visitors and sand.
+fn mosaic_grid_id(c: vec2<i32>) -> u32 {
+    let v = vec2<u32>(c + vec2<i32>(65536));
+    return hash(v.x * 73856093u ^ v.y * 19349663u);
+}
+
+// Tile `h`'s shape at `uv` (0..1 across its cell, y down): x = signed distance to its edge in
+// tile widths (negative inside), y = bevel light (-1..1 near the edge, lit from the top left,
+// 0 inside). Each tile is a little smaller than its cell (the mortar), jittered in size and
+// place, slightly turned and rounded at the corners.
+fn mosaic_tile(uv: vec2<f32>, h: u32) -> vec2<f32> {
+    let a = (mosaic_rnd(h, 1u) - 0.5) * 0.22;
+    let off = (vec2<f32>(mosaic_rnd(h, 2u), mosaic_rnd(h, 3u)) - 0.5) * 0.06;
+    let hs = vec2<f32>(0.43) - vec2<f32>(mosaic_rnd(h, 4u), mosaic_rnd(h, 5u)) * 0.06;
+    let r = 0.05 + 0.12 * mosaic_rnd(h, 6u);
+    let q = rot(uv - 0.5 - off, a);
+    let e = abs(q) - hs + r;
+    let d = length(max(e, vec2<f32>(0.0))) + min(max(e.x, e.y), 0.0) - r;
+    let n = select(vec2<f32>(sign(q.x), 0.0), vec2<f32>(0.0, sign(q.y)), e.y > e.x);
+    let bevel = clamp(1.0 + d / 0.13, 0.0, 1.0) * dot(rot(n, -a), vec2<f32>(-0.6, -0.8));
+    return vec2<f32>(d, bevel);
+}
+
+// Stone `st` as tile `h` at pixel `p` (tile `t` px wide, shape `tl` from `mosaic_tile`): its
+// own tone, a faint speckle, the bevel, and mortar (a little of the stone's colour) outside it.
+fn mosaic_finish(st: vec3<f32>, tl: vec2<f32>, h: u32, p: vec2<f32>, t: f32) -> vec3<f32> {
+    let px = vec2<u32>(p);
+    let sp = f32(hash(px.x * 1973u + px.y * 9277u + h) & 255u) / 255.0;
+    let col = st * (0.9 + 0.16 * mosaic_rnd(h, 7u)) * (0.95 + 0.08 * sp) * (1.0 + 0.24 * tl.y);
+    return mix(mix(MOSAIC_MORTAR, st * 0.45, 0.5), col, clamp(0.5 - tl.x * t, 0.0, 1.0));
+}
+
+fn mosaic_creature(p: vec2<f32>) -> vec4<f32> {
+    let t = px_block();
+    let stp = t / 3.0;
+    var c0 = vec3<f32>(0.0);
+    var in0 = false;
+    // Coverage-and-brightness gradient (points into the shape), and its direction.
+    var g = vec2<f32>(0.0);
+    var n = vec2<f32>(0.0);
+    // The first silhouette crossing marching out (x, down the gradient) and in (y), in px; the
+    // first clear colour boundary (not into a near-black outline line) and the brightness
+    // across it.
+    var hs = vec2<f32>(1e9);
+    var hc = vec2<f32>(1e9);
+    var across = vec2<f32>(0.0);
+    // Refining the nearer one: bracket lo..hi px along `dir * n`.
+    var lo = 0.0;
+    var hi = 1e9;
+    var dir = 0.0;
+    var bsil = false;
+    var bl = 0.0;
+    // The contour tile: distance to the boundary, row, id, position in the tile, centre sample.
+    var contour = false;
+    var row = 0.0;
+    var tid = 0u;
+    var tuv = vec2<f32>(0.0);
+    var tile_s = vec4<f32>(0.0);
+    let gcell = floor(p / t);
+    var grid_s = vec4<f32>(0.0);
+    // One `creature_at` call site in a loop the driver can't unroll (u.style.w is 0). 0: the
+    // pixel; 1-16: two rings (gradient); 17-28: march out and in, a third of a tile a step;
+    // 29-31: bisect the nearer boundary; 32: the contour tile's centre; 33: the grid tile's.
+    for (var k = 0u; k < 34u + u32(u.style.w); k++) {
+        var q = p;
+        if k >= 1u && k <= 16u {
+            q = p + ring_off(k, 0.8 * t, 2.2 * t);
+        } else if k >= 17u && k <= 28u {
+            if k == 17u {
+                let gl = length(g);
+                if gl > 0.02 {
+                    n = g / gl;
+                }
+            }
+            let side = (k - 17u) / 6u;
+            if all(n == vec2<f32>(0.0)) || hs[side] < 1e8 {
+                continue;
+            }
+            q = p + n * select(-1.0, 1.0, side == 1u) * f32((k - 17u) % 6u + 1u) * stp;
+        } else if k >= 29u && k <= 31u {
+            if k == 29u {
+                let hh = min(hs, hc);
+                if min(hh.x, hh.y) < 1e8 {
+                    let out = hh.x <= hh.y;
+                    dir = select(1.0, -1.0, out);
+                    hi = select(hh.y, hh.x, out);
+                    lo = hi - stp;
+                    bsil = hi == select(hs.y, hs.x, out);
+                    bl = select(across.y, across.x, out);
+                }
+            }
+            if hi > 1e8 {
+                continue;
+            }
+            q = p + n * dir * 0.5 * (lo + hi);
+        } else if k == 32u {
+            let d = 0.5 * (lo + hi);
+            contour = hi < 1e8 && d < 2.0 * t;
+            if !contour {
+                continue;
+            }
+            // Rows parallel to the boundary; along it, tiles on a line for each of 16 directions
+            // (a seam where the direction changes bin, as where real tile runs meet).
+            let e = n * dir;
+            let bin = round(atan2(e.y, e.x) / 0.3926991);
+            let eb = vec2<f32>(cos(bin * 0.3926991), sin(bin * 0.3926991));
+            let tb = vec2<f32>(-eb.y, eb.x);
+            row = floor(d / t);
+            let s = dot(p + e * d, tb) / t + 0.5 * row;
+            let si = floor(s);
+            tuv = vec2<f32>(fract(s), fract(d / t));
+            tid = hash(u32(i32(bin) + 64) * 7919u ^ u32(i32(si) + 1048576) * 104729u ^ u32(row) * 31u);
+            q = p + e * (d - (row + 0.5) * t) + tb * ((si + 0.5 - s) * t);
+        } else if k == 33u {
+            q = (gcell + 0.5) * t;
+        }
+        let s = creature_at(q);
+        let inside = s.a >= 0.5;
+        let c = unpremul(s);
+        if k == 0u {
+            c0 = c;
+            in0 = inside;
+            if !inside {
+                break;
+            }
+        } else if k <= 16u {
+            let o = q - p;
+            g += o / dot(o, o) * select(0.0, 0.6 + 0.4 * luma(c), inside);
+        } else if k <= 28u {
+            let side = (k - 17u) / 6u;
+            if !inside {
+                hs[side] = length(q - p);
+            } else if hc[side] > 1e8 && distance(c, c0) > 0.3 && min(luma(c), luma(c0)) > 0.18 {
+                hc[side] = length(q - p);
+                across[side] = luma(c);
+            }
+        } else if k <= 31u {
+            if !inside || (!bsil && distance(c, c0) > 0.3 && min(luma(c), luma(c0)) > 0.18) {
+                hi = 0.5 * (lo + hi);
+            } else {
+                lo = 0.5 * (lo + hi);
+            }
+        } else if k == 32u {
+            tile_s = s;
+        } else {
+            grid_s = s;
+        }
+    }
+    if !in0 {
+        return vec4<f32>(0.0);
+    }
+    let gc = select(c0, unpremul(grid_s), grid_s.a >= 0.5);
+    let tc = select(c0, unpremul(tile_s), tile_s.a >= 0.5);
+    // A small feature (an eye) on the grid keeps its grid tiles inside the contour rows too.
+    let grid = !contour || (grid_s.a >= 0.5 && abs(luma(gc) - luma(tc)) > 0.35);
+    var st: vec3<f32>;
+    var h = tid;
+    var uv = tuv;
+    if grid {
+        h = mosaic_grid_id(vec2<i32>(gcell));
+        uv = fract(p / t);
+        st = mosaic_stone(gc);
+    } else {
+        var base = tc;
+        if row == 0.0 && bsil {
+            base = tc * 0.45;
+        } else if row == 0.0 && bl > luma(tc) {
+            base = tc * 0.7;
+        }
+        st = mosaic_stone(base);
+    }
+    let col = mosaic_finish(st, mosaic_tile(uv, h), h, p, t);
+    let a = u.opacity;
+    return vec4<f32>(col * a, a);
+}
+
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -2590,6 +2820,10 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
         let cs = vec2<f32>(cw, 2.0 * cw);
         centre = (floor(p0 / cs) + 0.5) * cs;
         halfv = 0.5 * cs;
+    }
+    // Mosaic: a grain is one loose tessera, a tile wide.
+    if m == STYLE_MOSAIC && pt.v >= 0x100u {
+        halfv = vec2<f32>(0.5 * b);
     }
     // Cutout: room down-right for the paper bit's shadow (uv still -1..1 over the bit).
     // Constellation: room for a sparkle's spikes.
@@ -2638,6 +2872,9 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     }
     if m == STYLE_PSYCHEDELIC && pt.v >= 0x100u {
         o.col = psy_colour(i32(hash(n * 747796405u + 1u) % 6u));
+    }
+    if m == STYLE_MOSAIC && o.heart == 0u {
+        o.col = mosaic_stone(o.col);
     }
     return o;
 }
@@ -2703,6 +2940,12 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
         let rd = clamp(0.5 * in.half, 0.6, 1.3);
         let a = (1.0 - smoothstep(rd - 0.5, rd + 0.5, length(in.uv) * in.half)) * u.opacity;
         return vec4<f32>(in.col * a, a);
+    }
+    if m == STYLE_MOSAIC && in.heart != 1u {
+        // Mosaic: a loose tessera, bevelled, its shape from its colour.
+        let tl = mosaic_tile(in.uv * vec2<f32>(0.5, -0.5) + 0.5, hash(u32(dot(in.col, vec3<f32>(255.0, 65280.0, 1.0)))));
+        let a = clamp(0.5 - tl.x * 2.0 * in.half, 0.0, 1.0) * u.opacity;
+        return vec4<f32>(in.col * (1.0 + 0.24 * tl.y) * a, a);
     }
     if m == 1u || m == 3u || m == STYLE_TERM || m == STYLE_CRT {
         // Pixel, mono, term and crt style: one flat sample per block, hard edges.
