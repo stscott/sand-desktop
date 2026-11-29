@@ -5,8 +5,8 @@
 // visible, radius px, shudder), mouth = (gulp position along the spine px, joint spacing px,
 // emote x, y), ear = lost wheel (x, y, turn, alpha), legs = 16 sand surface heights at
 // leg_r.x + k * leg_r.y (the worm is hidden below them), trunk = 24 spine joints (two xy per
-// slot, head first). Colours: body = dredger paint, dark = worm hide, ear = throat glow,
-// tip = sand tint.
+// slot, head first). misc.w = the side the arch dives to (the belly faces it). Colours:
+// body = dredger paint, dark = worm hide, ear = throat glow, tip = sand tint.
 
 fn sandworm_seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     let ba = b - a;
@@ -76,11 +76,34 @@ fn sandworm_joint(i: u32) -> vec2<f32> {
 fn sandworm_radius(i: u32) -> f32 {
     let r0 = rig.tusk.z;
     let fi = f32(i);
-    var r = r0 * (0.9 + 0.1 * smoothstep(0.0, 3.0, fi));
+    // A slightly narrower neck behind the maw, full by the third ring, tapering to the tail.
+    var r = r0 * (0.88 + 0.12 * smoothstep(0.0, 2.5, fi)) * (1.0 - 0.36 * smoothstep(5.0, 23.0, fi));
     // The gulp: a bulge travelling down the body.
     let g = (fi * rig.mouth.y - rig.mouth.x) / (2.4 * rig.mouth.y);
     r += r0 * 0.14 * exp(-g * g);
     return r;
+}
+
+// Spine segment i (the last runs on down into the sand) with its end radii.
+fn sandworm_piece(i: u32) -> array<vec4<f32>, 2> {
+    let a = sandworm_joint(i);
+    var b = sandworm_joint(i + 1u);
+    var rb = sandworm_radius(i + 1u);
+    if i == 22u {
+        b = b + normalize(b - a + vec2<f32>(1e-4)) * 900.0;
+        rb *= 0.8;
+    }
+    return array<vec4<f32>, 2>(vec4<f32>(a, sandworm_radius(i), 0.0), vec4<f32>(b, rb, 0.0));
+}
+
+// Distance to the body (smooth-joined tapered segments).
+fn sandworm_body_d(p: vec2<f32>) -> f32 {
+    var d = 1e9;
+    for (var i = 0u; i < 23u; i++) {
+        let sg = sandworm_piece(i);
+        d = smin(d, sd_cone(p, sg[0].xy, sg[1].xy, sg[0].z, sg[1].z), 0.25 * rig.tusk.z);
+    }
+    return d;
 }
 
 // ---- The dredger, in its local frame (px at scale 1, right-facing, origin bottom centre).
@@ -296,37 +319,107 @@ fn sandworm_text(col: vec4<f32>, d: f32, w: f32, a: f32, fill: vec3<f32>) -> vec
     return c;
 }
 
-// One mouth petal in the head frame w = (along the mouth axis, across): base b1-b2, tip tp.
-// Armoured outside when closed, fleshy with rows of crystal teeth when open; `shade` darkens
-// the back ones.
-fn sandworm_petal(col: vec4<f32>, w: vec2<f32>, p: vec2<f32>, b1: vec2<f32>, b2: vec2<f32>, tp: vec2<f32>, open: f32, shade: f32, r0: f32, s: f32, above: f32, front: bool) -> vec4<f32> {
-    let d = sandworm_tri(w, b1, b2, tp) - mix(0.05, 0.12, open) * r0;
+// Pointed leaf (vesica) along y, half length b, half width w (< b), centred on the origin.
+fn sandworm_vesica(p0: vec2<f32>, b: f32, w: f32) -> f32 {
+    let p = abs(p0);
+    let r = 0.5 * (w + b * b / w);
+    let d = r - w;
+    if (p.y - b) * d > p.x * b {
+        return length(p - vec2<f32>(0.0, b));
+    }
+    return length(p - vec2<f32>(-d, 0.0)) - r;
+}
+
+// One mouth petal, a curved leaf hinged at `hinge` (head frame w = along the mouth axis,
+// across) pointing along `dir`. Armoured plates outside; `inner` (0..1) turns it to show the
+// fleshy inside with a row of hooked teeth along each edge. ax/nx map w to the screen for light.
+fn sandworm_petal(col: vec4<f32>, w: vec2<f32>, p: vec2<f32>, hinge: vec2<f32>, dir: vec2<f32>, len: f32, wid: f32, inner: f32, shade: f32, ax: vec2<f32>, nx: vec2<f32>, above: f32) -> vec4<f32> {
+    let r0 = rig.tusk.z;
+    let s = rig.body.w;
+    let b = 0.5 * max(len, 0.08 * r0);
+    let hw = min(wid, 0.9 * b);
+    let c = hinge + dir * (b - 0.08 * r0);
+    let side = vec2<f32>(-dir.y, dir.x);
+    let q = vec2<f32>(dot(w - c, side), dot(w - c, dir));
+    let d = sandworm_vesica(q, b, hw);
     if d > 2.0 || above <= 0.0 {
         return col;
     }
     let hide = rig.dark_col.rgb;
-    let inner = smoothstep(0.25, 0.7, open);
-    let mid = 0.5 * (b1 + b2);
-    let along = clamp(dot(w - mid, tp - mid) / max(dot(tp - mid, tp - mid), 1.0), 0.0, 1.0);
-    var cc = mix(hide * (0.75 + 0.3 * sandworm_noise(p / (6.0 * s))), vec3<f32>(0.78, 0.4, 0.3), inner);
-    cc *= 0.7 + 0.4 * along;
-    // Rows of crystal teeth along both long edges.
-    for (var e = 0; e < 2; e++) {
-        let ea = select(b2, b1, e == 0);
-        let ed = sandworm_seg(w, ea, tp);
-        let el = dot(w - ea, normalize(tp - ea));
-        let tri = abs(fract(el / (0.11 * r0)) * 2.0 - 1.0);
-        let tooth = 1.0 - step(0.09 * r0 * tri + 0.02 * r0, ed);
-        cc = mix(cc, vec3<f32>(0.88, 0.94, 1.0) * (0.7 + 0.4 * tri), tooth * inner);
+    let sand = rig.tip_col.rgb;
+    let yn = clamp(q.y / (2.0 * b) + 0.5, 0.0, 1.0);
+    let wy = hw * sqrt(max(1.0 - q.y * q.y / (b * b), 0.02));
+    let xn = clamp(q.x / wy, -1.0, 1.0);
+    // The leaf is curved across: a normal in screen space.
+    let sdir = side.x * ax + side.y * nx;
+    let ddir = dir.x * ax + dir.y * nx;
+    let n2 = sdir * xn * 0.8 + ddir * 0.25 * (yn - 0.5);
+    let n = vec3<f32>(n2, sqrt(max(1.0 - dot(n2, n2), 0.0)));
+    let lam = max(dot(n, normalize(vec3<f32>(-0.45, -0.65, 0.6))), 0.0);
+    let nz = sandworm_noise(p / (5.0 * s));
+
+    // Outside: overlapping arched plates, a keel, sand on the tip.
+    var co = hide * (0.88 + 0.2 * nz);
+    let ph = fract(yn * 4.5 - 0.35 * xn * xn);
+    co *= 0.72 + 0.36 * smoothstep(0.0, 0.5, ph) - 0.3 * smoothstep(0.8, 1.0, ph);
+    co *= 1.0 + 0.28 * (1.0 - smoothstep(0.0, 0.14, abs(xn)));
+    co = mix(co, sand * 0.85, 0.35 * smoothstep(0.65, 1.0, yn) * (0.5 + 0.5 * nz));
+    co *= 0.32 + 0.9 * lam;
+
+    // Inside: wet flesh, darker toward the hinge, a central groove, hooked teeth on the edges.
+    let flesh = mix(vec3<f32>(0.62, 0.25, 0.23), rig.ear_col.rgb * 0.75, 0.25);
+    var ci = flesh * (0.5 + 0.5 * (1.0 - xn * xn)) * (0.55 + 0.55 * yn);
+    ci *= 1.0 - 0.4 * (1.0 - smoothstep(0.0, 0.1, abs(xn)));
+    ci += vec3<f32>(0.22, 0.16, 0.14) * (1.0 - smoothstep(0.0, 0.07, abs(xn + 0.4))) * smoothstep(0.25, 0.6, yn) * lam;
+    if inner > 0.01 {
+        let nt = 7.0;
+        let k = clamp(round(yn * nt - 0.5), 1.0, nt - 1.0);
+        let ty = ((k + 0.5) / nt - 0.5) * 2.0 * b;
+        let wk = hw * sqrt(max(1.0 - ty * ty / (b * b), 0.0));
+        let tl = min(0.5 * wk, 0.16 * r0);
+        let tb = 0.4 * b / nt;
+        let es = select(-1.0, 1.0, q.x > 0.0);
+        let ba = vec2<f32>(es * wk * 0.97, ty - tb);
+        let bb = vec2<f32>(es * wk * 0.97, ty + tb);
+        let tp = vec2<f32>(es * (wk * 0.97 - tl), ty + 1.3 * tb);
+        let dt = sandworm_tri(q, ba, bb, tp) - 0.8 * s;
+        ci *= 0.65 + 0.35 * smoothstep(0.0, 6.0 * s, dt);
+        let ta = clamp(abs(q.x - es * wk * 0.97) / tl, 0.0, 1.0);
+        var tc = mix(vec3<f32>(0.95, 0.92, 0.82), sand, 0.12) * (0.5 + 0.55 * ta);
+        tc *= select(0.8, 1.05, q.y < mix(ty, tp.y, ta));
+        tc = mix(tc, hide * 0.25, smoothstep(-1.4, -0.2, dt));
+        ci = mix(ci, tc, cov(dt));
     }
-    if front && open < 0.3 {
-        // Closed: the front petal's armoured ridge.
-        let nrm = normalize(vec2<f32>(-(tp - mid).y, (tp - mid).x));
-        cc *= 1.0 - 0.35 * (1.0 - smoothstep(0.0, 0.03 * r0, abs(dot(w - mid, nrm))));
-    }
-    cc *= shade;
-    cc = mix(cc, hide * 0.18, smoothstep(-2.2, -0.4, d));
+    var cc = mix(co, ci, inner) * shade;
+    cc = mix(cc, hide * 0.15, smoothstep(-max(1.5, 2.2 * s), -0.3, d));
     return over(col, cc, cov(d) * above);
+}
+
+// A beady eye on the face, `lid` 0 (shut) .. 1, in the head frame (x toward the mouth).
+fn sandworm_eye(col: vec4<f32>, w: vec2<f32>, c: vec2<f32>, r: f32, lid: f32, above: f32) -> vec4<f32> {
+    let q = w - c;
+    let ds = sd_ellipse(vec2<f32>(q.y, q.x), vec2<f32>(0.0), vec2<f32>(1.6 * r, 1.3 * r));
+    if ds > 2.0 || above <= 0.0 {
+        return col;
+    }
+    let hide = rig.dark_col.rgb;
+    // A sunken socket with a raised brow toward the mouth.
+    var c0 = over(col, hide * 0.35, (1.0 - smoothstep(-0.6 * r, 0.0, ds)) * 0.55 * above);
+    c0 = over(c0, hide * 1.25, (1.0 - smoothstep(0.0, 0.25 * r, abs(ds + 0.15 * r))) * smoothstep(0.0, 0.6 * r, q.x) * 0.6 * above);
+    let lh = max(lid, 0.06);
+    let d = sd_ellipse(vec2<f32>(q.y, q.x), vec2<f32>(0.0), vec2<f32>(r, 0.85 * r * lh));
+    if d < 2.0 {
+        let rn = length(vec2<f32>(q.y / r, q.x / (0.85 * r)));
+        var ec = mix(rig.ear_col.rgb * 1.25, vec3<f32>(1.0, 0.92, 0.55), 0.3 * (1.0 - rn));
+        ec *= 0.65 + 0.35 * (1.0 - rn * rn);
+        // Slit pupil, a glint, the upper lid's shadow.
+        ec = mix(ec, vec3<f32>(0.04, 0.02, 0.02), 1.0 - smoothstep(0.12 * r, 0.2 * r, abs(q.y) + 0.1 * r * q.x * q.x / (r * r)));
+        ec *= 1.0 - 0.45 * smoothstep(0.1 * r, 0.85 * r * lh, q.x);
+        ec = mix(ec, vec3<f32>(1.0), 1.0 - smoothstep(0.08 * r, 0.16 * r, length(q - vec2<f32>(0.25 * r * lh, -0.35 * r))));
+        ec = mix(ec, hide * 0.12, smoothstep(-1.5, -0.3, d));
+        c0 = over(c0, ec, cov(d) * above);
+    }
+    return c0;
 }
 
 // ---- The worm.
@@ -348,102 +441,167 @@ fn fs_sandworm(p0: vec2<f32>) -> vec4<f32> {
     let hu = dot(p - j0, ax);
     let hv = dot(p - j0, nx);
     let open = rig.tusk.x;
+    let o = clamp(open, 0.0, 1.1);
+    let key = normalize(vec3<f32>(-0.45, -0.65, 0.6));
+    let ol = max(1.5, 2.4 * s);
+    let belly_side = select(1.0, -1.0, rig.misc.w >= 0.0);
 
     if worm && above > 0.0 {
-        // Body: a smooth chain of capsules, cut flat at the mouth rim.
+        // Body: smooth-joined tapered segments, cut at the mouth rim. Where along the spine
+        // and how far across it are blended over the nearby segments, so the rings follow the
+        // bends without seams.
+        let sp = rig.mouth.y;
         var dsm = 1e9;
-        var best = 1e9;
-        var bi = 0u;
-        var bh = 0.0;
-        var bq = vec2<f32>(0.0);
+        var wsum = 0.0;
+        var sgs = 0.0;
+        var vs = 0.0;
+        var rsum = 0.0;
+        var ns = vec2<f32>(0.0);
         for (var i = 0u; i < 23u; i++) {
-            let a = sandworm_joint(i);
-            var b = sandworm_joint(i + 1u);
-            if i == 22u {
-                b = b + normalize(b - a + vec2<f32>(1e-4)) * 900.0;
-            }
-            let ra = sandworm_radius(i);
-            let rb = sandworm_radius(i + 1u);
-            let ba = b - a;
-            let h = clamp(dot(p - a, ba) / max(dot(ba, ba), 1e-3), 0.0, 1.0);
+            let pc = sandworm_piece(i);
+            let a = pc[0].xy;
+            let ba = pc[1].xy - a;
+            let l = max(length(ba), 1e-3);
+            let tg = ba / l;
+            let h = clamp(dot(p - a, tg) / l, 0.0, 1.0);
             let q = p - a - ba * h;
-            let d = length(q) - mix(ra, rb, h);
-            dsm = smin(dsm, d, 0.2 * r0);
-            if d < best {
-                best = d;
-                bi = i;
-                bh = h;
-                bq = q;
-            }
+            let r = mix(pc[0].z, pc[1].z, h);
+            let d = sd_cone(p, a, pc[1].xy, pc[0].z, pc[1].z);
+            dsm = smin(dsm, d, 0.25 * r0);
+            let wt = exp(clamp(-d / (0.12 * r0), -40.0, 40.0));
+            wsum += wt;
+            sgs += wt * (f32(i) * sp + h * l);
+            vs += wt * (tg.x * q.y - tg.y * q.x);
+            rsum += wt * r;
+            ns += wt * vec2<f32>(-tg.y, tg.x);
         }
         if length(p - j0) < 2.2 * r0 {
-            dsm = max(dsm, hu);
+            // Cut at the mouth rim, the corners rounded off under the petals.
+            dsm = -smin(-dsm, -hu, 0.3 * r0);
         }
         if dsm < 2.0 {
-            let rl = mix(sandworm_radius(bi), sandworm_radius(bi + 1u), bh);
-            let c = clamp(length(bq) / rl, 0.0, 1.0);
-            let n2 = bq / max(length(bq), 1e-3) * c;
-            let n = vec3<f32>(n2, sqrt(max(1.0 - c * c, 0.0)));
-            let lam = clamp(dot(n, normalize(vec3<f32>(-0.45, -0.65, 0.6))), 0.0, 1.0);
-            let sg = (f32(bi) + bh) * rig.mouth.y;
-            let rw = 0.4 * r0;
-            let ph = fract(sg / rw + 0.08 * (1.0 - n.z) + 0.1 * sin(sg / (2.7 * rw)));
-            var cc = hide;
-            // Overlapping armour plates: each ring bright at its leading edge, shadowed under
-            // the next, with deep grooves.
-            cc *= 0.66 + 0.42 * sqrt(sin(ph * 3.14159));
-            let groove = 1.0 - smoothstep(0.0, 0.06, min(ph, 1.0 - ph));
-            cc *= 1.0 - 0.6 * groove;
+            let sg = sgs / wsum;
+            let rl = rsum / wsum;
+            let c = clamp(vs / wsum / rl, -1.0, 1.0);
+            let side = normalize(ns + vec2<f32>(1e-6));
+            let n = vec3<f32>(side * c, sqrt(max(1.0 - c * c, 0.0)));
+            let lam = max(dot(n, key), 0.0);
+            // Ring plates, bowed round the tube, shingled toward the tail: a lit ridge on each,
+            // shadowed where it tucks under the next, a dark groove between.
+            let u = sg / (0.3 * r0) + 0.14 * (1.0 - n.z);
+            let ring = floor(u);
+            let ph = fract(u);
+            var cc = hide * (0.72 + 0.38 * smoothstep(0.0, 0.55, ph) - 0.42 * smoothstep(0.72, 1.0, ph));
+            let groove = 1.0 - smoothstep(0.0, 0.05, min(ph, 1.0 - ph));
+            cc *= 1.0 - 0.55 * groove;
+            let ridge = exp(-pow((ph - 0.32) / 0.13, 2.0));
+            // Each ring split into plates round the tube, staggered ring to ring.
+            let colp = fract(asin(c) / 1.5708 * 2.5 + 0.5 * fract(ring * 0.5) * 2.0);
+            let seam = (1.0 - smoothstep(0.0, 0.04, min(colp, 1.0 - colp))) * (1.0 - smoothstep(0.6, 0.95, abs(c)));
+            cc *= 1.0 - 0.18 * seam;
+            // Collar behind the maw.
+            cc = mix(cc, hide * 1.1, (1.0 - smoothstep(0.0, 0.25 * r0, sg)) * 0.5);
+            // The belly: paler, finer and softer rings.
+            let bel = smoothstep(0.25, 0.8, c * belly_side);
+            let bu = fract(sg / (0.15 * r0));
+            let bcol = mix(hide, sand, 0.45) * 1.12 * (0.92 + 0.1 * smoothstep(0.0, 0.5, bu) - 0.08 * smoothstep(0.8, 1.0, bu));
+            cc = mix(cc, bcol, bel);
+            // Skin: fine pores and broad mottling; sand settled in the grooves on top.
             let nz = sandworm_noise(p / (5.0 * s));
             let nz2 = sandworm_noise(p / (70.0 * s) + vec2<f32>(3.0, 9.0));
-            cc *= 0.85 + 0.25 * nz;
-            cc = mix(cc, cc * vec3<f32>(1.1, 0.95, 0.85), nz2 * 0.5);
-            // Sand dust settled on the upper side.
-            cc = mix(cc, sand, clamp(-n.y, 0.0, 1.0) * 0.5 * smoothstep(0.35, 0.75, nz2 + 0.2 * nz));
-            cc *= (0.22 + 1.05 * lam) * (1.0 - 0.45 * pow(c, 4.0));
-            cc += sand * 0.18 * pow(c, 5.0);
-            // A haze of sand where it comes out of the dune.
-            let hz = 1.0 - smoothstep(0.0, 70.0 * s, gy - p.y);
-            cc = mix(cc, sand * 0.75, hz * 0.65);
-            cc = mix(cc, hide * 0.2, smoothstep(-2.4, -0.4, dsm));
+            cc *= 0.9 + 0.16 * nz;
+            cc = mix(cc, cc * vec3<f32>(1.08, 0.96, 0.86), nz2 * 0.4);
+            cc = mix(cc, sand * 0.8, clamp(-n.y, 0.0, 1.0) * (0.55 * groove + 0.22 * smoothstep(0.62, 0.85, nz2)) * (1.0 - bel));
+            // Light: key from the upper left, a sheen on the plate ridges, sand bounce below.
+            cc *= 0.3 + 0.9 * lam;
+            cc += hide * 0.4 * ridge * pow(lam, 4.0) * (1.0 - bel);
+            cc += sand * 0.28 * pow(abs(c), 3.0) * clamp(n.y * 2.0 + 0.3, 0.0, 1.0);
+            // Darker and dustier where it meets the dune.
+            let hg = gy - p.y;
+            cc *= 0.62 + 0.38 * smoothstep(0.0, 0.3 * r0, hg);
+            cc = mix(cc, sand * 0.7, (1.0 - smoothstep(0.0, 0.45 * r0, hg)) * 0.45 * (0.6 + 0.4 * nz));
+            // Edge shading and outline, as the other visitors.
+            cc *= 1.0 - 0.12 * smoothstep(-14.0 * s, 0.0, dsm);
+            cc = mix(cc, hide * 0.16, smoothstep(-ol, -0.3, dsm));
             col = over(col, cc, cov(dsm) * above);
         }
     }
 
     let w = vec2<f32>(hu, hv);
     let near_head = worm && length(p - j0) < 3.4 * r0;
-    let al = open * 1.35;
 
-    // Back petals (behind the throat, their inner faces in shadow).
     if near_head {
+        // Eyes on the face behind the rim: narrowed while closed, wide when it strikes,
+        // squeezed shut by a poke.
+        let lid = (0.35 + 0.65 * min(o, 1.0)) * (1.0 - 0.9 * rig.tusk.w);
         for (var k = 0; k < 2; k++) {
             let sd = select(-1.0, 1.0, k == 1);
-            let b1 = vec2<f32>(-0.1 * r0, sd * 0.62 * r0);
-            let b2 = b1 + rot(vec2<f32>(-0.1 * r0, -sd * 0.0 * r0) - b1, sd * al * 0.55);
-            let tp = b1 + rot(vec2<f32>(0.66 * r0, sd * 0.12 * r0) - b1, sd * al * 0.55);
-            col = sandworm_petal(col, w, p, b1, b2, tp, open, 0.55, r0, s, above, false);
+            col = sandworm_eye(col, w, vec2<f32>(-0.34 * r0, sd * 0.4 * r0), 0.09 * r0, lid, above);
+        }
+        // Back petals (behind the throat, in shadow).
+        if o > 0.05 {
+            for (var k = 0; k < 2; k++) {
+                let sd = select(-1.0, 1.0, k == 1);
+                let dir = rot(normalize(vec2<f32>(1.0, -sd * 0.3)), sd * 1.1 * o);
+                col = sandworm_petal(col, w, p, vec2<f32>(0.04 * r0, sd * 0.42 * r0), dir, r0 * (0.6 + 0.45 * o), 0.34 * r0, 1.0, 0.6, ax, nx, above);
+            }
         }
     }
 
-    // The throat: a glowing ellipse ringed with crystal teeth.
-    if worm && open > 0.02 && length(p - j0) < 2.6 * r0 {
-        let ru = r0 * (0.1 + 0.3 * open);
-        let rv = r0 * 0.98;
+    // The throat seen at a slant: a fleshy lip, rings of teeth receding into the dark with a
+    // glow deep down.
+    if worm && o > 0.02 && length(p - j0) < 2.6 * r0 {
+        let oc = min(o, 1.0);
+        let ru = r0 * (0.1 + 0.32 * oc);
+        let rv = r0 * 0.84;
         let de = sd_ellipse(vec2<f32>(hv, hu), vec2<f32>(0.0), vec2<f32>(rv, ru));
         if de < 2.0 {
             let tw = vec2<f32>(hv / rv, hu / ru);
             let rn = length(tw);
-            var cc = mix(vec3<f32>(1.0, 0.95, 0.72), rig.ear_col.rgb, smoothstep(0.0, 0.45, rn));
-            cc = mix(cc, vec3<f32>(0.35, 0.07, 0.05), smoothstep(0.45, 0.98, rn));
             let th = atan2(tw.y, tw.x);
-            for (var k = 0; k < 2; k++) {
-                let rr = 0.58 + 0.3 * f32(k);
-                let nt = 22.0 + 12.0 * f32(k);
-                let tri = abs(fract(th * nt / 6.2832) * 2.0 - 1.0);
-                let tooth = step(rr - 0.2 * (1.0 - tri), rn) * step(rn, rr);
-                cc = mix(cc, vec3<f32>(0.86, 0.93, 1.0) * (0.7 + 0.4 * tri), tooth * open);
+            let flesh = mix(vec3<f32>(0.62, 0.25, 0.23), rig.ear_col.rgb * 0.75, 0.25);
+            var cc = mix(vec3<f32>(0.06, 0.02, 0.02), flesh * 0.8, smoothstep(0.1, 0.95, rn));
+            cc += rig.ear_col.rgb * (1.0 - smoothstep(0.0, 0.32, rn)) * oc;
+            for (var k = 0; k < 4; k++) {
+                let fk = f32(k);
+                let rr = 0.9 - 0.17 * fk;
+                let nt = 26.0 - 4.0 * fk;
+                let tl = 0.17 - 0.025 * fk;
+                let fr = fract(th * nt / 6.2832 + 0.5 * fk);
+                let tri = abs(fr * 2.0 - 1.0);
+                let tip = rr - tl * (1.0 - tri);
+                let m = smoothstep(tip - 0.015, tip + 0.015, rn) * (1.0 - smoothstep(rr - 0.012, rr + 0.012, rn));
+                var tc = mix(vec3<f32>(0.95, 0.92, 0.82), sand, 0.12) * (1.0 - 0.2 * fk);
+                tc *= 0.5 + 0.55 * clamp((rr - rn) / tl, 0.0, 1.0);
+                tc *= select(0.78, 1.05, fr < 0.5);
+                tc = mix(tc, cc * 0.5, 1.0 - smoothstep(0.0, 0.03, rn - tip));
+                // A shadow ring under each row.
+                cc *= 1.0 - 0.35 * (1.0 - smoothstep(0.0, 0.06, abs(rn - rr - 0.03)));
+                cc = mix(cc, tc, m * oc);
             }
+            // The lip, lit on its far side.
+            let lip = smoothstep(0.86, 0.93, rn);
+            cc = mix(cc, flesh * (0.75 + 0.45 * clamp(tw.y, 0.0, 1.0)), lip);
+            cc = mix(cc, hide * 0.15, smoothstep(-ol, -0.3, de));
             col = over(col, cc, cov(de) * above);
+        }
+    }
+
+    // Sand heaped round the body where it comes up through the surface (probed just above it,
+    // so the parts still buried don't raise any).
+    if worm && p.y > gy - 0.32 * r0 && p.y < gy + 3.0 {
+        let dg = sandworm_body_d(vec2<f32>(p.x, gy - 0.1 * r0));
+        let n1 = sandworm_noise(vec2<f32>(p.x / (45.0 * s), 3.5)) * 0.75 + 0.25 * sandworm_noise(vec2<f32>(p.x / (9.0 * s), 7.5));
+        let ht = r0 * (0.05 + 0.15 * n1) * (1.0 - smoothstep(-0.1 * r0, 0.45 * r0, dg));
+        let top = gy - ht;
+        if ht > 1.0 && p.y > top - 2.0 {
+            let cs = max(u.cell, 1.5);
+            let cc0 = vec2<i32>(floor(p / cs));
+            let h = hash(u32(cc0.x + 8192) * 7919u + u32(cc0.y + 8192) + u32(t * 8.0) * 31u * u32(p.y < top + 4.0));
+            var cc = mix(u.brown.rgb, u.yellow.rgb, f32(h & 255u) / 255.0);
+            cc = mix(cc, u.orange.rgb, 0.3);
+            cc *= 0.72 + 0.45 * smoothstep(gy, top, p.y);
+            col = over(col, cc, cov(top - p.y) * clamp(gy + 3.0 - p.y, 0.0, 1.0));
         }
     }
 
@@ -472,19 +630,19 @@ fn fs_sandworm(p0: vec2<f32>) -> vec4<f32> {
         col = hc + col * (1.0 - hc.a);
     }
 
-    // Side petals and the front one, closing over a rounded dome; teeth on the inner faces.
+    // Side petals and the front one: closed, a pointed armoured dome; opening, the sides peel
+    // back and the front one folds down toward us, showing their teeth.
     if near_head {
+        let inner = smoothstep(0.25, 0.7, o);
         for (var k = 0; k < 2; k++) {
             let sd = select(-1.0, 1.0, k == 1);
-            let b1 = vec2<f32>(-0.04 * r0, sd * mix(0.8, 0.98, open) * r0);
-            let b2 = b1 + rot(vec2<f32>(-0.04 * r0, sd * 0.06 * r0) - b1, sd * al);
-            let tp = b1 + rot(vec2<f32>(mix(1.0, 1.15, open) * r0, sd * 0.03 * r0) - b1, sd * al);
-            col = sandworm_petal(col, w, p, b1, b2, tp, open, 1.0, r0, s, above, false);
+            let dir = rot(normalize(vec2<f32>(1.0, -sd * 0.55)), sd * 1.75 * o);
+            let hinge = vec2<f32>(-0.06 * r0, sd * mix(0.72, 0.86, min(o, 1.0)) * r0);
+            col = sandworm_petal(col, w, p, hinge, dir, r0 * mix(1.45, 1.2, min(o, 1.0)), mix(0.34, 0.42, min(o, 1.0)) * r0, inner, 1.0, ax, nx, above);
         }
-        let b1 = vec2<f32>(-0.08 * r0, -0.45 * r0);
-        let b2 = vec2<f32>(-0.08 * r0, 0.45 * r0);
-        let tp = mix(vec2<f32>(1.02 * r0, 0.0), vec2<f32>(-1.0 * r0, 0.0), smoothstep(0.0, 1.0, open));
-        col = sandworm_petal(col, w, p, b1, b2, tp, open, 1.0, r0, s, above, true);
+        let fc = cos(3.14159 * min(o, 1.0));
+        let fdir = vec2<f32>(select(-1.0, 1.0, fc >= 0.0), 0.0);
+        col = sandworm_petal(col, w, p, vec2<f32>(-0.02 * r0, 0.0), fdir, r0 * 1.2 * abs(fc), 0.42 * r0, step(0.5, o), 1.0, ax, nx, above);
     }
 
     // The lost tread wheel.

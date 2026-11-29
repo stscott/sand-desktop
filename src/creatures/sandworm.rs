@@ -343,9 +343,26 @@ impl Sandworm {
     }
 
     fn update_worm(&mut self) {
-        let sp = SPACING * self.s;
+        let s = self.s;
+        let sp = SPACING * s;
+        // Hungry nodding while it holds its prey up, a quiver while diving.
+        let nod = match self.state {
+            State::Rise => 18.0 * s * (self.t * 2.6).sin() * smooth(self.state_t / 0.8),
+            State::Swallow => 30.0 * s * (self.t * 3.4).sin(),
+            State::Dive => 14.0 * s * (self.t * 5.0).sin() * (1.0 - smooth(self.state_t / 2.4)),
+            _ => 0.0,
+        };
         for i in 0..JOINTS {
-            self.joints[i] = self.path(self.sig - i as f32 * sp);
+            let sig = self.sig - i as f32 * sp;
+            let p = self.path(sig);
+            let tg = sub(self.path(sig + 0.25 * sp), self.path(sig - 0.25 * sp));
+            let n = mul([-tg[1], tg[0]], 1.0 / len(tg).max(1e-3));
+            // A slow wave travelling down the body (fading out where it meets the sand) and
+            // the head's nod, each joint trailing the one before.
+            let up = smooth((self.yg + self.sink - p[1]) / (1.5 * self.worm_hide()));
+            let wave = 12.0 * s * up * (sig / (420.0 * s) - self.t * 3.6).sin();
+            let head = (1.0 - i as f32 / 4.0).max(0.0);
+            self.joints[i] = add(p, mul(n, wave + nod * head * head));
         }
     }
 
@@ -389,7 +406,8 @@ impl Sandworm {
         }
         self.sig = -2.6 * self.worm_hide();
         self.worm_on = true;
-        self.open = 1.0;
+        // It breaks the surface with the petals barely parted; they bloom open as it rises.
+        self.open = 0.3;
         self.acc = 0.0;
         self.crater = 0;
         self.lift_y = self.y;
@@ -530,6 +548,9 @@ impl Creature for Sandworm {
                 let e = 1.0 - (1.0 - k).powi(3) + 0.08 * (PI * k).sin();
                 let from = -2.6 * self.worm_hide();
                 self.sig = from + (RISE * s - from) * e;
+                // Petals bloom with an overshoot (ease-out-back).
+                let b = (self.state_t / 0.8).min(1.0) - 1.0;
+                self.open = 0.3 + 0.7 * (1.0 + 2.7 * b * b * b + 1.7 * b * b);
                 let max = self.budget(4500.0, dt);
                 if max > 0 && self.crater < 5000 {
                     suck = Some(Suck { x: self.xe / env.cell, y: (self.yg + 30.0 * s) / env.cell, r: 0.75 * self.worm_hide() / env.cell, max });
@@ -545,7 +566,10 @@ impl Creature for Sandworm {
                 self.sig = RISE * s + 10.0 * s * (t * 3.0).sin();
                 want_tread = if t < 0.9 { 900.0 * s } else { 0.0 };
                 // Sinks into the throat, then the petals close; a gulp goes down.
-                self.open = 1.0 - smooth((t - 0.9) / 0.5);
+                // Close with a snap and a small rebound.
+                let c = smooth((t - 0.9) / 0.4);
+                let rb = ((t - 1.3) / 0.3).clamp(0.0, 1.0);
+                self.open = if t < 0.9 { 1.0 } else { 1.0 - c + 0.1 * (PI * rb).sin() };
                 if t > 1.3 && !self.swallowed {
                     self.swallowed = true;
                     self.lifted = false;
@@ -828,7 +852,7 @@ impl Creature for Sandworm {
         let sh = self.shake * (self.t * 47.0).sin();
         rig.body = [self.x + sh, self.y, self.pitch, s];
         let flash = if self.beacon > 0.0 { ((self.t * 7.0).sin() * 0.5 + 0.5).powf(0.6) } else { 0.0 };
-        rig.misc = [self.f, self.tread, flash, 0.0];
+        rig.misc = [self.f, self.tread, flash, self.dive];
         rig.eye = [self.scoop, self.conveyor, self.hopper, self.lifted as i32 as f32];
         let bang = if self.bang_t >= 0.0 { let k = self.t - self.bang_t; smooth(k / 0.12) * (1.0 - smooth((k - 1.4) / 0.3)) } else { 0.0 };
         let honk = { let k = self.t - self.honk_t; smooth(k / 0.08) * (1.0 - smooth((k - 0.9) / 0.25)) };
