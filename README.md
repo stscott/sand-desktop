@@ -365,6 +365,7 @@ stops being redrawn, and switching back to `normal` gives exactly the normal loo
 | `dali` | a smooth, flat-lit desert plain without grain: warm ochre at the surface deepening to umber below, a sharp bright horizon line along the top, long hard shadows thrown to the right by the dunes | smooth inlaid colour |
 | `psychedelic` | a 1960s poster marbling: swirling paisley bands of saturated complementary colours through the sand, hue drifting with depth and position, a bright band along the surface; static | turn the bands' hue by their own colour, so they still stand apart |
 | `mosaic` | a floor of stone tesserae `sand_pixel` cells across with dark mortar, on the same grid as mosaic visitors, under a border along the dune surface: a cream fillet over a dark Greek key three tiles deep | take the nearest natural stone |
+| `marble` | a polished marble slab: cream stone with grey and warm veins running on through the whole body, a bright polished line along the surface, darker deeper in; loose grains are small marble chips | coloured stone inlay: their own hue, veined |
 
 ## Running
 
