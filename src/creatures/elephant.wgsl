@@ -151,12 +151,19 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
         var c = body * (1.02 - 0.15 * clamp(q.y / rig.ear.w * 0.5 + 0.5, 0.0, 1.0));
         let di = sd_ellipse(q, vec2<f32>(-0.06 * rig.ear.z * facing, 0.06 * rig.ear.w), rig.ear.zw * vec2<f32>(0.7, 0.74));
         c = mix(c, rig.ear_col.rgb, (1.0 - smoothstep(-6.0 * s, 4.0 * s, di)) * 0.8);
-        c = mix(c, dark * 0.75, smoothstep(-outline, -0.3, de));
+        // Pixel style: the rim a solid line one block wide instead of a broken thin one.
+        let rim = select(smoothstep(-outline, -0.3, de), step(-0.75 * px_block(), de), pixel_style());
+        c = mix(c, dark * 0.75, rim);
         col = over(col, c, cov(de));
     }
 
-    // Eye with a highlight; it blinks.
+    // Eye with a highlight; it blinks. Pixel style: a dark block eye with a 1-block glint.
     let er = rig.eye.z;
+    if pixel_style() {
+        let e = px_eye(p, rig.eye.xy, er, vec2<f32>(-facing, -1.0), vec3<f32>(0.08, 0.06, 0.07), vec3<f32>(0.95), rig.misc.z, body * 0.8);
+        col = select(col, e, e.a > 0.0);
+        return col;
+    }
     let deye = sd_ellipse(p, rig.eye.xy, vec2<f32>(er, max(er * (1.0 - 0.92 * rig.misc.z), 0.6)));
     if deye < 2.0 {
         col = over(col, vec3<f32>(0.08, 0.06, 0.07), cov(deye));

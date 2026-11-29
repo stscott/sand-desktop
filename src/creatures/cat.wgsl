@@ -45,6 +45,12 @@ fn cat_eye(col: vec4<f32>, p: vec2<f32>, c: vec2<f32>, r: f32, f: f32, coat: vec
         return col;
     }
     let w = rig.tusk.w;
+    let lid = max(rig.misc.z, rig.tusk.z);
+    if pixel_style() {
+        // Pixel style: a block-grid iris with a whole-block pupil following its gaze.
+        let e = px_eye(p, c, r, rig.tusk.xy / max(0.25 * r, 1e-3), rig.tip_col.rgb, vec3<f32>(0.03), lid, coat * 0.92);
+        return select(col, e, e.a > 0.0);
+    }
     let rx = r;
     let ry = r * (0.88 + 0.12 * w);
     let d = sd_ellipse(p, c, vec2<f32>(rx, ry));
@@ -66,7 +72,6 @@ fn cat_eye(col: vec4<f32>, p: vec2<f32>, c: vec2<f32>, r: f32, f: f32, coat: vec
     let g = sd_circle(p, c + vec2<f32>(-0.3 * r * f, -0.38 * ry), r * (0.2 + 0.08 * w));
     o = over(o, vec3<f32>(0.98), cov(max(g, d)) * 0.95);
     // Upper lid: a flat line coming down (smug half-lid), or a blink.
-    let lid = max(rig.misc.z, rig.tusk.z);
     if lid > 0.01 {
         let ly = c.y - ry + 2.0 * ry * lid;
         let dl = max(d - 1.4, p.y - ly);

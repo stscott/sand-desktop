@@ -103,7 +103,9 @@ fn fs_beetle(p: vec2<f32>) -> vec4<f32> {
     let q = rot((p - rig.body.xy) / s, -sg * rig.body.z);
     let l = vec2<f32>(q.x / fs, q.y / rig.misc.y);
     let px = s * min(abs(fs), rig.misc.y);
-    let ol = rig.misc.w / px;
+    // Pixel style: no drawn rims (the pixel pass outlines the silhouette).
+    let pix = pixel_style();
+    let ol = select(rig.misc.w, 0.3, pix) / px;
     let shell = rig.body_col.rgb;
     let dark = rig.dark_col.rgb;
     let sheen = rig.ear_col.rgb;
@@ -123,7 +125,9 @@ fn fs_beetle(p: vec2<f32>) -> vec4<f32> {
     let base = vec2<f32>(37.0, 1.0);
     let aa = -0.75 + rig.misc.z * 1.5 + rig.ear.x;
     let tip = base + rot(vec2<f32>(12.0, 0.0), aa);
-    var dan = sd_cone(l, base, tip, 1.1, 0.9);
+    // Pixel style: the stalk exactly a block thick, a lighter brown so it reads on the dark.
+    let ar = select(vec2<f32>(1.1, 0.9), vec2<f32>(0.45 * px_block() / px), pix);
+    var dan = sd_cone(l, base, tip, ar.x, ar.y);
     let ad = rot(vec2<f32>(1.0, 0.0), aa);
     let an = vec2<f32>(-ad.y, ad.x);
     for (var k = -1; k <= 1; k++) {
@@ -131,7 +135,8 @@ fn fs_beetle(p: vec2<f32>) -> vec4<f32> {
         dan = min(dan, sd_ellipse(l, lc, vec2<f32>(3.4, 1.3)));
     }
     if dan * px < 2.0 {
-        col = over(col, mix(vec3<f32>(0.33, 0.2, 0.1), dark, smoothstep(-ol, -0.2 / px, dan)), cov(dan * px));
+        let ac = select(vec3<f32>(0.33, 0.2, 0.1), vec3<f32>(0.5, 0.33, 0.17), pix);
+        col = over(col, mix(ac, dark, smoothstep(-ol, -0.2 / px, dan)), cov(dan * px));
     }
 
     // Body: domed wing cases, the thorax shield, the head and its toothed shovel.
@@ -166,7 +171,7 @@ fn fs_beetle(p: vec2<f32>) -> vec4<f32> {
         // Grooves along the wing cases, following the dome.
         let v = nq.y / sqrt(max(1.0 - nq.x * nq.x, 0.08));
         let g = abs(fract(v * 2.6 + 0.5) - 0.5);
-        c *= 1.0 - 0.3 * in_el * (1.0 - smoothstep(0.04, 0.12, g)) * step(length(nq), 0.92) * step(v, 0.3);
+        c *= 1.0 - 0.3 * in_el * (1.0 - smoothstep(0.04, 0.12, g)) * step(length(nq), 0.92) * step(v, 0.3) * select(1.0, 0.0, pix);
         // Seam between thorax and wing cases.
         c *= 1.0 - 0.6 * (1.0 - smoothstep(0.3, 1.2, abs(dp))) * step(0.0, de + 0.5) * step(l.y, 8.0);
         // Underside, head and shovel duller.
@@ -191,7 +196,28 @@ fn fs_beetle(p: vec2<f32>) -> vec4<f32> {
     let mode = rig.eye.w;
     let er0 = select(3.6, 4.4, mode > 2.5);
     let dey = sd_circle(l, ey, er0);
-    if dey * px < 2.0 {
+    if pix {
+        // Pixel style: a block-grid eye with a whole-block pupil and glint; straining is a dark
+        // >, dizzy a pupil circling the corners.
+        let es = rig.body.xy + s * rot(vec2<f32>(ey.x * fs, ey.y * rig.misc.y), sg * rig.body.z);
+        let lid_col = shell * 0.8 + sheen * 0.1;
+        if mode > 0.5 && mode < 1.5 {
+            let b = px_block();
+            let n = max(3.0, round(2.0 * er0 * px / b));
+            let k = floor(p / b) - round(es / b - 0.5 * n);
+            let kx = select(k.x, n - 1.0 - k.x, sg < 0.0);
+            let cy = 0.5 * (n - 1.0);
+            let on = k.y >= 0.0 && k.y < n && kx == floor(cy + 0.5 - abs(k.y - cy));
+            col = select(col, vec4<f32>(0.02, 0.02, 0.02, 1.0), on);
+        } else {
+            var look = rot(vec2<f32>(rig.eye.x * sg + 0.5 * sg, rig.eye.y), sg * rig.body.z);
+            if mode > 1.5 && mode < 2.5 {
+                look = rot(vec2<f32>(1.0, 0.0), rig.ear.y * 9.0);
+            }
+            let e = px_eye(p, es, er0 * px, look, vec3<f32>(0.95, 0.96, 0.92), vec3<f32>(0.02), rig.eye.z, lid_col);
+            col = select(col, e, e.a > 0.0);
+        }
+    } else if dey * px < 2.0 {
         if mode > 0.5 && mode < 1.5 {
             // Squeezed shut with effort: >
             let a = abs(l.y - ey.y);

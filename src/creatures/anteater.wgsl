@@ -58,7 +58,9 @@ fn fs_anteater(p: vec2<f32>) -> vec4<f32> {
     let coat = rig.body_col.rgb;
     let dark = rig.dark_col.rgb;
     let cream = rig.ear_col.rgb;
-    let ol = rig.misc.w;
+    // Pixel style: no drawn rims (the pixel pass outlines the silhouette) and flat fur.
+    let pix = pixel_style();
+    let ol = select(rig.misc.w, 0.4, pix);
     let tm = rig.trunk[5].w;
     let claws = rig.trunk[4].w;
     var col = vec4<f32>(0.0);
@@ -103,10 +105,12 @@ fn fs_anteater(p: vec2<f32>) -> vec4<f32> {
         let strand = 0.5 + 0.3 * sin(q.x * 0.55 / s + wave) + 0.2 * sin(q.x * 1.37 / s + wave * 1.7 + 1.3);
         let dts = dt - 6.0 * s * strand * smoothstep(-14.0 * s, 0.0, dt);
         if dts < 2.0 {
-            // Dark brown-grey hair, grizzled lighter at the edges, a dark core.
-            var c = mix(coat * 0.58, coat * 0.74, strand);
+            // Dark brown-grey hair, grizzled lighter at the edges, a dark core (pixel style:
+            // flat, the core and edge as two tones).
+            let sc = select(strand, 0.5, pix);
+            var c = mix(coat * 0.58, coat * 0.74, sc);
             c = mix(c, coat * 0.42, (1.0 - smoothstep(-22.0 * s, -6.0 * s, dts)) * 0.5);
-            c = mix(c, min(coat * 1.3, vec3<f32>(1.0)), smoothstep(-7.0 * s, 0.0, dts) * 0.6 * strand);
+            c = mix(c, min(coat * 1.3, vec3<f32>(1.0)), smoothstep(-7.0 * s, 0.0, dts) * 0.6 * sc);
             c = mix(c, dark, smoothstep(-ol, -0.3, dts));
             col = over(col, c, cov(dts));
         }
@@ -118,9 +122,9 @@ fn fs_anteater(p: vec2<f32>) -> vec4<f32> {
     var d = sd_ellipse(rot(p - rig.body.xy, -rig.misc.x), vec2<f32>(0.0), rig.body.zw);
     d = smin(d, sd_cone(p, nb.xy, h.xy, nb.z, h.z * 0.95), 16.0 * s);
     d = smin(d, sd_circle(p, h.xy, h.z), 6.0 * s);
-    // A shaggy back line.
+    // A shaggy back line (pixel style: left smooth, the spikes come out as a dark comb).
     let ang = atan2(p.y - rig.body.y, (p.x - rig.body.x) * f);
-    d -= 2.5 * s * (0.5 + 0.5 * sin(ang * 22.0)) * step(p.y, rig.body.y);
+    d -= 2.5 * s * (0.5 + 0.5 * sin(ang * 22.0)) * step(p.y, rig.body.y) * select(1.0, 0.0, pix);
     if d < 2.0 {
         var c = coat;
         let top = rig.body.y - rig.body.w;
@@ -128,7 +132,7 @@ fn fs_anteater(p: vec2<f32>) -> vec4<f32> {
         c *= 1.12 - 0.3 * k;
         // Fur strokes.
         let fq = rot(p - rig.body.xy, 0.5 * f);
-        c *= 0.93 + 0.1 * sin(fq.x * 0.9 / s + sin(fq.y * 0.3 / s) * 2.0);
+        c *= 0.93 + 0.1 * select(sin(fq.x * 0.9 / s + sin(fq.y * 0.3 / s) * 2.0), 0.7, pix);
         // The diagonal shoulder stripe: black, edged in cream, from the throat up over the
         // shoulder to a point on the back.
         let bq = rot(p - rig.body.xy, -rig.misc.x);
@@ -192,17 +196,29 @@ fn fs_anteater(p: vec2<f32>) -> vec4<f32> {
         col = over(col, c, cov(de));
     }
 
-    // Small eye; wide with a white ring when startled; it blinks and squints.
+    // Small eye; wide with a white ring when startled; it blinks and squints. Pixel style: a
+    // dark block eye with a white glint up front; startled, a white eye with a dark pupil.
     let er = rig.eye.z * (1.0 + 0.5 * h.w);
     let ry = max(er * (1.0 - 0.95 * rig.misc.z), 0.6);
-    if h.w > 0.05 {
-        let dw = sd_ellipse(p, rig.eye.xy, vec2<f32>(er * 1.8, max(ry * 1.8, 0.6)));
-        col = over(col, vec3<f32>(0.97), cov(dw) * h.w);
-        col = over(col, dark, cov(abs(dw) - 0.9 * s) * h.w);
+    if pix {
+        let look = vec2<f32>(f, -1.0);
+        var e: vec4<f32>;
+        if h.w > 0.5 {
+            e = px_eye(p, rig.eye.xy, er * 1.8, vec2<f32>(f, 0.0), vec3<f32>(0.97), dark, rig.misc.z, coat * 0.8);
+        } else {
+            e = px_eye(p, rig.eye.xy, er, look, dark, vec3<f32>(1.0), rig.misc.z, coat * 0.8);
+        }
+        col = select(col, e, e.a > 0.0);
+    } else {
+        if h.w > 0.05 {
+            let dw = sd_ellipse(p, rig.eye.xy, vec2<f32>(er * 1.8, max(ry * 1.8, 0.6)));
+            col = over(col, vec3<f32>(0.97), cov(dw) * h.w);
+            col = over(col, dark, cov(abs(dw) - 0.9 * s) * h.w);
+        }
+        let dey = sd_ellipse(p, rig.eye.xy, vec2<f32>(er, ry));
+        col = over(col, dark, cov(dey));
+        col = over(col, vec3<f32>(1.0), cov(sd_circle(p, rig.eye.xy + vec2<f32>(-0.3, -0.35) * er, er * 0.35)) * (1.0 - rig.misc.z));
     }
-    let dey = sd_ellipse(p, rig.eye.xy, vec2<f32>(er, ry));
-    col = over(col, dark, cov(dey));
-    col = over(col, vec3<f32>(1.0), cov(sd_circle(p, rig.eye.xy + vec2<f32>(-0.3, -0.35) * er, er * 0.35)) * (1.0 - rig.misc.z));
 
     // Near legs.
     for (var i = 2; i < 4; i++) {

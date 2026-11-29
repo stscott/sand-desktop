@@ -109,6 +109,12 @@ fn sandworm_body_d(p: vec2<f32>) -> f32 {
 // ---- The dredger, in its local frame (px at scale 1, right-facing, origin bottom centre).
 
 fn sandworm_paint(l: vec2<f32>, base: vec3<f32>) -> vec3<f32> {
+    if pixel_style() {
+        // Pixel style: a few flat rust patches and the grime band, no fine mottling or streaks.
+        let rust = step(0.62, sandworm_noise(l / 47.0 + vec2<f32>(7.0, 3.0)));
+        let c = mix(base, vec3<f32>(0.47, 0.22, 0.1), rust * 0.7);
+        return c * (1.0 - 0.28 * smoothstep(-200.0, -70.0, l.y));
+    }
     let n1 = sandworm_noise(l / 13.0);
     let n2 = sandworm_noise(l / 47.0 + vec2<f32>(7.0, 3.0));
     let rust = smoothstep(0.55, 0.8, n2 * 0.7 + n1 * 0.3);
@@ -125,7 +131,9 @@ fn sandworm_layer(col: vec4<f32>, d: f32, c: vec3<f32>, px: f32) -> vec4<f32> {
     if d * px > 2.0 {
         return col;
     }
-    let cc = mix(c, vec3<f32>(0.06, 0.05, 0.05), smoothstep(-1.6 / px, -0.3 / px, d));
+    // Pixel style: the inner dark edge a hard line about a block wide.
+    let e = select(smoothstep(-1.6 / px, -0.3 / px, d), step(-0.75 * px_block() / px, d), pixel_style());
+    let cc = mix(c, vec3<f32>(0.06, 0.05, 0.05), e);
     return over(col, cc, cov(d * px));
 }
 
@@ -139,6 +147,9 @@ fn sandworm_dredger(p: vec2<f32>) -> vec4<f32> {
         return col;
     }
     let px = s;
+    // Pixel style: textures off, panel lines one block wide (`hl` = half a block, local).
+    let pix = pixel_style();
+    let hl = 0.5 * px_block() / s;
     let paint = rig.body_col.rgb;
     let metal = vec3<f32>(0.27, 0.25, 0.24);
     let t = rig.cheek.w;
@@ -147,7 +158,7 @@ fn sandworm_dredger(p: vec2<f32>) -> vec4<f32> {
     for (var k = 0; k < 2; k++) {
         let x = -235.0 + 30.0 * f32(k);
         let d = min(sandworm_seg(l, vec2<f32>(x, -262.0), vec2<f32>(x, -342.0)) - 7.0, sandworm_box(l, vec2<f32>(x - 10.0, -350.0), vec2<f32>(x + 10.0, -340.0)));
-        col = sandworm_layer(col, d, metal * (0.8 + 0.3 * sandworm_noise(l / 6.0)), px);
+        col = sandworm_layer(col, d, metal * (0.8 + 0.3 * select(sandworm_noise(l / 6.0), 0.5, pix)), px);
     }
     // Hopper: wider at the top, rusty.
     let dh = sandworm_quad(l, vec2<f32>(-120.0, -204.0), vec2<f32>(90.0, -204.0), vec2<f32>(112.0, -300.0), vec2<f32>(-142.0, -300.0));
@@ -170,21 +181,23 @@ fn sandworm_dredger(p: vec2<f32>) -> vec4<f32> {
     let du = sandworm_quad(l, vec2<f32>(-268.0, -66.0), vec2<f32>(182.0, -66.0), vec2<f32>(140.0, -206.0), vec2<f32>(-268.0, -206.0));
     if du * px < 2.0 {
         var c = sandworm_paint(l, paint);
-        // Panel lines, seams and rivets.
+        // Panel lines, seams and rivets (pixel style: hard lines, no rivets).
         for (var k = 0; k < 2; k++) {
             let y = -114.0 - 46.0 * f32(k);
-            c *= 1.0 - 0.45 * (1.0 - smoothstep(0.4, 1.4, abs(l.y - y)));
-            let rv = length(vec2<f32>((fract(l.x / 24.0) - 0.5) * 24.0, l.y - y + 6.0));
-            c = mix(c, c * 1.35, 1.0 - smoothstep(1.4, 2.4, rv));
+            c *= 1.0 - 0.45 * select(1.0 - smoothstep(0.4, 1.4, abs(l.y - y)), step(abs(l.y - y), hl), pix);
+            if !pix {
+                let rv = length(vec2<f32>((fract(l.x / 24.0) - 0.5) * 24.0, l.y - y + 6.0));
+                c = mix(c, c * 1.35, 1.0 - smoothstep(1.4, 2.4, rv));
+            }
         }
         for (var k = 0; k < 3; k++) {
             let x = -150.0 + 110.0 * f32(k);
-            c *= 1.0 - 0.4 * (1.0 - smoothstep(0.4, 1.4, abs(l.x - x))) * step(l.y, -82.0);
+            c *= 1.0 - 0.4 * select(1.0 - smoothstep(0.4, 1.4, abs(l.x - x)), step(abs(l.x - x), hl), pix) * step(l.y, -82.0);
         }
         // Hazard stripes along the bottom.
         if l.y > -82.0 {
             let stripe = step(0.5, fract((l.x - l.y) / 26.0));
-            c = mix(vec3<f32>(0.9, 0.7, 0.12), vec3<f32>(0.08, 0.07, 0.06), stripe) * (0.75 + 0.3 * sandworm_noise(l / 9.0));
+            c = mix(vec3<f32>(0.9, 0.7, 0.12), vec3<f32>(0.08, 0.07, 0.06), stripe) * (0.75 + 0.3 * select(sandworm_noise(l / 9.0), 0.6, pix));
         }
         // Top edge catches the light.
         c = mix(c, c * 1.25, 1.0 - smoothstep(0.0, 6.0, l.y + 206.0));
@@ -249,7 +262,7 @@ fn sandworm_dredger(p: vec2<f32>) -> vec4<f32> {
         let inner = sandworm_quad(ls, vec2<f32>(4.0, -14.0), vec2<f32>(34.0, -14.0), vec2<f32>(86.0, 62.0), vec2<f32>(4.0, 62.0));
         c = mix(c, vec3<f32>(0.1, 0.08, 0.07), (1.0 - smoothstep(-1.0, 1.0, inner)) * 0.85);
         if ls.y > 66.0 {
-            c = vec3<f32>(0.55, 0.53, 0.5) * (0.8 + 0.3 * sandworm_noise(ls / 4.0));
+            c = vec3<f32>(0.55, 0.53, 0.5) * (0.8 + 0.3 * select(sandworm_noise(ls / 4.0), 0.5, pix));
         }
         col = sandworm_layer(col, dsc, c, px);
     }
@@ -356,7 +369,7 @@ fn sandworm_petal(col: vec4<f32>, w: vec2<f32>, p: vec2<f32>, hinge: vec2<f32>, 
     let n2 = sdir * xn * 0.8 + ddir * 0.25 * (yn - 0.5);
     let n = vec3<f32>(n2, sqrt(max(1.0 - dot(n2, n2), 0.0)));
     let lam = max(dot(n, normalize(vec3<f32>(-0.45, -0.65, 0.6))), 0.0);
-    let nz = sandworm_noise(p / (5.0 * s));
+    let nz = select(sandworm_noise(p / (5.0 * s)), 0.5, pixel_style());
 
     // Outside: overlapping arched plates, a keel, sand on the tip.
     var co = hide * (0.88 + 0.2 * nz);
@@ -444,6 +457,7 @@ fn fs_sandworm(p0: vec2<f32>) -> vec4<f32> {
     let o = clamp(open, 0.0, 1.1);
     let key = normalize(vec3<f32>(-0.45, -0.65, 0.6));
     let ol = max(1.5, 2.4 * s);
+    let pix = pixel_style();
     let belly_side = select(1.0, -1.0, rig.misc.w >= 0.0);
 
     if worm && above > 0.0 {
@@ -492,13 +506,15 @@ fn fs_sandworm(p0: vec2<f32>) -> vec4<f32> {
             let ring = floor(u);
             let ph = fract(u);
             var cc = hide * (0.72 + 0.38 * smoothstep(0.0, 0.55, ph) - 0.42 * smoothstep(0.72, 1.0, ph));
-            let groove = 1.0 - smoothstep(0.0, 0.05, min(ph, 1.0 - ph));
+            // Pixel style: the groove a hard line one block wide.
+            let gm = min(ph, 1.0 - ph);
+            let groove = select(1.0 - smoothstep(0.0, 0.05, gm), step(gm, 0.5 * px_block() / (0.3 * r0)), pix);
             cc *= 1.0 - 0.55 * groove;
             let ridge = exp(-pow((ph - 0.32) / 0.13, 2.0));
             // Each ring split into plates round the tube, staggered ring to ring.
             let colp = fract(asin(c) / 1.5708 * 2.5 + 0.5 * fract(ring * 0.5) * 2.0);
             let seam = (1.0 - smoothstep(0.0, 0.04, min(colp, 1.0 - colp))) * (1.0 - smoothstep(0.6, 0.95, abs(c)));
-            cc *= 1.0 - 0.18 * seam;
+            cc *= 1.0 - 0.18 * seam * select(1.0, 0.0, pix);
             // Collar behind the maw.
             cc = mix(cc, hide * 1.1, (1.0 - smoothstep(0.0, 0.25 * r0, sg)) * 0.5);
             // The belly: paler, finer and softer rings.
@@ -506,9 +522,10 @@ fn fs_sandworm(p0: vec2<f32>) -> vec4<f32> {
             let bu = fract(sg / (0.15 * r0));
             let bcol = mix(hide, sand, 0.45) * 1.12 * (0.92 + 0.1 * smoothstep(0.0, 0.5, bu) - 0.08 * smoothstep(0.8, 1.0, bu));
             cc = mix(cc, bcol, bel);
-            // Skin: fine pores and broad mottling; sand settled in the grooves on top.
-            let nz = sandworm_noise(p / (5.0 * s));
-            let nz2 = sandworm_noise(p / (70.0 * s) + vec2<f32>(3.0, 9.0));
+            // Skin: fine pores and broad mottling; sand settled in the grooves on top (pixel
+            // style: flat skin, sand only in the grooves).
+            let nz = select(sandworm_noise(p / (5.0 * s)), 0.5, pix);
+            let nz2 = select(sandworm_noise(p / (70.0 * s) + vec2<f32>(3.0, 9.0)), 0.3, pix);
             cc *= 0.9 + 0.16 * nz;
             cc = mix(cc, cc * vec3<f32>(1.08, 0.96, 0.86), nz2 * 0.4);
             cc = mix(cc, sand * 0.8, clamp(-n.y, 0.0, 1.0) * (0.55 * groove + 0.22 * smoothstep(0.62, 0.85, nz2)) * (1.0 - bel));

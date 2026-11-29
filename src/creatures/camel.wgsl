@@ -42,7 +42,9 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
     let kb = max(rig.body.z / (125.0 * s), 0.05);
     let coat = rig.body_col.rgb;
     let dark = rig.dark_col.rgb;
-    let ol = rig.misc.w;
+    // Pixel style: no drawn rims (the pixel pass outlines the silhouette).
+    let pix = pixel_style();
+    let ol = select(rig.misc.w, 0.4, pix);
     let th = bitcast<f32>(rig._p0);
     let yaw = bitcast<f32>(rig._p1);
     var col = vec4<f32>(0.0);
@@ -114,10 +116,10 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
         c *= 1.1 - 0.25 * clamp((p.y - top) / (rig.body.w * 4.0), 0.0, 1.0);
         let crown = 1.0 - smoothstep(-26.0 * s, 0.0, sd_circle(p, hp.xy, hp.z) + 8.0 * s);
         c = mix(c * 0.86, c, crown);
-        // Knee calluses on the near legs.
+        // Knee calluses on the near legs (not in pixel style: they come out as stray dots).
         for (var i = 2; i < 4; i++) {
             let dk = sd_circle(p, rig.trunk[7 + i].xy, lr.z * 0.7);
-            c = mix(c, c * 0.72, (1.0 - smoothstep(-2.0 * s, 2.0 * s, dk)) * 0.8);
+            c = mix(c, c * 0.72, (1.0 - smoothstep(-2.0 * s, 2.0 * s, dk)) * select(0.8, 0.0, pix));
         }
         // Saddle blanket draped over the back and hump, in the body frame (x unforeshortened):
         // its top edge is the torso's own outline, the sides hang down the flank flaring a
@@ -151,10 +153,10 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
             let belly = rig.body.w * sqrt(max(1.0 - pow(gx / (125.0 * s), 2.0), 0.0));
             let bk = max(abs(bq.x - gx), abs(bq.y - 0.5 * (wavy + belly))) - 5.5 * s;
             sc = mix(sc, rig.tip_col.rgb * 0.85, girth * (1.0 - smoothstep(-0.6, 0.6, abs(bk) - 1.2 * s)));
-            // Twisted rope: diagonal light/dark bands.
-            let tw = 0.5 + 0.5 * sin((bq.x + bq.y) / (2.2 * s));
+            // Twisted rope: diagonal light/dark bands (pixel style: one flat tone, no dark rim).
+            let tw = select(0.5 + 0.5 * sin((bq.x + bq.y) / (2.2 * s)), 0.6, pix);
             let rc = mix(mix(rig.tip_col.rgb, dark, 0.55), mix(rig.tip_col.rgb, dark, 0.25), tw);
-            sc = mix(sc, mix(rc, dark, smoothstep(-1.4 * s, 0.0, dr)), rope);
+            sc = mix(sc, mix(rc, dark, smoothstep(-1.4 * s, 0.0, dr) * select(1.0, 0.0, pix)), rope);
             c = sc;
         }
         if blanket_mask > 0.0 {
@@ -212,9 +214,13 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
         let a = rig.body.xy + rot(vec2<f32>(bx * f * kb, by), th);
         let sw = bl.w * sin(f32(i) * 1.7) + bl.w;
         let b = a + rot(vec2<f32>(0.0, 16.0 * s), sw * f);
-        let dt = min(sd_cone(p, a, b, 1.6 * s, 1.4 * s), sd_circle(p, b + rot(vec2<f32>(0.0, 3.0 * s), sw * f), 4.2 * s));
+        // Pixel style: a cord exactly a block thick and a tuft of whole blocks, in their own
+        // colour.
+        let cr = select(vec2<f32>(1.6 * s, 1.4 * s), vec2<f32>(0.45 * px_block()), pix);
+        let tr = select(4.2 * s, max(4.2 * s, 1.1 * px_block()), pix);
+        let dt = min(sd_cone(p, a, b, cr.x, cr.y), sd_circle(p, b + rot(vec2<f32>(0.0, 3.0 * s), sw * f), tr));
         if dt < 2.0 {
-            col = over(col, mix(rig.tip_col.rgb, dark, smoothstep(-ol * 0.7, -0.2, dt)), cov(dt));
+            col = over(col, mix(rig.tip_col.rgb, dark, smoothstep(-ol * 0.7, -0.2, dt) * select(1.0, 0.0, pix)), cov(dt));
         }
     }
 
@@ -244,7 +250,15 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
         let base = sk + vec2<f32>(f * yaw * sr * 0.42, -sr * 0.28);
         let ec = base + vec2<f32>(side * sr * 0.42 * (1.0 - abs(yaw)), 0.0);
         let dey = sd_ellipse(p, ec, vec2<f32>(er, er * 0.8));
-        if dey < 6.0 * s {
+        if pix {
+            // Pixel style: whole blocks, a dark heavy lid over the top row, the pupil below it
+            // toward the nose; shut, a dark line.
+            if vis > 0.5 {
+                let look = vec2<f32>(rig.eye.w + f * 0.5 * abs(yaw), 1.0);
+                let e = px_eye(p, ec, er, look, vec3<f32>(0.92, 0.88, 0.8), vec3<f32>(0.12, 0.07, 0.04), max(lid, 0.35), dark);
+                col = select(col, e, e.a > 0.0);
+            }
+        } else if dey < 6.0 * s {
             var o = col;
             o = over(o, dark, cov(dey - 1.0) * vis);
             o = over(o, vec3<f32>(0.92, 0.88, 0.8), cov(dey) * vis);
@@ -278,12 +292,12 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
     if ne.z > 0.01 {
         let dn = camel_note(p, ne.xy, s);
         col = over(col, rig.tip_col.rgb, cov(dn) * ne.z);
-        col = over(col, dark, cov(abs(dn) - 0.6) * ne.z * 0.6);
+        col = over(col, dark, cov(abs(dn) - 0.6) * ne.z * 0.6 * select(1.0, 0.0, pix));
     }
     if rig.trunk[8].z > 0.01 {
         let dn = camel_note(p, rig.trunk[7].zw, s);
         col = over(col, rig.tip_col.rgb, cov(dn) * rig.trunk[8].z);
-        col = over(col, dark, cov(abs(dn) - 0.6) * rig.trunk[8].z * 0.6);
+        col = over(col, dark, cov(abs(dn) - 0.6) * rig.trunk[8].z * 0.6 * select(1.0, 0.0, pix));
     }
     return col;
 }

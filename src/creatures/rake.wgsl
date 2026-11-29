@@ -94,6 +94,56 @@ fn rb_face(q: vec2<f32>, mode: i32, param: f32, s: f32) -> f32 {
     return d;
 }
 
+// Pixel style: the same faces as deliberate block glyphs. k = block offset from the screen
+// centre (x mirrored to the facing, y down), u = blocks per unit of s.
+fn rb_face_px(k: vec2<f32>, mode: i32, param: f32, u: f32) -> bool {
+    let ex = max(round(9.0 * u), 2.0);
+    let ey = round(-3.0 * u);
+    let my = max(round(8.0 * u), ey + 3.0);
+    let ax = abs(k.x);
+    let dot_eyes = ax == ex && k.y == ey;
+    let dash_eyes = abs(ax - ex) <= 1.0 && k.y == ey;
+    let shut = param > 0.6;
+    switch mode {
+        case 1: {
+            // Determined: dots under brows slanting down to the middle, a wide firm mouth.
+            let brow = (k.y == ey - 1.0 && ax == ex - 1.0) || (k.y == ey - 2.0 && abs(ax - ex - 0.5) == 0.5);
+            return select(dot_eyes, dash_eyes, shut) || brow || (k.y == my && ax <= 2.0);
+        }
+        case 2: {
+            // Scanning: a bright line sweeping down and up.
+            let y = round(mix(-12.0, 12.0, 1.0 - abs(1.0 - 2.0 * fract(param * 1.5))) * u);
+            return k.y == y;
+        }
+        case 3: {
+            let d = max(round(8.0 * u), 2.0);
+            let i = k.x / d + 1.0;
+            return k.y == round(2.0 * u) && fract(k.x / d) == 0.0 && abs(k.x) <= d && param > i;
+        }
+        case 4: {
+            // Annoyed: flat lids, a frown.
+            return dash_eyes || (k.y == my && ax <= 1.0) || (k.y == my + 1.0 && ax == 2.0);
+        }
+        case 5: {
+            // Happy: ^^ and a smile.
+            let caret = (ax == ex && k.y == ey - 1.0) || (abs(ax - ex) == 1.0 && k.y == ey);
+            return caret || (k.y == my && ax <= 1.0) || (k.y == my - 1.0 && ax == 2.0);
+        }
+        case 6: {
+            // Deadpan -_- .
+            return dash_eyes || (k.y == my && ax <= 1.0);
+        }
+        case 7: {
+            // "?"
+            return (k.y == -2.0 && ax <= 1.0) || (k.y == -1.0 && k.x == 1.0) || (k.y == 0.0 && k.x == 0.0)
+                || (k.y == 2.0 && k.x == 0.0);
+        }
+        default: {
+            return select(dot_eyes, dash_eyes, shut) || (k.y == my && ax <= 1.0);
+        }
+    }
+}
+
 fn fs_rake(p: vec2<f32>) -> vec4<f32> {
     let s = rig.trunk[0].z / 36.0;
     let f = select(-1.0, 1.0, rig.trunk[0].w >= 0.0);
@@ -102,7 +152,11 @@ fn fs_rake(p: vec2<f32>) -> vec4<f32> {
     let glow = rig.ear_col.rgb;
     let wood = rig.tip_col.rgb;
     let metal = vec3<f32>(0.55, 0.57, 0.6);
-    let ol = 2.0;
+    // Pixel style: no drawn rims (the pixel pass outlines the silhouette); `rim` scales the
+    // small parts' own dark edges away too.
+    let pix = pixel_style();
+    let ol = select(2.0, 0.4, pix);
+    let rim = select(1.0, 0.0, pix);
     var col = vec4<f32>(0.0);
 
     let base = rig.trunk[0];
@@ -153,22 +207,28 @@ fn fs_rake(p: vec2<f32>) -> vec4<f32> {
         var c = paint * (1.08 - 0.22 * clamp((q.y / (42.0 * s)) * 0.5 + 0.5, 0.0, 1.0));
         // Side light.
         c *= 1.0 + 0.08 * (q.x * f / (29.0 * s));
-        // Panel seam and a small vent.
-        c = mix(c, c * 0.72, 1.0 - smoothstep(0.5 * s, 1.3 * s, abs(q.y - 6.0 * s)));
+        // Panel seam and a small vent (pixel style: a one-block seam, two block-high slats).
+        let sy = abs(q.y - 6.0 * s);
+        c = mix(c, c * 0.72, select(1.0 - smoothstep(0.5 * s, 1.3 * s, sy), step(sy, 0.5 * px_block()), pix));
+        let vh = select(1.0 * s, max(1.0 * s, 0.5 * px_block()), pix);
         for (var k = 0; k < 3; k++) {
-            let dv = rb_box(q, vec2<f32>(-f * 10.0 * s, (16.0 + f32(k) * 5.0) * s), vec2<f32>(9.0 * s, 1.0 * s), 1.0 * s, 0.0);
+            if pix && k == 1 {
+                continue;
+            }
+            let dv = rb_box(q, vec2<f32>(-f * 10.0 * s, (16.0 + f32(k) * 5.0) * s), vec2<f32>(9.0 * s, vh), 1.0 * s, 0.0);
             c = mix(c, c * 0.6, cov(dv));
         }
-        // Rivets along the top.
+        // Rivets along the top (not in pixel style: too small for a block).
         let rx = fract(q.x / (9.0 * s) + 0.5) - 0.5;
         let dr = length(vec2<f32>(rx * 9.0 * s, q.y + 34.0 * s)) - 1.5 * s;
-        c = mix(c, c * 1.25 + vec3<f32>(0.05), cov(dr) * step(abs(q.x), 22.0 * s));
-        c = mix(c, c * 0.65, cov(dr + 0.8 * s) * step(abs(q.x), 22.0 * s) * step(0.0, q.y + 34.0 * s));
+        let rv = step(abs(q.x), 22.0 * s) * rim;
+        c = mix(c, c * 1.25 + vec3<f32>(0.05), cov(dr) * rv);
+        c = mix(c, c * 0.65, cov(dr + 0.8 * s) * rv * step(0.0, q.y + 34.0 * s));
         // A scuff: a few pale scratches low on the front.
         for (var k = 0; k < 3; k++) {
             let a = vec2<f32>(f * (8.0 + f32(k) * 3.0) * s, (22.0 + f32(k) * 2.5) * s);
             let dsc = rb_seg(q, a, a + vec2<f32>(f * 7.0 * s, -2.0 * s), 0.5 * s);
-            c = mix(c, min(c * 1.35 + vec3<f32>(0.06), vec3<f32>(1.0)), cov(dsc) * 0.8);
+            c = mix(c, min(c * 1.35 + vec3<f32>(0.06), vec3<f32>(1.0)), cov(dsc) * 0.8 * rim);
         }
         c *= 1.0 - 0.12 * smoothstep(-6.0 * s, 0.0, dbd);
         c = mix(c, ink, smoothstep(-ol, -0.3, dbd));
@@ -186,7 +246,7 @@ fn fs_rake(p: vec2<f32>) -> vec4<f32> {
     // Antenna: a thin rod with a blinking ball.
     let dan = min(rb_seg(p, abase.xy, abase.zw, 1.3 * s), rb_seg(p, abase.zw, atip.xy, 1.3 * s));
     if dan < 2.0 {
-        col = over(col, mix(metal * 0.9, ink, smoothstep(-0.9, -0.2, dan)), cov(dan));
+        col = over(col, mix(metal * 0.9, ink, smoothstep(-0.9, -0.2, dan) * rim), cov(dan));
     }
     let dball = sd_circle(p, atip.xy, 3.4 * s);
     col = over(col, glow * 1.6, cov(dball - 3.0 * s) * 0.3 * atip.z);
@@ -205,11 +265,21 @@ fn fs_rake(p: vec2<f32>) -> vec4<f32> {
         // Screen.
         let dsc = rb_box(q, vec2<f32>(f * 2.0 * s, 0.0), vec2<f32>(22.0, 15.0) * s, 5.0 * s, 0.0);
         var cs = vec3<f32>(0.05, 0.07, 0.08) + glow * 0.06;
-        // Scanlines.
-        cs *= 0.9 + 0.1 * step(0.5, fract(q.y / (2.0 * s)));
-        cs = mix(cs, ink, smoothstep(-1.2, -0.2, dsc));
+        // Scanlines (not in pixel style).
+        cs *= 0.9 + 0.1 * select(step(0.5, fract(q.y / (2.0 * s))), 1.0, pix);
+        cs = mix(cs, ink, smoothstep(-1.2, -0.2, dsc) * rim);
         col = over(col, cs, cov(dsc));
-        if dsc < 0.0 {
+        if pix {
+            // Pixel style: the face as block glyphs, upright on the grid round the screen's
+            // centre block, no glow.
+            let b = px_block();
+            let sc = hd.xy + rot(vec2<f32>(f * 2.0 * s, 0.0), tilt);
+            var k = floor(p / b) - floor(sc / b);
+            k.x *= f;
+            if dsc < 0.0 && rb_face_px(k, i32(hd.z + 0.5), hd.w, s / b) {
+                col = vec4<f32>(min(glow * 1.25, vec3<f32>(1.0)), 1.0);
+            }
+        } else if dsc < 0.0 {
             let fq = vec2<f32>((q.x - f * 2.0 * s) * f, q.y);
             let df = rb_face(fq, i32(hd.z + 0.5), hd.w, s);
             col = over(col, glow * 0.8, cov(df - 2.5 * s) * 0.25);
@@ -217,10 +287,12 @@ fn fs_rake(p: vec2<f32>) -> vec4<f32> {
         }
     }
 
-    // The rake: a long wooden handle and a head of tines on the sand.
-    let dh = sd_cone(p, top.xy, rh.xy, top.z, top.z * 0.9);
+    // The rake: a long wooden handle and a head of tines on the sand (pixel style: a handle
+    // exactly one block thick, plain wood).
+    let hr = select(top.z, 0.45 * px_block(), pix);
+    let dh = sd_cone(p, top.xy, rh.xy, hr, hr * 0.9);
     if dh < 2.0 {
-        col = over(col, mix(wood, ink, smoothstep(-1.2, -0.2, dh)), cov(dh));
+        col = over(col, mix(wood, ink, smoothstep(-1.2, -0.2, dh) * rim), cov(dh));
     }
     let hw = rh.z;
     var dr = sd_cone(p, rh.xy + vec2<f32>(-hw, -rh.w * 0.6), rh.xy + vec2<f32>(hw, -rh.w * 0.6), 3.4 * s, 3.4 * s);
@@ -230,7 +302,7 @@ fn fs_rake(p: vec2<f32>) -> vec4<f32> {
         dr = min(dr, sd_cone(p, a, a + vec2<f32>(0.0, rh.w), 1.6 * s, 1.0 * s));
     }
     if dr < 2.0 {
-        col = over(col, mix(wood * 0.9, ink, smoothstep(-1.2, -0.2, dr)), cov(dr));
+        col = over(col, mix(wood * 0.9, ink, smoothstep(-1.2, -0.2, dr) * rim), cov(dr));
     }
 
     // The arm: shoulder joint, upper arm, elbow, forearm and a two-finger claw on the handle.
@@ -252,8 +324,8 @@ fn fs_rake(p: vec2<f32>) -> vec4<f32> {
         // Hum: a little note drifting up and fading.
         let c = hd.xy + vec2<f32>(f * 30.0 * s, (-26.0 - 22.0 * ph) * s);
         let a = sin(ph * 3.14159);
-        let dn = rb_note(p, c, s);
-        col = over(col, ink, cov(dn - 1.2 * s) * a * 0.8);
+        let dn = rb_note(p, c, s) - select(0.0, max(0.55 * px_block() - 0.9 * s, 0.0), pix);
+        col = over(col, ink, cov(dn - 1.2 * s) * a * 0.8 * rim);
         col = over(col, glow, cov(dn) * a);
     } else if em == 2 {
         // A sad beep falling in two steps, dimming.
@@ -261,8 +333,8 @@ fn fs_rake(p: vec2<f32>) -> vec4<f32> {
             let t = clamp(ph * 2.0 - f32(k) * 0.6, 0.0, 1.0);
             let a = sin(t * 3.14159) * (1.0 - 0.4 * f32(k));
             let c = hd.xy + vec2<f32>(f * (24.0 + 12.0 * f32(k)) * s, (-40.0 + 14.0 * f32(k) + 10.0 * t) * s);
-            let dn = rb_note(p, c, s * 0.9);
-            col = over(col, ink, cov(dn - 1.2 * s) * a * 0.8);
+            let dn = rb_note(p, c, s * 0.9) - select(0.0, max(0.55 * px_block() - 0.8 * s, 0.0), pix);
+            col = over(col, ink, cov(dn - 1.2 * s) * a * 0.8 * rim);
             col = over(col, glow * 0.6, cov(dn) * a);
         }
     } else if em == 3 {

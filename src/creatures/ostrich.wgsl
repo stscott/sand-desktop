@@ -41,6 +41,8 @@ fn fs_ostrich(p: vec2<f32>) -> vec4<f32> {
     let skin = rig.ear_col.rgb;
     let white = rig.tip_col.rgb;
     let ol = rig.misc.w;
+    // Pixel style: fine wrinkles, feather tufts and wing lines are left out (they speckle).
+    let pix = pixel_style();
     var col = vec4<f32>(0.0);
     let blur = rig.trunk[4].w;
 
@@ -104,7 +106,7 @@ fn fs_ostrich(p: vec2<f32>) -> vec4<f32> {
     if dnh < 2.0 && !buried {
         var c = skin;
         // A darker stripe down the back of the neck, fine wrinkles.
-        c *= 0.95 + 0.05 * sin(p.y / (3.0 * s));
+        c *= 0.95 + 0.05 * select(sin(p.y / (3.0 * s)), 1.0, pix);
         c *= 1.0 - 0.12 * smoothstep(-12.0 * s, 0.0, dnh);
         c = mix(c, dark * 0.9 + skin * 0.2, smoothstep(-ol, -0.3, dnh));
         col = over(col, c, cov(dnh));
@@ -122,7 +124,7 @@ fn fs_ostrich(p: vec2<f32>) -> vec4<f32> {
         // Feather tufts: short arcs.
         let fq = (p - rig.body.xy) / (14.0 * s);
         let tuft = abs(fract(fq.x + 0.5 * floor(fq.y)) - 0.5) + abs(fract(fq.y) - 0.5);
-        c *= 0.88 + 0.24 * smoothstep(0.2, 0.7, tuft);
+        c *= 0.88 + 0.24 * select(smoothstep(0.2, 0.7, tuft), 0.6, pix);
         c = mix(c, dark, smoothstep(-ol, -0.3, db));
         col = over(col, c, cov(db));
     }
@@ -137,7 +139,7 @@ fn fs_ostrich(p: vec2<f32>) -> vec4<f32> {
         var c = mix(black * 1.9 + vec3<f32>(0.03), white, back);
         c *= 1.0 - 0.15 * clamp(wq.y / rig.ear.w, 0.0, 1.0);
         let lines = abs(fract((wq.x * f + wq.y * 0.6) / (11.0 * s)) - 0.5);
-        c *= 1.0 - 0.2 * (1.0 - smoothstep(0.05, 0.2, lines));
+        c *= 1.0 - 0.2 * (1.0 - smoothstep(0.05, 0.2, lines)) * select(1.0, 0.0, pix);
         c = mix(c, mix(dark, white * 0.55, back), smoothstep(-ol, -0.3, dwing));
         col = over(col, c, cov(dwing));
     }
@@ -201,7 +203,12 @@ fn fs_ostrich(p: vec2<f32>) -> vec4<f32> {
         let blink = rig.misc.z;
         let ry = max(er * (1.0 - 0.95 * blink), 0.6);
         let dey = sd_ellipse(p, e.xy, vec2<f32>(er * 0.92, ry));
-        if dey < 2.0 {
+        if pix {
+            // Pixel style: a block-grid eye, the pupil following its gaze.
+            let look = rig.tusk.xy / max(0.25 * er, 1e-3);
+            let ep = px_eye(p, e.xy, er, look, vec3<f32>(0.98, 0.97, 0.95), vec3<f32>(0.03), blink, skin * 0.8);
+            col = select(col, ep, ep.a > 0.0);
+        } else if dey < 2.0 {
             col = over(col, vec3<f32>(0.98, 0.97, 0.95), cov(dey));
             let pr = er * (0.55 - 0.3 * rig.head.w);
             let pc = e.xy + rig.tusk.xy * (1.0 + rig.head.w * 0.5);

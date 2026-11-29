@@ -382,9 +382,66 @@ fn posterize(c: vec3<f32>) -> vec3<f32> {
     return clamp(c * q / l, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// For creature shaders: whether visitors draw in pixel style, and its block size in pixels.
+// Creatures use them to simplify for the coarse grid: features sized and snapped to whole
+// blocks, fine textures replaced by flat tone, no drawn rims of their own.
+fn pixel_style() -> bool {
+    return u.style.x > 0.5;
+}
+
+fn px_block() -> f32 {
+    return max(u.style.y, 1.0);
+}
+
+// The centre of the pixel-style block holding `p`.
+fn px_snap(p: vec2<f32>) -> vec2<f32> {
+    let b = px_block();
+    return (floor(p / b) + 0.5) * b;
+}
+
+// A pixel-style cartoon eye on the block grid, centred near `c` (px) with radius `r` (px): a
+// square of whole blocks (at least 2x2, corners cut from 4x4 up) in `white`, a pupil half as
+// wide (at least 1 block) toward `look` with a 1-block glint once it is 2 blocks, and `lid`
+// 0..1 covering it from the top in `lid_col` (shut: a lid-coloured line along the bottom).
+// A dark `white` with a light `pupil` is a beady eye: the pupil is a single glint block.
+// Alpha 0 outside.
+fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>, pupil: vec3<f32>, lid: f32, lid_col: vec3<f32>) -> vec4<f32> {
+    let b = px_block();
+    let n = max(2.0, round(2.0 * r / b));
+    let k = floor(p / b) - round(c / b - 0.5 * n);
+    if any(k < vec2<f32>(0.0)) || any(k >= vec2<f32>(n)) {
+        return vec4<f32>(0.0);
+    }
+    let e = min(k, vec2<f32>(n - 1.0) - k);
+    if n >= 4.0 && all(e == vec2<f32>(0.0)) {
+        return vec4<f32>(0.0);
+    }
+    if lid > 0.85 {
+        return select(vec4<f32>(0.0), vec4<f32>(lid_col, 1.0), k.y == n - 1.0);
+    }
+    if k.y < floor(lid * n + 0.5) {
+        return vec4<f32>(lid_col, 1.0);
+    }
+    let m = select(max(1.0, floor(0.5 * n)), 1.0, luma(pupil) > luma(white));
+    let mid = floor(0.5 * (n - m));
+    // From 4x4 up the pupil stays one block in from the edge (the corners are cut).
+    let inset = select(0.0, 1.0, n >= 4.0 && m < n - 2.0);
+    let lo = vec2<f32>(
+        select(select(mid, n - m - inset, look.x > 0.35), inset, look.x < -0.35),
+        select(select(mid, n - m - inset, look.y > 0.35), inset, look.y < -0.35),
+    );
+    let pk = k - lo;
+    if all(pk >= vec2<f32>(0.0)) && all(pk < vec2<f32>(m)) {
+        let glint = m >= 2.0 && all(pk == vec2<f32>(0.0));
+        return vec4<f32>(select(pupil, white, glint), 1.0);
+    }
+    return vec4<f32>(white, 1.0);
+}
+
 // Pixel style: the creature sampled once per block (u.style.y px, aligned to the sand grid so
 // its pixels line up with grains). Coverage is the block centre's, thresholded; covered blocks
-// next to an uncovered one are the one-block outline in the creature's dark colour. Four
+// next to an uncovered one are the one-block outline in the creature's dark colour, except a
+// one-block-thin part (a handle, an antenna, a tassel), which keeps its own colour. Four
 // sub-samples per block keep small features: inside, a sub-sample that contrasts strongly with
 // the centre (a pupil, a tooth) wins; outside, one covered away from the body (a whisker, a
 // thin leg) fills the block with its colour.
@@ -427,6 +484,15 @@ fn pixel_creature(p: vec2<f32>) -> vec4<f32> {
         return select(vec4<f32>(0.0), vec4<f32>(posterize(best), 1.0), thin);
     }
     if !(nl && nr && nu && nd) {
+        // Thin: no fully covered 2x2 square holds this block (a one-block line, straight or
+        // stepping diagonally), so it keeps its colour instead of turning into outline.
+        let thick = (nl && nu && creature_at(c + vec2<f32>(-b, -b)).a >= 0.5)
+            || (nr && nu && creature_at(c + vec2<f32>(b, -b)).a >= 0.5)
+            || (nl && nd && creature_at(c + vec2<f32>(-b, b)).a >= 0.5)
+            || (nr && nd && creature_at(c + vec2<f32>(b, b)).a >= 0.5);
+        if !thick {
+            return vec4<f32>(posterize(unpremul(s)), 1.0);
+        }
         // The dark colour, at most as bright as a deep shadow so every outline reads.
         let d = select(unpremul(s) * 0.3, rig.dark_col.rgb, luma(rig.dark_col.rgb) < 0.4);
         return vec4<f32>(d * min(1.0, 0.1 / max(luma(d), 1e-3)), 1.0);

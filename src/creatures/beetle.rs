@@ -26,9 +26,11 @@ pub const SPEC: Spec = Spec {
 };
 
 /// Config: `beetle_scale` (1 = about 85 px long at 4K), `beetle_ball_px` (largest ball
-/// radius in px at scale 1), `beetle_speed` (push speed on the flat, px/s at scale 1).
+/// radius in px at scale 1), `beetle_speed` (push speed on the flat, px/s at scale 1). In pixel
+/// style it comes a third bigger so its eye and antennae get whole blocks.
 fn spawn(env: &Env, cfg: &Config, rng: &mut Rng) -> Box<dyn Creature> {
-    let scale = cfg.num("beetle_scale", 1.0).clamp(0.4, 3.0);
+    let pixel = if cfg.visitor_style == crate::config::VisitorStyle::Pixel { 1.35 } else { 1.0 };
+    let scale = cfg.num("beetle_scale", 1.0).clamp(0.4, 3.0) * pixel;
     let ball = cfg.num("beetle_ball_px", 125.0).clamp(30.0, 400.0);
     let speed = cfg.num("beetle_speed", 170.0).clamp(30.0, 500.0);
     Box::new(Beetle::new(env, scale, ball, speed, rng))

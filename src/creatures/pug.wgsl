@@ -59,16 +59,20 @@ fn fs_pug(p: vec2<f32>) -> vec4<f32> {
         // Sheen along the back.
         let hl = sd_ellipse(pb, rig.body.xy + vec2<f32>(-0.1 * rig.body.z * f, -0.6 * rig.body.w), vec2<f32>(0.55 * rig.body.z, 0.18 * rig.body.w));
         c = mix(c, c * 1.15, (1.0 - smoothstep(-12.0 * s, 10.0 * s, hl)) * 0.6);
-        // Forehead wrinkles: two arcs over the eye, and one over the nose bridge.
+        // Forehead wrinkles: two arcs over the eye, and one over the nose bridge (pixel style:
+        // hard arcs one block wide).
+        let pix = pixel_style();
         let ac = eu + vec2<f32>(-2.0 * s * f, 28.0 * s);
         let in_brow = step(hq.y, eu.y - 14.0 * s) * step(abs(hq.x - eu.x - 2.0 * s * f), 24.0 * s);
         for (var i = 0; i < 2; i++) {
             let wr = (40.0 + 8.0 * f32(i)) * s;
-            c *= 1.0 - 0.45 * in_brow * (1.0 - smoothstep(0.4 * s, 1.6 * s, abs(length(hq - ac) - wr)));
+            let a = abs(length(hq - ac) - wr);
+            c *= 1.0 - 0.45 * in_brow * select(1.0 - smoothstep(0.4 * s, 1.6 * s, a), step(a, 0.5 * px_block()), pix);
         }
         let bc = mu + vec2<f32>(-4.0 * s * f, 6.0 * s);
         let in_bridge = step(hq.y, mu.y - 0.55 * mz.z);
-        c *= 1.0 - 0.4 * in_bridge * (1.0 - smoothstep(0.4 * s, 1.6 * s, abs(length(hq - bc) - (mz.z + 6.0 * s))));
+        let ab = abs(length(hq - bc) - (mz.z + 6.0 * s));
+        c *= 1.0 - 0.4 * in_bridge * select(1.0 - smoothstep(0.4 * s, 1.6 * s, ab), step(ab, 0.5 * px_block()), pix);
         // Black mask: muzzle, and a patch around the eye.
         let dm = sd_circle(hq, mu + vec2<f32>(3.0 * s * f, 2.0 * s), mz.z * 1.02);
         c = mix(c, dark, 1.0 - smoothstep(-3.0 * s, 2.0 * s, dm));
