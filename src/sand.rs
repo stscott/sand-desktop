@@ -4,17 +4,16 @@
 //! appends the shared helpers plus only its own drawing (`src/sand/<style>.wgsl`) and draws
 //! the sand with `fs_sand`. Nothing here depends on time, so settled sand stays still.
 
-use crate::config::{Config, Palette, SandStyle};
+use crate::config::{Config, SandStyle};
 
 const COMMON: &str = include_str!("sand/common.wgsl");
 
 /// The WGSL appended to the render shader for the configured sand style ("" for normal).
-pub fn shader_addendum(cfg: &Config, pal: &Palette) -> String {
+pub fn shader_addendum(cfg: &Config) -> String {
     let Some(&(_, body)) = STYLES.iter().find(|s| s.0 == cfg.sand_style) else {
         return String::new();
     };
     let mut s = format!("\n// Sand style: {}\nconst SAND_BLOCK: f32 = {}.0;\n", cfg.sand_style.name(), cfg.sand_pixel);
-    let _ = pal;
     s.push_str(COMMON);
     s.push_str(body);
     s
@@ -23,6 +22,8 @@ pub fn shader_addendum(cfg: &Config, pal: &Palette) -> String {
 /// Each non-normal style's drawing.
 const STYLES: &[(SandStyle, &str)] = &[
     (SandStyle::Pixel, include_str!("sand/pixel.wgsl")),
+
+    (SandStyle::Term, include_str!("sand/term.wgsl")),
 ];
 
 /// The sand fragment entry point for an addendum from `shader_addendum`.

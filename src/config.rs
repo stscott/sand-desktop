@@ -330,16 +330,18 @@ pub enum SandStyle {
     #[default]
     Normal,
     Pixel,
+    Term,
 }
 
 impl SandStyle {
     /// Every style, in `ctl sand toggle` order.
-    pub const ALL: [SandStyle; 2] = [SandStyle::Normal, SandStyle::Pixel];
+    pub const ALL: [SandStyle; 3] = [SandStyle::Normal, SandStyle::Pixel, SandStyle::Term];
 
     pub fn name(self) -> &'static str {
         match self {
             SandStyle::Normal => "normal",
             SandStyle::Pixel => "pixel",
+            SandStyle::Term => "term",
         }
     }
 

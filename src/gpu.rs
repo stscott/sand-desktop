@@ -634,7 +634,7 @@ impl Sim {
         gpu.queue.write_buffer(&self.render_params, 0, bytemuck::bytes_of(&p));
         gpu.queue.write_buffer(&self.pane_params, 0, bytemuck::bytes_of(&p));
         gpu.visitor_style.set(cfg.visitor_style);
-        let sand = crate::sand::shader_addendum(cfg, pal);
+        let sand = crate::sand::shader_addendum(cfg);
         if *gpu.sand_src.borrow() != sand {
             *gpu.sand_src.borrow_mut() = sand;
         }
