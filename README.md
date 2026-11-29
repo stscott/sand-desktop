@@ -9,6 +9,10 @@ then a visitor wanders in: an elephant that vacuums up heaps, a pug, a cat, an o
 dung beetle, an ant colony and its anteater, a camel, a sandworm, and a robot groundskeeper
 that rakes the dunes flat.
 
+![Sand poured onto two windows slides off their sides and settles into dunes below](docs/over-windows.jpg)
+
+![Close-up: sand sliding across a live btop window and pouring off its side edges](docs/glass.jpg)
+
 ![A window crumbling into sand](docs/dissolve.jpg)
 
 ![Visitors: the sandworm and a pug](docs/visitors.jpg)
@@ -17,15 +21,32 @@ It is a standalone Wayland client (Rust, wgpu on Vulkan, smithay-client-toolkit)
 misbehaves only this process dies. It never runs inside omarchy-shell; the optional Omarchy
 bar widget is just an on/off switch for it.
 
+## Why it exists
+
+The question behind this project was whether you can add a long-lived change to the
+environment of a desktop: something that stays on all the time and becomes part of the place
+rather than an app you open. For that it has to:
+
+- **persist**: the dunes and the ant colony are saved and restored across restarts and
+  logins, so the desert you come back to is the one you left;
+- **cost nothing at rest**: once the sand settles it stops computing and stops drawing, and
+  it is guaranteed to settle;
+- **react to the desktop**: sand slides off windows as you move them, closed windows crumble
+  into sand in their own colours, and the colours follow the theme;
+- **get out of the way**: it never takes clicks unless asked, and it goes quiet in
+  fullscreen, while a game or GPU-heavy job runs, and while the screen is locked or off.
+
+Once that worked, there was room for things that live there: ants that dig a colony in sand
+left alone, and visitors that wander in now and then.
+
 ## Status: an experiment, lightly tested
 
-This project was an experiment to see how quickly something like this could be built with
-AI. It was written in about a day, almost entirely by an AI coding agent working from
-prompts and feedback. It has been run on exactly one machine: Omarchy (Arch, Hyprland) with
-an NVIDIA RTX 4090 at 4K, 120 Hz, a single monitor. It has not been tried on AMD or Intel
-GPUs, multiple monitors, fractional scaling, or any other distro or compositor. Expect rough
-edges. It draws over your windows (with no input unless you turn draw mode on), and
-`sand-desktop off` turns it off.
+It was also a test of how quickly this could be built with AI: it was written in about a day,
+almost entirely by an AI coding agent working from prompts and feedback. It has been run on
+exactly one machine: Omarchy (Arch, Hyprland) with an NVIDIA RTX 4090 at 4K, 120 Hz, a
+single monitor. It has not been tried on AMD or Intel GPUs, multiple monitors, fractional
+scaling, or any other distro or compositor. Expect rough edges. It draws over your windows
+(with no input unless you turn draw mode on), and `sand-desktop off` turns it off.
 
 Issues and pull requests are welcome; there is no roadmap or promise of maintenance.
 
