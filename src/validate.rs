@@ -213,7 +213,9 @@ impl Vision {
             "prompt": format!("{question} Start your answer with yes or no, then give one short sentence of reason."),
             "images": [base64(&small.png_bytes())],
             "stream": false,
-            "options": { "temperature": 0 },
+            "think": false,
+            // The answer is one sentence; a cap stops a runaway reply hitting the curl timeout.
+            "options": { "temperature": 0, "num_predict": 160 },
         });
         let mut child = Command::new("curl")
             .args(["-s", "--max-time", "180", "-X", "POST", &format!("{}/api/generate", self.url), "-d", "@-"])
