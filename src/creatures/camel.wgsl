@@ -61,7 +61,8 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
     let td = normalize(tt - t2 + vec2<f32>(0.0, 1e-3));
     let tuft = tt + td * 6.0 * s;
     let tq = vec2<f32>(dot(p - tuft, vec2<f32>(td.y, -td.x)), dot(p - tuft, td));
-    let dtu = sd_ellipse(tq, vec2<f32>(0.0), vec2<f32>(7.0 * s, 13.0 * s)) + 1.5 * s * sin(atan2(tq.y, tq.x) * 9.0);
+    let dte = sd_ellipse(tq, vec2<f32>(0.0), vec2<f32>(7.0 * s, 13.0 * s));
+    let dtu = dte + 1.5 * s * sin(atan2(tq.y, tq.x) * 9.0) * ripple_w(dte, 5.0 * s);
     if min(dtl, dtu) < 2.0 {
         col = over(col, mix(coat * 0.85, dark, smoothstep(-ol, -0.3, dtl)), cov(dtl));
         col = over(col, mix(dark * 1.6, dark, smoothstep(-ol, -0.3, dtu)), cov(dtu));

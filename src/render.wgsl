@@ -340,11 +340,32 @@ fn sd_leg(p: vec2<f32>, i: u32, r_hip: f32, r_foot: f32) -> f32 {
     return smin(sd_cone(p, rig.legs[i].xy, k, r_hip, rk), sd_cone(p, k, rig.legs[i].zw, rk, r_foot), 0.3 * rk);
 }
 
+// Clay style only: `cov` remembers its last (distance, coverage) pair so `over` can tell
+// which part's signed distance a layer was drawn with, and `over` keeps the topmost covering
+// layer in `clay_top` (x distance in px, or 1e9 if none; y coverage of what lies under it;
+// z 1 for a wet part (an eye); w distance of the covering layer just under it, or 1e9).
+// Other styles compile these out.
+var<private> clay_cov: vec2<f32>;
+var<private> clay_top: vec4<f32>;
+
 fn cov(d: f32) -> f32 {
-    return clamp(0.5 - d, 0.0, 1.0);
+    let a = clamp(0.5 - d, 0.0, 1.0);
+    if STYLE == STYLE_CLAY {
+        clay_cov = vec2<f32>(d, a);
+    }
+    return a;
+}
+
+// Clay style: a covering layer of signed distance `d` over `under` coverage, if `on`.
+fn clay_layer(on: bool, d: f32, under: f32, wet: f32) {
+    clay_top = select(clay_top, vec4<f32>(d, under, wet, select(1e9, clay_top.x, under >= 0.5)), on);
 }
 
 fn over(dst: vec4<f32>, c: vec3<f32>, a: f32) -> vec4<f32> {
+    if STYLE == STYLE_CLAY {
+        // A layer drawn without `cov` (a painted mark) keeps the part under it.
+        clay_layer(a >= 0.5 && a == clay_cov.y, clay_cov.x, dst.a, 0.0);
+    }
     return vec4<f32>(c * a + dst.rgb * (1.0 - a), a + dst.a * (1.0 - a));
 }
 
@@ -483,6 +504,16 @@ fn styled_eyes() -> bool {
 // For creature shaders: whether visitors are drawn as claymation (eyes as `px_eye` clay balls).
 fn clay_style() -> bool {
     return STYLE == STYLE_CLAY;
+}
+
+// For creature shaders: the weight of a decorative ripple added to a part's distance `d`
+// (scalloped feathers, fur spikes, a tuft), 1. In clay it fades out over `w` px inside the
+// edge, so the ripple only shapes the outline and the lump inside stays smooth.
+fn ripple_w(d: f32, w: f32) -> f32 {
+    if STYLE == STYLE_CLAY {
+        return smoothstep(-w, 0.0, d);
+    }
+    return 1.0;
 }
 
 // A pixel-style cartoon eye on the block grid, centred near `c` (px) with radius `r` (px): a
@@ -1145,11 +1176,16 @@ fn woodcut_creature(p: vec2<f32>) -> vec4<f32> {
 }
 
 // ---- clay style -------------------------------------------------------------------------
-// Claymation: the smooth drawing sampled on two rings around a slightly wobbled point (a lumpy
-// silhouette fixed to the creature), with fake normals from the coverage and brightness
-// gradient lit by one strong studio light: a broad soft highlight, darker rounded edges with a
-// little subsurface warmth, thumbprint dents and a small soft speculars on muted, plasticine
-// colours. Eyes are glossy clay balls (`clay_eye`, through `px_eye`).
+// Claymation: each part is a rounded lump of plasticine. Creatures draw their parts with
+// `over(.., cov(d))`, so clay knows the signed distance of the topmost part at a point
+// (`clay_top`) and inflates every part on its own: height rises from the part's edge to a
+// rounded top with a circular profile whose radius, the part's half-thickness, is found by
+// stepping inward to its far side (a limb becomes a rolled string or cylinder, a head a ball).
+// Those normals are lit by a warm key light from the upper left with wrap-around diffuse, a
+// cool fill and rim, a broad sheen and a wet glint on eyes and noses; parts in front cast a
+// short soft shadow on the parts behind, creases where parts are pressed on are occluded,
+// fingerprints and tool marks dent the surface, and feet leave a soft contact shadow. Eyes
+// are clay balls (`clay_eye`, through `px_eye`).
 
 fn clay_hash2(i: vec2<f32>) -> f32 {
     let v = vec2<u32>(vec2<i32>(i) + vec2<i32>(4096));
@@ -1166,9 +1202,10 @@ fn clay_noise(x: vec2<f32>) -> f32 {
     return mix(a, b, w.y);
 }
 
-// A glossy clay-ball eye of radius `r` at `c` (see `px_eye` for the arguments): a shaded ball
-// in `white` with a dot pupil toward `look` (a beady eye: no pupil), a soft specular, and the
-// lid covering it from the top (shut: a lid-coloured ball with a crease).
+// A clay-ball eye of radius `r` at `c` (see `px_eye` for the arguments): a ball in `white`
+// with a dark pupil disc pressed on toward `look` (a beady eye: no pupil), and the lid, a
+// separate lump, covering it from the top (shut: a lid-coloured ball with a crease). It
+// returns the unlit colour and leaves the ball's shape in `clay_top`; `clay_creature` lights it.
 fn clay_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>, pupil: vec3<f32>, lid: f32, lid_col: vec3<f32>) -> vec4<f32> {
     let rr = max(r, 1.5);
     let q = (p - c) / rr;
@@ -1176,79 +1213,278 @@ fn clay_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32
     if d2 > 1.0 {
         return vec4<f32>(0.0);
     }
-    let n = vec3<f32>(q, sqrt(1.0 - d2));
-    let l = normalize(vec3<f32>(-0.5, -0.7, 0.6));
-    let shade = 0.55 + 0.5 * max(dot(n, l), 0.0);
     let beady = luma(pupil) > luma(white);
     // A dark iris ball (a pug's) is lifted so it stands out from a dark mask round it.
     let w = white * max(1.0, 0.3 / max(luma(white), 0.02));
     var col = select(w, white * 0.8 + 0.05, beady);
+    var d = (sqrt(d2) - 1.0) * rr;
+    var wet = 1.0;
     let lk = select(look / max(length(look), 1e-3), vec2<f32>(0.0), length(look) < 1e-3);
-    if !beady && length(q - 0.35 * lk) < 0.45 {
-        col = pupil;
+    let dp = length(q - 0.36 * lk) - 0.46;
+    if !beady && dp < 0.0 {
+        // The pupil disc follows the ball, with a thin pressed-in edge.
+        col = pupil * (0.8 + 0.2 * smoothstep(-0.12, -0.04, -abs(dp + 0.05)));
     }
     let cl = clamp(lid, 0.0, 1.0);
     if cl > 0.85 {
         col = lid_col;
-        if abs(q.y - 0.15) < 0.12 {
-            col = lid_col * 0.45;
+        wet = 0.0;
+        if abs(q.y - 0.15) < 0.1 {
+            col = lid_col * 0.5;
         }
-    } else if q.y < -1.0 + 2.0 * cl {
-        col = lid_col;
+    } else {
+        let dl = max((q.y + 1.0 - 2.0 * cl) * rr, d);
+        if dl < 0.0 {
+            col = lid_col;
+            d = dl;
+            wet = 0.0;
+        }
     }
-    col *= shade;
-    let sp = exp(-dot(q - vec2<f32>(-0.35, -0.42), q - vec2<f32>(-0.35, -0.42)) * 30.0);
-    col = mix(col, vec3<f32>(1.0), 0.85 * sp * step(cl, 0.85));
+    clay_layer(true, d, 1.0, wet);
     return vec4<f32>(col, 1.0);
+}
+
+// One sample of the smooth drawing for clay, with its topmost part left in `clay_top`.
+fn clay_sample(p: vec2<f32>) -> vec4<f32> {
+    clay_top = vec4<f32>(1e9, 0.0, 0.0, 1e9);
+    clay_cov = vec2<f32>(1e9, -1.0);
+    return creature_at(p);
+}
+
+// Fingerprints, tool marks and soft dents fixed to the body (`lp`, creature-local px), as a
+// tilt of the surface normal.
+fn clay_marks(lp: vec2<f32>) -> vec2<f32> {
+    // A thumbprint in some 16 px cells: fine concentric ridges fading out.
+    let cell = floor(lp / 16.0);
+    let hc = vec2<f32>(clay_hash2(cell), clay_hash2(cell + vec2<f32>(31.0, 7.0)));
+    let v = lp - (cell + 0.3 + 0.4 * hc) * 16.0;
+    let dist = length(v * vec2<f32>(1.0, 1.25));
+    let fade = (1.0 - smoothstep(2.5, 5.5, dist)) * step(0.45, clay_hash2(cell + vec2<f32>(3.0, 19.0)));
+    var tilt = v / max(dist, 1e-3) * sin(dist * 2.6) * 0.11 * fade;
+    // A short straight tool groove in some 24 px cells.
+    let tc = floor(lp / 24.0);
+    let ang = clay_hash2(tc + vec2<f32>(5.0, 11.0)) * 3.1416;
+    let dir = vec2<f32>(cos(ang), sin(ang));
+    let tv = lp - (tc + 0.5) * 24.0;
+    let across = dot(tv, vec2<f32>(-dir.y, dir.x));
+    let along = dot(tv, dir);
+    let groove = (1.0 - smoothstep(4.0, 7.0, abs(along))) * step(0.55, clay_hash2(tc + vec2<f32>(13.0, 2.0)));
+    tilt += vec2<f32>(-dir.y, dir.x) * clamp(across / 1.1, -1.0, 1.0) * (1.0 - smoothstep(0.6, 1.3, abs(across))) * 0.35 * groove;
+    // Broad soft dents: the slope of a coarse noise.
+    let e = 0.75;
+    let dn = vec2<f32>(
+        clay_noise((lp + vec2<f32>(e, 0.0)) / 15.0) - clay_noise((lp - vec2<f32>(e, 0.0)) / 15.0),
+        clay_noise((lp + vec2<f32>(0.0, e)) / 15.0) - clay_noise((lp - vec2<f32>(0.0, e)) / 15.0),
+    ) / (2.0 * e) * 15.0;
+    return tilt + 0.16 * dn;
+}
+
+// The inward step `i` (0..5) used to find a part's far side, in px.
+fn clay_step(i: u32) -> f32 {
+    let f = f32(i + 1u);
+    return 3.0 * f + 0.6 * f * f;
+}
+
+// The occlusion sample `i` (0..5): two toward the key light (its cast shadow), four around.
+fn clay_occ_off(i: u32, ld: vec2<f32>) -> vec2<f32> {
+    if i < 2u {
+        return ld * (2.5 + 2.5 * f32(i));
+    }
+    let a = f32(i - 2u) * 1.5708 + 0.7854;
+    return vec2<f32>(cos(a), sin(a)) * 3.0;
 }
 
 fn clay_creature(p: vec2<f32>) -> vec4<f32> {
     // Creature-fixed noise coordinates (follows its body as it walks).
     let lp = p - rig.body.xy;
-    let wob = vec2<f32>(clay_noise(lp / 14.0), clay_noise(lp / 14.0 + vec2<f32>(17.3, 5.1))) - 0.5;
-    let q = p + 2.4 * wob;
+    // A slightly irregular, hand-rolled outline.
+    let wob = vec2<f32>(clay_noise(lp / 12.0), clay_noise(lp / 12.0 + vec2<f32>(17.3, 5.1))) - 0.5;
+    let q = p + 1.6 * wob;
+    // Toward the key light, on screen (upper left).
+    let ld = vec2<f32>(-0.6, -0.8);
     var s0 = vec4<f32>(0.0);
+    var top = vec4<f32>(0.0);
+    var di = 0.0;
+    // The top part's distance one px to the right, left, below and above.
+    var dn = vec4<f32>(0.0);
     var g = vec2<f32>(0.0);
-    var rim = 0.0;
-    for (var k = 0u; k < 17u + u32(u.style.w); k++) {
-        let o = ring_off(k, 2.5, 7.0);
-        let s = creature_at(q + o);
+    var r = 1e9;
+    // The last two inward samples (distance along the ray, depth) while depth still rises.
+    var ra = vec2<f32>(0.0);
+    var rb = vec2<f32>(0.0);
+    // How fast depth rises inward from the edge.
+    var rs = 1.0;
+    var cin = vec4<f32>(0.0);
+    var shad = 0.0;
+    var occ = 0.0;
+    var ground = 0.0;
+    // Samples: 0 the point; 1-4 its neighbours; 5-10 inward steps; 11-16 occlusion. One
+    // `creature_at` call site in a loop the driver can't unroll (u.style.w is 0).
+    var k = 0u;
+    loop {
+        if k >= 17u + u32(u.style.w) {
+            break;
+        }
+        var o = vec2<f32>(0.0);
+        if k >= 1u && k <= 4u {
+            let sg = select(1.0, -1.0, ((k - 1u) & 1u) == 1u);
+            o = select(vec2<f32>(0.0, sg), vec2<f32>(sg, 0.0), k <= 2u);
+        } else if k >= 5u && k <= 10u {
+            o = -g * clay_step(k - 5u);
+        } else if k >= 11u {
+            o = clay_occ_off(k - 11u, ld);
+        }
+        if k == 1u && s0.a < 0.02 {
+            // Background: a soft contact shadow just under the feet.
+            o = vec2<f32>(1.5, -3.5);
+        }
+        let s = clay_sample(q + o);
+        let t = clay_top;
+        let part = s.a >= 0.5 && t.x < 1e8;
         if k == 0u {
             s0 = s;
-            if s.a < 0.02 {
+            top = t;
+            if s.a >= 0.02 && t.x > 1e8 {
+                // Covered, but by no part with a known distance: a flat lump.
+                top.x = -3.0;
+            }
+            di = max(-top.x, 0.0);
+            ra = vec2<f32>(0.0, di);
+            rb = ra;
+            if s.a < 0.02 && p.y < rig.bbox.w - 9.0 {
                 break;
+            }
+            k++;
+            continue;
+        }
+        if s0.a < 0.02 {
+            ground = s.a * (1.0 - smoothstep(rig.bbox.w - 9.0, rig.bbox.w - 1.0, p.y));
+            break;
+        }
+        if k <= 4u {
+            // Off the part (background): just outside it.
+            dn[k - 1u] = select(max(top.x + 1.0, 0.5), t.x, part);
+            if k == 4u {
+                // The slope of the top part's distance, one-sided where a neighbour falls
+                // on another part (a jump steeper than the distance allows).
+                var gx = 0.5 * (dn.x - dn.y);
+                if abs(dn.x - dn.y) > 2.4 {
+                    gx = select(top.x - dn.y, dn.x - top.x, abs(dn.x - top.x) < abs(dn.y - top.x));
+                }
+                var gy = 0.5 * (dn.z - dn.w);
+                if abs(dn.z - dn.w) > 2.4 {
+                    gy = select(top.x - dn.w, dn.z - top.x, abs(dn.z - top.x) < abs(dn.w - top.x));
+                }
+                let gv = vec2<f32>(gx, gy);
+                let gl = length(gv);
+                if gl < 0.2 {
+                    // On the ridge of the part: its top.
+                    r = max(di, 0.75);
+                    k = 11u;
+                    continue;
+                }
+                g = gv / gl;
+            }
+            k++;
+            continue;
+        }
+        if k <= 10u {
+            // Stepping inward: depth rises until the part's middle and falls past it (or off
+            // it); the half-thickness is the peak of a tent fitted to the samples round it.
+            // This part's depth there: of the top two layers, the one continuing from the
+            // last sample (it may lie under a part in front); none: the part has ended.
+            let x = clay_step(k - 5u);
+            let lim = 1.15 * (x - rb.x) + 1.0;
+            let want = rb.y + rs * (x - rb.x);
+            let d0 = select(0.0, -t.x, part);
+            let d1 = select(0.0, -t.w, part && t.w < 1e8);
+            let ok0 = d0 > 0.0 && abs(d0 - rb.y) <= lim;
+            let ok1 = d1 > 0.0 && abs(d1 - rb.y) <= lim;
+            var ds = select(0.0, d0, ok0);
+            if ok1 && (!ok0 || abs(d1 - want) < abs(d0 - want)) {
+                ds = d1;
+            }
+            if k == 5u && part && ds > rb.y && abs(t.x + ds) < 1e-3 {
+                // The colour a little inside this part, past any drawn outline.
+                cin = s;
+            }
+            if ds > rb.y {
+                if k == 5u {
+                    // How fast depth rises from the edge: the tent's slope.
+                    rs = clamp((ds - di) / x, 0.3, 1.2);
+                }
+                ra = rb;
+                rb = vec2<f32>(x, ds);
+                k++;
+            } else {
+                // The peak lies after the last rising sample or just before it; the larger
+                // of the two fits is right either way and keeps it continuous.
+                let after = 0.5 * (rb.y + ds + rs * (x - rb.x));
+                let before = select(rb.y, 0.5 * (ra.y + rb.y + rs * (rb.x - ra.x)), rb.x > ra.x);
+                r = clamp(max(after, before), rb.y, rb.y + rs * (x - rb.x));
+                k = 11u;
             }
             continue;
         }
-        let inside = clamp(s.a, 0.0, 1.0);
-        // Height: coverage (rounded body), raised a little where brighter.
-        let h = inside * (0.75 + 0.25 * luma(unpremul(s)));
-        g += o / dot(o, o) * h;
-        if k > 8u {
-            rim += 1.0 - inside;
+        // Occlusion: where this part still lies under the sample but another part is on top
+        // there, that part is in front of it.
+        if k == 11u && r > 1e8 {
+            r = rb.y;
         }
+        r = max(max(r, di), 0.75);
+        // The top there is another part when its depth can't follow from this part's, and
+        // this part lies under it when the layer below does.
+        let lim = 1.15 * length(o) + 0.6;
+        let mine = t.w < -0.5 && abs(t.w - top.x) <= lim;
+        // Marks too thin to stand out (a painted glyph, a stripe) cast no shadow.
+        let other = s.a >= 0.5 && t.x < -1.5 && abs(t.x - top.x) > lim;
+        if mine && other {
+            if k < 13u {
+                shad += 0.5 + 0.1 * f32(k - 11u);
+            } else {
+                occ += 0.25;
+            }
+        }
+        k++;
     }
     if s0.a < 0.02 {
-        return vec4<f32>(0.0);
+        let a = 0.3 * ground * u.opacity;
+        return vec4<f32>(vec3<f32>(0.03, 0.02, 0.02) * a, a);
     }
-    let c = unpremul(s0);
-    // Thumbprint dents: the slope of a coarser noise.
-    let e = 0.5;
-    let dn = vec2<f32>(
-        clay_noise((lp + vec2<f32>(e, 0.0)) / 18.0) - clay_noise((lp - vec2<f32>(e, 0.0)) / 18.0),
-        clay_noise((lp + vec2<f32>(0.0, e)) / 18.0) - clay_noise((lp - vec2<f32>(0.0, e)) / 18.0),
-    ) / (2.0 * e) * 18.0;
-    let n = normalize(vec3<f32>(-g * 1.6 + 0.22 * dn, 1.0));
-    let l = normalize(vec3<f32>(-0.55, -0.7, 0.55));
-    let diff = max((dot(n, l) + 0.25) / 1.25, 0.0);
-    // Muted plasticine colour.
-    let base = mix(vec3<f32>(luma(c)), c, 0.78) * 0.94 + vec3<f32>(0.03, 0.015, 0.0);
-    let edge = clamp(rim / 8.0, 0.0, 1.0);
-    var col = base * (0.42 + 0.75 * diff);
-    // Rounded edges turn darker and warmer (light scattering through the clay).
-    col = mix(col, col * vec3<f32>(0.8, 0.55, 0.45) + base * vec3<f32>(0.12, 0.04, 0.0), edge * 0.7);
+    if r > 1e8 {
+        r = max(max(rb.y, di), 0.75);
+    }
+    // Near the edge of a part thick enough to have an inside, its colour from a little inward.
+    let c = unpremul(mix(select(s0, cin, cin.a >= 0.5 && r >= di + 2.5), s0, smoothstep(2.0, 3.5, di)));
+    // The part's height profile: a circle of the part's half-thickness.
+    let dd = min(di, r);
+    let hgt = sqrt(max(r * r - (r - dd) * (r - dd), 0.0));
+    let on_part = top.y > 0.5;
+    // Small marks pressed onto a part (a stripe, a screen glyph, a nail) stay low.
+    let amp = select(1.0, mix(0.15, 1.0, smoothstep(2.0, 5.0, r)), on_part && top.z < 0.5);
+    let slope = min((r - dd) / max(hgt, 0.25 * r), 3.0) * amp * smoothstep(0.0, 1.0 + 0.3 * r, r - dd);
+    // Prints and tool marks only on parts big enough to hold them (glyphs stay legible).
+    let n = normalize(vec3<f32>(g * slope + clay_marks(lp) * smoothstep(1.5, 4.0, r), 1.0));
+    let l = normalize(vec3<f32>(-0.5, -0.66, 0.56));
+    let ndl = dot(n, l);
+    let lit = 1.0 - 0.6 * clamp(shad, 0.0, 1.0);
+    let wrap = clamp((ndl + 0.3) / 1.3, 0.0, 1.0);
+    // Plasticine: a little more saturated than the drawing.
+    let base = clamp(mix(vec3<f32>(luma(c)), c, 1.08), vec3<f32>(0.0), vec3<f32>(1.0));
+    let crease = select(0.0, 0.3 * (1.0 - smoothstep(0.0, 2.5, di)) * smoothstep(2.0, 4.0, r), on_part);
+    let ao = 1.0 - 0.3 * clamp(occ, 0.0, 1.0) - crease;
+    let key = vec3<f32>(1.0, 0.93, 0.82) * wrap * wrap * lit;
+    let fill = vec3<f32>(0.34, 0.37, 0.46) * (0.55 + 0.45 * n.z);
+    var col = base * (key * 0.95 + fill) * ao;
     let h = normalize(l + vec3<f32>(0.0, 0.0, 1.0));
-    col += vec3<f32>(0.16) * pow(max(dot(n, h), 0.0), 18.0);
+    let nh = max(dot(n, h), 0.0);
+    col += vec3<f32>(1.0, 0.95, 0.86) * 0.12 * pow(nh, 9.0) * lit;
+    // Wet glint: eyes, and small dark lumps (noses).
+    let wet = top.z > 0.5 || (on_part && r < 6.0 && luma(c) < 0.18);
+    col += vec3<f32>(1.0) * select(0.0, 0.75, wet) * pow(nh, 70.0) * lit;
+    // Cool rim on the silhouette's shadow side.
+    let rim = pow(1.0 - n.z, 2.0) * clamp(-dot(g, ld), 0.0, 1.0) * select(1.0, 0.3, on_part);
+    col += vec3<f32>(0.16, 0.22, 0.32) * rim;
     let a = clamp(s0.a, 0.0, 1.0) * u.opacity;
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
 }

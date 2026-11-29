@@ -124,7 +124,7 @@ fn fs_anteater(p: vec2<f32>) -> vec4<f32> {
     d = smin(d, sd_circle(p, h.xy, h.z), 6.0 * s);
     // A shaggy back line (pixel style: left smooth, the spikes come out as a dark comb).
     let ang = atan2(p.y - rig.body.y, (p.x - rig.body.x) * f);
-    d -= 2.5 * s * (0.5 + 0.5 * sin(ang * 22.0)) * step(p.y, rig.body.y) * select(1.0, 0.0, pix);
+    d -= 2.5 * s * (0.5 + 0.5 * sin(ang * 22.0)) * step(p.y, rig.body.y) * select(1.0, 0.0, pix) * ripple_w(d, 8.0 * s);
     if d < 2.0 {
         var c = coat;
         let top = rig.body.y - rig.body.w;

@@ -21,7 +21,7 @@ fn ost_buried(p: vec2<f32>) -> bool {
 fn ost_fluff(p: vec2<f32>, c: vec2<f32>, r: vec2<f32>, n: f32, amp: f32, ph: f32) -> f32 {
     let d = sd_ellipse(p, c, r);
     let a = atan2((p.y - c.y) / r.y, (p.x - c.x) / r.x);
-    return d - amp * (0.55 + 0.45 * abs(sin(a * n * 0.5 + ph)));
+    return d - amp * (0.55 + 0.45 * abs(sin(a * n * 0.5 + ph))) * ripple_w(d, 2.0 * amp + 4.0);
 }
 
 fn ost_leg(p: vec2<f32>, a: vec4<f32>, b: vec4<f32>) -> f32 {

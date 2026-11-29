@@ -93,7 +93,7 @@ fn bt_ball(p: vec2<f32>) -> vec4<f32> {
     let lam = clamp(dot(vec3<f32>(q0.x, q0.y, z), normalize(vec3<f32>(-0.45, -0.65, 0.6))), 0.0, 1.0);
     col *= 0.42 + 0.7 * lam;
     col = mix(col, col * 0.45, smoothstep(-1.6, -0.2, d));
-    return vec4<f32>(col * cov(d), cov(d));
+    return over(vec4<f32>(0.0), col, cov(d));
 }
 
 fn fs_beetle(p: vec2<f32>) -> vec4<f32> {
