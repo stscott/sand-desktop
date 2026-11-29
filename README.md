@@ -358,6 +358,7 @@ stops being redrawn, and switching back to `normal` gives exactly the normal loo
 | `comic` | flat colour, halftone dots in shadow and a black inked outline | keep their colours, flat |
 | `cutout` | stacked torn paper: flat yellow, orange and brown bands by depth with torn edges and a small shadow under each layer | scraps of their own colour (the bands only use theme sand) |
 | `clay` | soft, lumpy, matte modelling clay with a broad highlight along the top | keep their colours, smoothed flat |
+| `constellation` | a still star field: tiny stars over a faint haze, denser and brighter toward the surface, a line of brighter stars along the dune edge; loose grains are single stars; fainter over windows | tint their stars and the haze |
 
 ## Running
 
