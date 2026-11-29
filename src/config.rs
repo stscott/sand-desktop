@@ -17,11 +17,12 @@ pub enum VisitorStyle {
     Blueprint,
     Woodcut,
     Clay,
+    Sand,
 }
 
 impl VisitorStyle {
     /// Every style, in `ctl visitors toggle` order; the index is the shader's style number.
-    pub const ALL: [VisitorStyle; 11] = [
+    pub const ALL: [VisitorStyle; 12] = [
         VisitorStyle::Smooth,
         VisitorStyle::Pixel,
         VisitorStyle::Ascii,
@@ -33,6 +34,7 @@ impl VisitorStyle {
         VisitorStyle::Blueprint,
         VisitorStyle::Woodcut,
         VisitorStyle::Clay,
+        VisitorStyle::Sand,
     ];
 
     pub fn name(self) -> &'static str {
@@ -48,6 +50,7 @@ impl VisitorStyle {
             VisitorStyle::Blueprint => "blueprint",
             VisitorStyle::Woodcut => "woodcut",
             VisitorStyle::Clay => "clay",
+            VisitorStyle::Sand => "sand",
         }
     }
 
@@ -129,7 +132,7 @@ pub struct Config {
     pub trunk_reach_px: f32,
     /// How visitors are drawn: smooth shapes, or pixel art on the sand grid.
     pub visitor_style: VisitorStyle,
-    /// Pixel, mono, term and crt style: block size in sand cells; ascii character cells are 3 blocks wide.
+    /// Pixel, mono, term, crt and sand style: block size in sand cells; ascii character cells are 3 blocks wide.
     pub visitor_pixel: u32,
     /// Every style but smooth: visitor poses step at this rate for a sprite feel (0 = every frame; cutout then steps at 10 fps and clay at 12).
     pub visitor_fps: f32,

@@ -544,6 +544,8 @@ var<private> px_outline: bool;
 // Set by `pixel_creature`: which of the 8 neighbour blocks are covered (bit k: smp[1 + k], so
 // left, right, up, down, then the diagonals (-,-) (+,-) (-,+) (+,+)).
 var<private> px_nb: u32;
+// Set by `pixel_creature`: the mean brightness of the covered side neighbours (0 if none).
+var<private> px_nl: f32;
 
 fn pixel_creature(p: vec2<f32>) -> vec4<f32> {
     let b = max(u.style.y, 1.0);
@@ -571,9 +573,12 @@ fn pixel_creature(p: vec2<f32>) -> vec4<f32> {
     let covered = s.a >= 0.5;
     px_inside = covered && nl && nr && nu && nd;
     px_nb = 0u;
+    var nsum = 0.0;
     for (var k = 0u; k < 4u; k++) {
         px_nb |= select(0u, 1u << k, smp[1u + k].a >= 0.5) | select(0u, 16u << k, smp[9u + k].a >= 0.5);
+        nsum += select(0.0, luma(unpremul(smp[1u + k])), smp[1u + k].a >= 0.5);
     }
+    px_nl = nsum / max(f32(countOneBits(px_nb & 15u)), 1.0);
     let lc = luma(unpremul(s));
     var best = unpremul(s);
     var contrast = 0.38;
@@ -1242,6 +1247,58 @@ fn clay_creature(p: vec2<f32>) -> vec4<f32> {
     let h = normalize(l + vec3<f32>(0.0, 0.0, 1.0));
     col += vec3<f32>(0.16) * pow(max(dot(n, h), 0.0), 18.0);
     let a = clamp(s0.a, 0.0, 1.0) * u.opacity;
+    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
+}
+
+// ---- sand style -------------------------------------------------------------------------
+// A sand sculpture: the pixel-art blocks recoloured with the dune sand itself (the same grain
+// colours and per-pixel speckle as the sand, one grain per cell on the sand grid). The
+// visitor's brightness, relative to its body colour, picks a band of light on that sand
+// (packed bright, lit, mid, shadow, deep crevice), so features read as carved dents or packed
+// sand, never in the visitor's own hues; the outline is darker damp sand.
+fn sand_creature(p: vec2<f32>, s: vec4<f32>) -> vec4<f32> {
+    if s.a < 0.5 {
+        return vec4<f32>(0.0);
+    }
+    let cx = i32(floor(p.x / u.cell));
+    let cy = i32(floor(p.y / u.cell));
+    let v = 0x40000000u | (hash(u32(cx) * 31u + u32(cy) * 7919u) & 0xffffffu);
+    // The grain texture, softened toward the mean sand colour so the light bands carry the form.
+    var col = mix(u.orange.rgb, grain_colour(v), 0.5);
+    let px = vec2<u32>(p);
+    let sp = f32(hash(px.x * 1973u + px.y * 9277u + (v & 0xffffu)) & 255u) / 255.0;
+    col *= 0.92 + 0.16 * sp;
+    let l = luma(s.rgb);
+    let rel = l / max(luma(rig.body_col.rgb), 0.2);
+    // Bands 0 deep crevice, 1 shadow, 2 mid, 3 lit, 4 packed bright sand.
+    var band: i32;
+    if l < 0.07 || rel < 0.45 {
+        band = 0;
+    } else if rel < 0.75 {
+        band = 1;
+    } else if rel < 0.95 {
+        band = 2;
+    } else if rel < 1.3 {
+        band = 3;
+    } else {
+        band = 4;
+    }
+    // A block clearly darker or lighter than its neighbours (an eye, a mouth, a stripe) moves a
+    // further band so features stay readable once the hues are gone.
+    if px_nl > 0.0 {
+        let dn = l - px_nl;
+        band += select(0, select(1, -1, dn < 0.0), abs(dn) > 0.12);
+        band += select(0, select(1, -1, dn < 0.0), abs(dn) > 0.3);
+    }
+    let shades = array<f32, 5>(0.32, 0.56, 0.78, 1.0, 1.24);
+    var k = shades[clamp(band, 0, 4)];
+    if !px_inside && l < 0.12 {
+        k = 0.5; // damp edge
+    } else if (px_nb & 4u) == 0u && band >= 2 {
+        k *= 1.12; // an upper edge catches the light
+    }
+    col *= k;
+    let a = u.opacity;
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
 }
 
