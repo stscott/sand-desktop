@@ -62,8 +62,9 @@ const TRUNK_BASE: V2 = [196.0, -250.0];
 const MOUTH: [f32; 3] = [160.0, -210.0, 13.0];
 const SEG: f32 = 24.0;
 /// Hips: far back, far front, near back, near front. Both pairs start high in the body; the
-/// belly reaches down to the hind knees, so the hind legs show as near-straight columns.
-const HIPS: [V2; 4] = [[-95.0, -208.0], [78.0, -215.0], [-70.0, -204.0], [104.0, -211.0]];
+/// belly reaches down to the hind knees, so the hind legs show as near-straight columns, set
+/// well back under the rump.
+const HIPS: [V2; 4] = [[-122.0, -208.0], [78.0, -215.0], [-98.0, -204.0], [104.0, -211.0]];
 /// Leg length over standing height: a planted leg keeps a slight bend, a lifted one folds.
 const LEG_SLACK: f32 = 1.04;
 /// Front legs: the wrist sits about a fifth of the shoulder height above the ground and
