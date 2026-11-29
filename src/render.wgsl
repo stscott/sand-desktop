@@ -2301,14 +2301,33 @@ fn dali_ring(j: u32) -> vec2<f32> {
 // d / DALI_SHADOW_DEPTH, thrown DALI_SHADOW_LEN times that height to the right.
 const DALI_SHADOW_DEPTH: f32 = 0.16;
 const DALI_SHADOW_LEN: f32 = 2.2;
+// Leg pixels: how far either side to look for a lighter colour around a line (px).
+const DALI_LINE_SIDE: f32 = 4.0;
+// Leg run search: coarse steps per side and their length (px), two halvings each, plus the
+// pixel itself.
+const DALI_RUN_STEPS: u32 = 20u;
+// Coarse steps of empty space past an edge that count as open air, not a gap.
+const DALI_RUN_OPEN: u32 = 8u;
+const DALI_RUN_STEP: f32 = 1.5;
+const DALI_RUN_N: u32 = 1u + 2u * (DALI_RUN_STEPS + 2u);
+
+// Distance from x to coarse step `j` of the leg run search on `side` (0 left, 1 right). The
+// steps sit on a fixed grid, so neighbouring pixels test the same points and agree on the run.
+fn dali_run_d(x: f32, j: u32, side: u32) -> f32 {
+    let g = x / DALI_RUN_STEP;
+    return select(x - (ceil(g) - 1.0 - f32(j)) * DALI_RUN_STEP, (floor(g) + 1.0 + f32(j)) * DALI_RUN_STEP - x, side == 1u);
+}
 
 fn dali_creature(p: vec2<f32>) -> vec4<f32> {
     let h = dali_height();
-    let q0 = dali_unwarp(p);
+    var q0 = dali_unwarp(p);
     let yb = dali_base(p.x);
     let hq = yb - q0.y;
-    let e = rig.geo[1].y;
-    let in_legs = hq > 0.0 && hq < rig.geo[0].w && e > 0.3;
+    // Legs narrow toward the middle of each run across the row (share `keep` of its width
+    // kept), fading out toward the top of the leg zone so the body meets them without a seam.
+    let lzh = rig.geo[0].w;
+    let keep = mix(1.0, rig.geo[1].y, smoothstep(lzh, 0.6 * lzh, hq));
+    let in_legs = hq > 0.0 && hq < lzh && keep < 0.99;
     let b = rig.bbox;
     let inside = p.x > b.x - 2.0 && p.x < b.z + 2.0 && p.y > b.y - 2.0 && p.y < b.w + 2.0;
     var src = vec2<f32>(-1e5);
@@ -2344,20 +2363,78 @@ fn dali_creature(p: vec2<f32>) -> vec4<f32> {
     // Inner ring: brightness and colour of each sample (thin dark line art is softened).
     var lum6 = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     var col6 = array<vec3<f32>, 6>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
-    // 0: the pixel; 1-2: either side (thinned legs); 3-14: two rings (form and edges);
+    // Leg run across the row: left and right edge distances, each found by a coarse march
+    // (DALI_RUN_STEPS of DALI_RUN_STEP px; a gap under three steps, such as between a near
+    // and a far leg, doesn't end it) and then halved twice.
+    var run_lo = vec2<f32>(0.0);
+    var run_hi = vec2<f32>(0.0);
+    var run_found = vec2<bool>(false, false);
+    var run_gap = vec2<u32>(0u);
+    var run_closed = vec2<bool>(false, false);
+    var run_on = inside && in_legs;
+    // Either side of a leg pixel: where a near leg overlaps a far one, its outline runs down
+    // inside the shape, darker than both sides.
+    var side_l = vec4<f32>(0.0);
+    var side_r = vec4<f32>(0.0);
+    // i < DALI_RUN_N: the leg run (0: the pixel, then left, then right). Then k = i -
+    // DALI_RUN_N: 0: the pixel; 1-2: either side (legs); 3-14: two rings (form and edges);
     // 15: just inside the edge (its colour, no outline); 16: the shadow's source; 17-24: a
     // close ring (is a dark pixel a thin line?).
-    for (var k = 0u; k < 25u + u32(u.style.w); k++) {
+    for (var i = 0u; i < DALI_RUN_N + 25u + u32(u.style.w); i++) {
         var q = q0;
-        if k == 0u {
-            if !inside {
+        let k = i - min(i, DALI_RUN_N);
+        if i < DALI_RUN_N {
+            if !run_on {
+                continue;
+            }
+            if i > 0u {
+                let side = select(0u, 1u, i > DALI_RUN_N / 2u);
+                let j = i - 1u - side * (DALI_RUN_N / 2u);
+                if j < DALI_RUN_STEPS {
+                    if run_found[side] && (run_closed[side] || run_gap[side] >= DALI_RUN_OPEN) {
+                        continue;
+                    }
+                } else if !run_found[side] {
+                    continue;
+                }
+                let d = select(dali_run_d(q0.x, j, side), 0.5 * (run_lo[side] + run_hi[side]), j >= DALI_RUN_STEPS);
+                q = q0 + vec2<f32>(select(-d, d, side == 1u), 0.0);
+            }
+        } else if k == 0u {
+            if i == DALI_RUN_N && inside && in_legs && !run_on {
+                // The original soft edge outside a narrowed leg goes with it.
+                amin = clamp(1.0 - (1.0 - keep) * 0.05 * h, 0.0, 1.0);
+            }
+            if i == DALI_RUN_N && run_on {
+                // Erode by a share of the run's half-width (capped), so a narrow leg keeps its
+                // share instead of vanishing, and take the colours of the original edge band
+                // inward so the narrowed leg keeps its rounded shading.
+                let cap = DALI_RUN_STEP * f32(DALI_RUN_STEPS);
+                let dl = select(cap, 0.5 * (run_lo.x + run_hi.x), run_found.x || run_gap.x > 0u);
+                let dr = select(cap, 0.5 * (run_lo.y + run_hi.y), run_found.y || run_gap.y > 0u);
+                let e = (1.0 - keep) * min(0.5 * (dl + dr), 0.05 * h);
+                // An edge facing a narrow gap (a near leg against a far one) erodes less, by
+                // how wide the gap is, so legs part smoothly where the gap opens.
+                let gap = vec2<f32>(run_gap) * DALI_RUN_STEP;
+                let open = vec2<bool>(!run_closed.x || run_gap.x >= DALI_RUN_OPEN, !run_closed.y || run_gap.y >= DALI_RUN_OPEN);
+                let el = e * select(smoothstep(4.0, 12.0, gap.x), 1.0, open.x);
+                let er = e * select(smoothstep(4.0, 12.0, gap.y), 1.0, open.y);
+                let left = dl - el < dr - er;
+                let t = select(dr, dl, left);
+                let et = select(er, el, left);
+                amin = clamp(t - et + 0.5, 0.0, 1.0);
+                let tn = max(t - et * max(0.0, 1.0 - (t - et) / max(et, 8.0)), 0.7);
+                q0.x += select(t - tn, tn - t, left);
+                q = q0;
+            }
+            if !inside || amin <= 0.0 {
                 continue;
             }
         } else if k <= 2u {
-            if !in_legs || c0.a < 0.02 {
+            if !in_legs || c0.a < 0.5 {
                 continue;
             }
-            q = q0 + vec2<f32>(select(-e, e, k == 2u), 0.0);
+            q = q0 + vec2<f32>(select(-DALI_LINE_SIDE, DALI_LINE_SIDE, k == 2u), 0.0);
         } else if k <= 14u {
             if c0.a < 0.02 {
                 continue;
@@ -2391,10 +2468,43 @@ fn dali_creature(p: vec2<f32>) -> vec4<f32> {
             q = q0 + vec2<f32>(cos(a), sin(a)) * 2.5;
         }
         let s = creature_at(q);
-        if k == 0u {
+        if i < DALI_RUN_N {
+            if i == 0u {
+                run_on = s.a > 0.5;
+            } else {
+                let side = select(0u, 1u, i > DALI_RUN_N / 2u);
+                let j = i - 1u - side * (DALI_RUN_N / 2u);
+                if j < DALI_RUN_STEPS {
+                    let d = dali_run_d(q0.x, j, side);
+                    if run_found[side] {
+                        // Past the edge: how wide is the gap beyond it?
+                        if s.a >= 0.5 {
+                            run_closed[side] = true;
+                        } else {
+                            run_gap[side] += 1u;
+                        }
+                    } else if s.a >= 0.5 {
+                        run_gap[side] = 0u;
+                        run_lo[side] = d;
+                    } else {
+                        if run_gap[side] == 0u {
+                            run_hi[side] = d;
+                        }
+                        run_gap[side] += 1u;
+                        run_found[side] = run_gap[side] >= 3u;
+                    }
+                } else if s.a < 0.5 {
+                    run_hi[side] = 0.5 * (run_lo[side] + run_hi[side]);
+                } else {
+                    run_lo[side] = 0.5 * (run_lo[side] + run_hi[side]);
+                }
+            }
+        } else if k == 0u {
             c0 = s;
-        } else if k <= 2u {
-            amin = min(amin, s.a / max(c0.a, 1e-3));
+        } else if k == 1u {
+            side_l = s;
+        } else if k == 2u {
+            side_r = s;
         } else if k <= 14u {
             let o = dali_ring(k - 3u);
             let a = clamp(s.a, 0.0, 1.0);
@@ -2427,6 +2537,15 @@ fn dali_creature(p: vec2<f32>) -> vec4<f32> {
         var c = unpremul(c0);
         if inner.a > 0.5 && rim > 0.05 {
             c = mix(c, unpremul(inner), smoothstep(0.05, 0.3, rim));
+        }
+        // In the legs: a pixel darker than both sides is an outline running down inside the
+        // shape (a near leg over a far one); it takes their colour.
+        if side_l.a > 0.5 && side_r.a > 0.5 {
+            let cl = unpremul(side_l);
+            let cr = unpremul(side_r);
+            let lc = luma(c);
+            let k = smoothstep(0.05, 0.15, min(luma(cl), luma(cr)) - lc);
+            c = mix(c, 0.5 * (cl + cr), 0.9 * k);
         }
         // Thin dark line art inside the form (darker than the samples on either side, but
         // continuing along a line through it, unlike an eye) fades into the surrounding colour.

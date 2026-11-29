@@ -3,8 +3,8 @@
 //!
 //! - dali: the ground line under the visitor and how its legs are drawn longer. The shader
 //!   stretches the bottom `leg_frac` of the visitor's height by `stretch` (raising everything
-//!   above it), thins it and casts a long shadow across the sand. The elephant instead walks
-//!   on stilt legs of its own (its rig, chosen when a visit starts), so only the shadow
+//!   above it), narrows each leg toward its middle and casts a long shadow across the sand.
+//!   The elephant instead walks on stilt legs of its own (its rig, chosen when a visit starts), so only the shadow
 //!   applies to it. The clickable box and petting follow the raised body.
 //! - psychedelic: the visit's running time, for colour bands that flow while it is on screen,
 //!   and which poster palette the visitor wears (each has its own).
@@ -13,19 +13,19 @@ use super::{Env, Rig};
 use crate::config::VisitorStyle;
 use std::cell::Cell;
 
-/// Per visitor: the share of its height that is legs (stretched), the stretch and how much the
-/// legs thin (per side, as a share of its height).
+/// Per visitor: the share of its height that is legs (stretched), the stretch and how much of
+/// each leg's width is kept (the shader narrows each leg toward its middle, 1 = not at all).
 fn legs(name: &str) -> (f32, f32, f32) {
     match name {
-        "camel" => (0.42, 1.5, 0.018),
-        "ostrich" => (0.42, 1.3, 0.003),
-        "cat" => (0.3, 1.7, 0.016),
-        "pug" => (0.28, 1.8, 0.014),
-        "anteater" => (0.3, 1.7, 0.016),
-        "beetle" => (0.42, 1.5, 0.004),
-        "rake" => (0.4, 1.5, 0.008),
+        "camel" => (0.42, 1.5, 0.6),
+        "ostrich" => (0.42, 1.3, 0.9),
+        "cat" => (0.3, 1.7, 0.6),
+        "pug" => (0.28, 1.8, 0.62),
+        "anteater" => (0.3, 1.7, 0.6),
+        "beetle" => (0.42, 1.5, 0.85),
+        "rake" => (0.4, 1.5, 0.75),
         // The elephant has stilts of its own; the sandworm has no legs.
-        _ => (0.0, 1.0, 0.0),
+        _ => (0.0, 1.0, 1.0),
     }
 }
 
@@ -112,11 +112,11 @@ impl StyleGeo {
         if !self.active() {
             return;
         }
-        let (_, _, thin) = legs(name);
+        let (_, _, keep) = legs(name);
         let (lz, m, lift) = self.stretch(name);
         let [x, y, slope] = self.line;
         rig.geo[0] = [x, y, slope, lz];
-        rig.geo[1] = [m, (thin * self.h).max(0.0), 0.0, self.t];
+        rig.geo[1] = [m, keep, 0.0, self.t];
         rig.geo[2] = [self.h, 0.0, 0.0, 0.0];
         rig.bbox[1] -= lift;
     }

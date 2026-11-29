@@ -166,7 +166,9 @@ fn fs_cat(p: vec2<f32>) -> vec4<f32> {
             tt = (f32(i) + clamp(dot(p - a.xy, ab) / max(dot(ab, ab), 1e-3), 0.0, 1.0)) / 11.0;
         }
     }
-    let puff = rig.trunk[0].w;
+    // The fluffy edge: dali keeps the puffed tail's outline smooth (no outline to read the
+    // tufts by, they look stair-stepped).
+    let puff = select(rig.trunk[0].w, 0.0, STYLE == STYLE_DALI);
     dt += puff * 2.5 * s * sin(atan2(p.y - hc.y, p.x - hc.x) * 60.0 + length(p - ha) * 0.8) * ripple_w(dt, 8.0 * s);
     var tc = coat * 1.02;
     let tail_front = rig.trunk[8].w > 0.5;
