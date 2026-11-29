@@ -114,3 +114,16 @@ mod tests {
         let _ = std::fs::remove_file(colony_path("test-roundtrip", 200, 100));
     }
 }
+
+// --- sand style ---
+/// The `ctl sand <style>` style, kept across restarts (None: never set, use the config).
+pub fn load_sand_style() -> Option<crate::config::SandStyle> {
+    crate::config::SandStyle::parse(std::fs::read_to_string(dir().join("sand-style")).ok()?.trim())
+}
+
+pub fn save_sand_style(style: crate::config::SandStyle) {
+    if let Err(e) = write_atomic(&dir().join("sand-style"), format!("{}\n", style.name()).as_bytes()) {
+        eprintln!("sand-desktop: saving the sand style: {e}");
+    }
+}
+// --- end sand style ---

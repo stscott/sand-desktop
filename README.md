@@ -248,6 +248,7 @@ sand-desktop ctl pet                   # pet the visitor on screen (same as a cl
 sand-desktop ctl visitors smooth|pixel|ascii|mono|term|cutout|comic|toggle  # how visitors are drawn; toggle cycles (kept across restarts)
 sand-desktop ctl ants on|off|spawn     # enable/pause the ants (kept across restarts); spawn founds a colony now or adds 3 ants
 sand-desktop ctl ants grow N           # add N ants to the colony now (and wake it)
+sand-desktop ctl sand STYLE|toggle     # how the sand is drawn (see sand_style); toggle cycles (kept across restarts)
 sand-desktop ctl status                # grid, state (active/idle/hidden), grains, steps, elephant, ants
 sand-desktop ctl quit
 sand-desktop debug-render --scenario dune|window-slide|dissolve|drop|stream|spike|elephant|ants|visit:NAME [--frames N] [--out PREFIX]
@@ -327,6 +328,8 @@ o.bind("SUPER + ALT + D", "Toggle sand drawing", "sand-desktop ctl draw toggle")
 | `game_process_patterns` | [] | extra process names that count as games (quiet rule) |
 | `gpu_busy_pct` | 40 | a GPU above this for two samples 1 s apart means quiet |
 | `gpu_busy_mem_mb` | 2000 | another compute process using this much VRAM means quiet |
+| `sand_style` | "normal" | how the sand itself is drawn; only the look changes, grains keep their colours and switching back restores the normal look exactly. `ctl sand` switches it live. Styles: see the table below |
+| `sand_pixel` | 3 | block size of the blocky sand styles, in sand cells |
 | `ants` | true | ants arrive on their own |
 | `ants_after_mins` | 10 | minutes of undisturbed sand before they arrive |
 | `ants_max` | 40 | most ants in a colony |
@@ -336,6 +339,15 @@ o.bind("SUPER + ALT + D", "Toggle sand drawing", "sand-desktop ctl draw toggle")
 | `ant_scale` | 1.0 | ant size (about 16 px long at 1.0) |
 
 Restart after editing: `systemctl --user restart sand-desktop`.
+
+### Sand styles
+
+`sand_style` (or `ctl sand STYLE`) changes only how the sand is drawn. Settled sand still
+stops being redrawn, and switching back to `normal` gives exactly the normal look again.
+
+| style | look | dissolved windows and coloured layers |
+|---|---|---|
+| `normal` | soft lit sand with grain speckle (the default) | keep their colours |
 
 ## Running
 
@@ -355,6 +367,7 @@ Build by hand: `cargo build --release` (binary at `target/release/sand-desktop`)
 
 ```
 sand-desktop validate                  # offscreen checks (about 2 minutes)
+sand-desktop validate --sand-style pixel  # draw the sand in another sand_style (default normal)
 sand-desktop validate --live           # plus checks on the real desktop (about 2 more minutes)
 sand-desktop validate --vision         # plus a local vision model's opinion on some frames
 sand-desktop validate --only cat       # just the checks whose name contains "cat"

@@ -310,6 +310,7 @@ static STYLE: std::sync::OnceLock<VisitorStyle> = std::sync::OnceLock::new();
 fn rig(seed: u64) -> (Rig, Rng) {
     let mut cfg = Config::default();
     cfg.visitor_style = *STYLE.get().unwrap_or(&VisitorStyle::Smooth);
+    cfg.sand_style = sand_style();
     let c = cfg.cell_px as i32;
     let mut rng = Rng::new(seed);
     let grid = Grid::initial(W as i32 / c, H as i32 / c, cfg.density, cfg.wind, &mut rng);
@@ -334,8 +335,8 @@ fn check_dunes(cx: &mut Ctx) {
     let moved = rig.run(90);
     let b = frame(&mut rig);
     let still = b.diff(&a, [0, 0, W as i32, H as i32], 0);
-    let floor = b.frac([0, H as i32 - 60, W as i32, H as i32], |_, _, p| sand(p));
-    let sky = b.frac([0, 0, W as i32, H as i32 / 2], |_, _, p| sand(p));
+    let floor = b.frac([0, H as i32 - 60, W as i32, H as i32], |_, y, p| sandy(y, p));
+    let sky = b.frac([0, 0, W as i32, H as i32 / 2], |_, y, p| sandy(y, p));
     let (_, max, _, _) = debug::slopes(&mut rig);
     let f = cx.save(&b, "dunes");
     cx.record("dunes form on the floor", floor > 0.5 && sky < 0.002, format!("sand covers {:.0}% of the bottom strip, {:.2}% of the upper half", floor * 100.0, sky * 100.0), vec![f.clone()]);
@@ -359,10 +360,10 @@ fn check_glass(cx: &mut Ctx) {
     rig.run(300);
     let off = frame(&mut rig);
     let inner = shrink_rect([win[0], win[1] + 60, win[2], win[3]], 8);
-    let on_glass = on.frac(inner, |_, _, p| sand(p));
-    let left = off.frac(inner, |_, _, p| sand(p));
+    let on_glass = on.frac(inner, |_, y, p| sandy(y, p));
+    let left = off.frac(inner, |_, y, p| sandy(y, p));
     let sides = |img: &Img| {
-        img.count([win[0] - 500, win[3], win[0], H as i32], |_, _, p| sand(p)).0 + img.count([win[2], win[3], win[2] + 500, H as i32], |_, _, p| sand(p)).0
+        img.count([win[0] - 500, win[3], win[0], H as i32], |_, y, p| sandy(y, p)).0 + img.count([win[2], win[3], win[2] + 500, H as i32], |_, y, p| sandy(y, p)).0
     };
     let gained = sides(&off) as i64 - sides(&before) as i64;
     let frames = vec![cx.save(&on, "glass-pour"), cx.save(&off, "glass-after")];
@@ -429,12 +430,23 @@ fn check_dissolve(cx: &mut Ctx) {
     let (blue, _) = done.count(heap, |_, _, p| bluish(p));
     let empty = done.frac(win, not_bg);
     let f_done = cx.save(&done, "dissolve-heap");
-    cx.record(
-        "dissolve: the heap has the window's colours",
-        red > 400 && blue > 400 && empty < 0.01,
-        format!("{red} red and {blue} blue grain pixels in the heap, {:.2}% of the window area left", empty * 100.0),
-        vec![f_done],
-    );
+    if keeps_colours() {
+        cx.record(
+            "dissolve: the heap has the window's colours",
+            red > 400 && blue > 400 && empty < 0.01,
+            format!("{red} red and {blue} blue grain pixels in the heap, {:.2}% of the window area left", empty * 100.0),
+            vec![f_done],
+        );
+    } else {
+        // A limited-palette sand style draws every grain in its own few colours.
+        let (heaped, _) = done.count(heap, |_, y, p| sandy(y, p));
+        cx.record(
+            "dissolve: the window lands as a heap (colours flattened by the sand style)",
+            heaped > 20_000 && empty < 0.01,
+            format!("{heaped} sand pixels in the heap area, {:.2}% of the window area left", empty * 100.0),
+            vec![f_done],
+        );
+    }
 }
 
 fn check_gravity(cx: &mut Ctx) {
@@ -443,6 +455,8 @@ fn check_gravity(cx: &mut Ctx) {
     rig.run(300);
     let y0 = 20;
     let grains: Vec<(i32, i32, u32)> = (200..1200).map(|x| (x, y0, OCC | 0x40E0E0)).collect();
+    // Styles that recolour grains: find them by what changed from this frame.
+    let base = (!keeps_colours()).then(|| frame(&mut rig));
     rig.edit(|g| {
         g.insert(&grains);
     });
@@ -455,7 +469,11 @@ fn check_gravity(cx: &mut Ctx) {
     for tenth in 1..=10 {
         rig.run(6);
         let f = frame(&mut rig);
-        let y = f.median_y([400, 0, 2400, H as i32], cyan).unwrap_or(y0 * c);
+        let y = match &base {
+            None => f.median_y([400, 0, 2400, H as i32], cyan),
+            Some(base) => median_y_changed(&f, base, [400, 0, 2400, H as i32]),
+        }
+        .unwrap_or(y0 * c);
         d.push(y - y0 * c);
         if tenth == 5 {
             shot = Some(cx.save(&f, "gravity-0.5s"));
@@ -490,7 +508,7 @@ fn check_avalanche(cx: &mut Ctx) {
     let moved = rig.run(60);
     let f = frame(&mut rig);
     let (_, max, _, _) = debug::slopes(&mut rig);
-    let tower = f.frac([W as i32 / 2 - 40, 0, W as i32 / 2 + 40, H as i32 / 3], |_, _, p| sand(p));
+    let tower = f.frac([W as i32 / 2 - 40, 0, W as i32 / 2 + 40, H as i32 / 3], |_, y, p| sandy(y, p));
     let shot = cx.save(&f, "avalanche");
     cx.record(
         "avalanche: a tall column slumps into a heap",
@@ -1043,6 +1061,17 @@ pub fn main(args: &[String]) -> i32 {
                     return 2;
                 }
             },
+            // --- sand style ---
+            "--sand-style" => match it.next().and_then(|s| crate::config::SandStyle::parse(s)) {
+                Some(v) => {
+                    let _ = SAND.set(v);
+                }
+                None => {
+                    eprintln!("validate: --sand-style {}", crate::config::SandStyle::names());
+                    return 2;
+                }
+            },
+            // --- end sand style ---
             _ => {
                 eprintln!("usage: sand-desktop validate [--live] [--vision] [--only SUBSTRING] [--style smooth|pixel|ascii|mono|term|cutout|comic] [--out DIR]");
                 return 2;
@@ -1072,7 +1101,7 @@ pub fn main(args: &[String]) -> i32 {
     let want = |name: &str| only.as_deref().is_none_or(|o| name.contains(o));
     let t = Instant::now();
     type Run = fn(&mut Ctx);
-    let offscreen: [(&str, Run); 8] = [
+    let offscreen: [(&str, Run); 9] = [
         ("dunes", check_dunes),
         ("glass", check_glass),
         ("dissolve", check_dissolve),
@@ -1081,6 +1110,7 @@ pub fn main(args: &[String]) -> i32 {
         ("ants", check_ants),
         ("theme", check_theme),
         ("persist", check_persist),
+        ("sand-switch", check_sand_switch),
     ];
     for (name, f) in offscreen {
         if want(name) {
@@ -1103,3 +1133,77 @@ pub fn main(args: &[String]) -> i32 {
     }
     if failed > 0 { 1 } else { 0 }
 }
+
+// --- sand style ---
+
+/// The sand style every rig uses (`--sand-style`).
+static SAND: std::sync::OnceLock<crate::config::SandStyle> = std::sync::OnceLock::new();
+
+fn sand_style() -> crate::config::SandStyle {
+    *SAND.get().unwrap_or(&crate::config::SandStyle::Normal)
+}
+
+/// Whether the sand style keeps grain colours apart (red stays red, blue stays blue).
+fn keeps_colours() -> bool {
+    crate::sand::keeps_colours(sand_style())
+}
+
+/// Sand at row `y`: the warm default colours in the normal style (exactly `sand`); in other
+/// styles, which may recolour it, anything clearly off the fake desktop.
+fn sandy(y: i32, p: [u8; 3]) -> bool {
+    if sand_style() == crate::config::SandStyle::Normal {
+        return sand(p);
+    }
+    let q = fake_bg(y);
+    (0..3).any(|k| p[k].abs_diff(q[k]) > 12)
+}
+
+/// Median row of the pixels in `r` that changed from `base` (falling grains in styles that
+/// recolour them).
+fn median_y_changed(img: &Img, base: &Img, r: Rect) -> Option<i32> {
+    let mut ys = Vec::new();
+    for y in r[1]..r[3] {
+        for x in r[0]..r[2] {
+            let (p, q) = (img.px(x, y), base.px(x, y));
+            if (0..3).any(|k| p[k].abs_diff(q[k]) > 30) {
+                ys.push(y);
+            }
+        }
+    }
+    if ys.is_empty() { None } else { Some(ys[ys.len() / 2]) }
+}
+
+/// `ctl sand`: switch the sand style on a settled field the way the ctl handler does (save the
+/// style, new render params, redraw) through every style and back; the grains must not change,
+/// each style must redraw differently, and normal must come back pixel for pixel.
+fn check_sand_switch(cx: &mut Ctx) {
+    use crate::config::SandStyle;
+    let (mut rig, _) = rig(0x5eed_0006);
+    rig.run(1500);
+    let set = |rig: &mut Rig, s: SandStyle| {
+        rig.cfg.sand_style = s;
+        crate::persist::save_sand_style(s);
+        rig.sim.set_render_params(&rig.gpu, &rig.cfg, &Palette::load(), rig.cfg.cell_px as f32, false);
+    };
+    set(&mut rig, SandStyle::Normal);
+    let a = frame(&mut rig);
+    let cells = rig.sim.read_grid_blocking(&rig.gpu);
+    let mut same = Vec::new();
+    for s in SandStyle::ALL.into_iter().skip(1) {
+        set(&mut rig, s);
+        if frame(&mut rig).diff(&a, [0, 0, W as i32, H as i32], 0) < 0.01 {
+            same.push(s.name());
+        }
+    }
+    let kept = crate::persist::load_sand_style() == Some(SandStyle::ALL[SandStyle::ALL.len() - 1]);
+    set(&mut rig, SandStyle::Normal);
+    let back = frame(&mut rig).diff(&a, [0, 0, W as i32, H as i32], 0);
+    let untouched = rig.sim.read_grid_blocking(&rig.gpu) == cells;
+    cx.record(
+        "sand style: switching redraws, keeps the grains, and normal comes back exactly",
+        same.is_empty() && kept && back == 0.0 && untouched,
+        format!("styles that looked like normal: {same:?}; saved style read back: {kept}; grains unchanged: {untouched}; {:.4}% pixels differ after switching back", back * 100.0),
+        vec![],
+    );
+}
+// --- end sand style ---

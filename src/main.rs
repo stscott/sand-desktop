@@ -9,6 +9,7 @@ mod creatures;
 mod colony;
 mod persist;
 mod quiet;
+mod sand;
 mod service;
 mod validate;
 
@@ -1047,6 +1048,24 @@ impl App {
                 }
                 format!("visitors {}\n", self.cfg.visitor_style.name())
             }
+            // --- sand style ---
+            ["sand", style] => {
+                self.cfg.sand_style = match *style {
+                    "toggle" => self.cfg.sand_style.next(),
+                    s => match config::SandStyle::parse(s) {
+                        Some(v) => v,
+                        None => return format!("error: sand {}|toggle\n", config::SandStyle::names()),
+                    },
+                };
+                // Display only: the grains are untouched; the style survives a restart.
+                persist::save_sand_style(self.cfg.sand_style);
+                for i in 0..self.outs.len() {
+                    self.update_render_params(i);
+                    self.wake(i);
+                }
+                format!("sand {}\n", self.cfg.sand_style.name())
+            }
+            // --- end sand style ---
             ["carve", x1, y1, x2, y2] => {
                 let p: Vec<f32> = [x1, y1, x2, y2].iter().filter_map(|s| s.parse().ok()).collect();
                 if p.len() != 4 || self.outs.is_empty() {
@@ -2002,6 +2021,10 @@ fn run() -> i32 {
     // `ctl visitors <style>` likewise.
     if let Some(s) = persist::load_visitor_style() {
         app.cfg.visitor_style = s;
+    }
+    // `ctl sand <style>` likewise.
+    if let Some(s) = persist::load_sand_style() {
+        app.cfg.sand_style = s;
     }
     for s in creatures::REGISTRY {
         app.schedule_visit(s.name);

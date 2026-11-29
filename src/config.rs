@@ -118,6 +118,12 @@ pub struct Config {
     pub gpu_busy_mem_mb: u64,
     /// Optional substring of the GPU adapter name to use (empty = automatic).
     pub adapter: String,
+    // --- sand style (`sand_style`, `ctl sand`) ---
+    /// How the sand itself is drawn (display only; grains keep their colours).
+    pub sand_style: SandStyle,
+    /// Sand pixel style: block size in sand cells (ascii character cells are 2 blocks wide).
+    pub sand_pixel: u32,
+    // --- end sand style ---
     /// The whole config file, for creature-specific keys.
     #[serde(skip)]
     pub raw: toml::Table,
@@ -161,6 +167,8 @@ impl Default for Config {
             gpu_busy_pct: 40,
             gpu_busy_mem_mb: 2000,
             adapter: String::new(),
+            sand_style: SandStyle::Normal,
+            sand_pixel: 3,
             raw: toml::Table::new(),
         }
     }
@@ -207,6 +215,7 @@ impl Config {
         cfg.visitor_pixel = cfg.visitor_pixel.clamp(1, 16);
         cfg.visitor_fps = cfg.visitor_fps.clamp(0.0, 60.0);
         cfg.gpu_busy_pct = cfg.gpu_busy_pct.clamp(5, 100);
+        cfg.sand_pixel = cfg.sand_pixel.clamp(1, 8);
         cfg
     }
 
@@ -311,3 +320,39 @@ impl Palette {
         p
     }
 }
+
+// --- sand style (`sand_style`, `ctl sand`) ---
+
+/// How the sand is drawn (`sand_style`, `ctl sand`). Display only: grains keep their colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandStyle {
+    #[default]
+    Normal,
+}
+
+impl SandStyle {
+    /// Every style, in `ctl sand toggle` order.
+    pub const ALL: [SandStyle; 1] = [SandStyle::Normal];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SandStyle::Normal => "normal",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.name() == s)
+    }
+
+    /// The next style in `ALL`, wrapping around.
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+    }
+
+    /// `a|b|c`, for usage messages.
+    pub fn names() -> String {
+        Self::ALL.map(|s| s.name()).join("|")
+    }
+}
+// --- end sand style ---

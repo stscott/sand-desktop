@@ -29,6 +29,10 @@ pub struct Gpu {
     render_layout: wgpu::PipelineLayout,
     /// The visitor style the render pipelines are built for (set with the render params).
     visitor_style: std::cell::Cell<crate::config::VisitorStyle>,
+    /// The sand style's shader addendum ("" = normal; set with the render params), and the
+    /// one the render pipelines were built with.
+    sand_src: std::cell::RefCell<String>,
+    built_sand_src: String,
     sampler: wgpu::Sampler,
 }
 
@@ -259,6 +263,8 @@ impl Gpu {
             extract_pipeline,
             render_pipelines: None,
             visitor_style: Default::default(),
+            sand_src: Default::default(),
+            built_sand_src: String::new(),
             render_layout,
             sampler,
         }
@@ -269,10 +275,14 @@ impl Gpu {
     /// changes: each style's shader holds only its own drawing path).
     fn render_pipelines(&mut self, format: wgpu::TextureFormat) -> [wgpu::RenderPipeline; 4] {
         let style = self.visitor_style.get();
-        if self.render_pipelines.as_ref().map(|p| (p.0, p.1)) != Some((format, style)) {
+        let sand_changed = *self.sand_src.borrow() != self.built_sand_src;
+        if sand_changed || self.render_pipelines.as_ref().map(|p| (p.0, p.1)) != Some((format, style)) {
+            self.built_sand_src = self.sand_src.borrow().clone();
+            let mut src = crate::creatures::shader_source(include_str!("render.wgsl"), style);
+            src.push_str(&self.built_sand_src);
             let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("render"),
-                source: wgpu::ShaderSource::Wgsl(crate::creatures::shader_source(include_str!("render.wgsl"), style).into()),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
             });
             let make = |vs: &str, fs: &str, blend: Option<wgpu::BlendState>| {
                 self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -303,7 +313,7 @@ impl Gpu {
             };
             let pre = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
             let p = [
-                make("vs", "fs", None),
+                make("vs", crate::sand::entry_point(&self.built_sand_src), None),
                 make("vs_creature", "fs_creature", pre),
                 make("vs_particle", "fs_particle", pre),
                 make("vs_ant", "fs_ant", pre),
@@ -624,6 +634,10 @@ impl Sim {
         gpu.queue.write_buffer(&self.render_params, 0, bytemuck::bytes_of(&p));
         gpu.queue.write_buffer(&self.pane_params, 0, bytemuck::bytes_of(&p));
         gpu.visitor_style.set(cfg.visitor_style);
+        let sand = crate::sand::shader_addendum(cfg, pal);
+        if *gpu.sand_src.borrow() != sand {
+            *gpu.sand_src.borrow_mut() = sand;
+        }
         let block = cell_phys * cfg.visitor_pixel as f32;
         let mut style = [0.0; 12 + 64];
         // Cutout and comic are drawn at full resolution: creatures' simplified drawing on a 1 px
