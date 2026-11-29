@@ -1044,13 +1044,7 @@ fn crt_creature(p: vec2<f32>, s: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
-// ---- blueprint style --------------------------------------------------------------------
-// Thin glowing lines in the theme accent, no fill: the smooth drawing sampled on two rings
-// around the pixel; a line wherever the ring crosses the silhouette or a boundary between
-// colour regions (inner ring: the bright ~2 px core; outer ring: the soft glow), and a faint
-// tint inside the silhouette.
-
-// The ring sample `k` (0: the pixel; 1-8: radius 1.1 px; 9-16: radius 3.2 px).
+// The ring sample `k` (0: the pixel; 1-8: radius r1; 9-16: radius r2, turned half a step).
 fn ring_off(k: u32, r1: f32, r2: f32) -> vec2<f32> {
     if k == 0u {
         return vec2<f32>(0.0);
@@ -1059,37 +1053,101 @@ fn ring_off(k: u32, r1: f32, r2: f32) -> vec2<f32> {
     return vec2<f32>(cos(a), sin(a)) * select(r1, r2, k > 8u);
 }
 
+// ---- blueprint style --------------------------------------------------------------------
+// Thin glowing lines in the theme accent over a dark fill. The smooth drawing (the final
+// composited creature, so a part behind a nearer one only shows where it shows in colour) is
+// sampled at the pixel and on two rings of 8 (1.1 and 3.2 px, same directions); a line wherever
+// the inner ring crosses the silhouette (coverage at half its local peak, so a fading emote
+// fades out) or a boundary between colour regions (the outer ring: the soft glow).
+// - A colour step only counts where the outer sample beyond it is inside too, so the dark rim
+//   the art paints inside its silhouette doesn't double the silhouette line.
+// - The threshold is relative to brightness (dark-on-dark details still draw).
+// - A soft boundary (a blurred muzzle patch) draws along its middle: where the pixel's colour
+//   is half way between two strongly different outer samples on either side.
+// Fine texture (fur noise, rust) stays under the thresholds and reads as fill.
+
+// The ring sample `k` (0: the pixel; 1-8: radius 1.1 px; 9-16: radius 3.2 px, same directions).
+fn bp_off(k: u32) -> vec2<f32> {
+    if k == 0u {
+        return vec2<f32>(0.0);
+    }
+    let a = f32((k - 1u) & 7u) * 0.7853982;
+    return vec2<f32>(cos(a), sin(a)) * select(1.1, 3.2, k > 8u);
+}
+
+// Colour contrast, relative to how bright the pair is.
+fn bp_contrast(a: vec3<f32>, b: vec3<f32>) -> f32 {
+    return length(a - b) / (0.3 + max(luma(a), luma(b)));
+}
+
+// Coverage of a line `w` px wide at distance `d` px, antialiased over a pixel.
+fn bp_core(d: f32, w: f32) -> f32 {
+    return 1.0 - smoothstep(0.5 * w - 0.5, 0.5 * w + 0.5, d);
+}
+
 fn blueprint_creature(p: vec2<f32>) -> vec4<f32> {
-    var c0 = vec3<f32>(0.0);
-    var in0 = false;
-    var line = 0.0;
-    var glow = 0.0;
+    var col: array<vec3<f32>, 17>;
+    var al: array<f32, 17>;
+    var amax = 0.0;
     // One `creature_at` call site in a loop the driver can't unroll (u.style.w is 0).
     for (var k = 0u; k < 17u + u32(u.style.w); k++) {
-        let s = creature_at(p + ring_off(k, 1.1, 3.2));
-        let inside = s.a >= 0.5;
-        let c = unpremul(s);
-        if k == 0u {
-            c0 = c;
-            in0 = inside;
-            continue;
+        let s = creature_at(p + bp_off(k));
+        col[k] = unpremul(s);
+        al[k] = s.a;
+        amax = max(amax, s.a);
+    }
+    if amax < 0.02 {
+        return vec4<f32>(0.0);
+    }
+    let th = 0.5 * amax;
+    let in0 = al[0] >= th;
+    var line = 0.0;
+    var glow = 0.0;
+    var soft = 0.0;
+    // Texture (fur, grain, rust) rather than boundaries: a boundary or two change the colour
+    // at a few places round the inner ring, texture at most of them.
+    var changes = 0.0;
+    for (var j = 0u; j < 8u; j++) {
+        changes += smoothstep(0.06, 0.14, length(col[1u + j] - col[1u + ((j + 1u) & 7u)]));
+    }
+    let clean = 1.0 - smoothstep(6.0, 7.8, changes);
+    for (var j = 0u; j < 8u; j++) {
+        let i1 = al[1u + j] >= th;
+        let i2 = al[9u + j] >= th;
+        var e1 = select(0.0, 1.0, i1 != in0);
+        var e2 = select(0.0, 1.0, i2 != in0);
+        if in0 && i1 && i2 {
+            let jump = length(col[1u + j] - col[0]);
+            e1 = smoothstep(0.12, 0.26, jump) * clean;
         }
-        var e = select(0.0, 1.0, inside != in0);
-        if inside && in0 {
-            // A colour-region boundary: a clear step in colour, not a soft shading ramp.
-            e = max(e, 0.85 * smoothstep(0.12, 0.26, length(c - c0)));
+        if in0 && i2 {
+            let jump = length(col[9u + j] - col[0]);
+            e2 = max(e2, 0.5 * smoothstep(0.12, 0.26, jump) * clean);
         }
-        if k <= 8u {
-            line += e;
-        } else {
-            glow += e;
+        line += e1;
+        glow += e2;
+        // A soft boundary across the axis j / j + 4 (each axis once).
+        let o = (j + 4u) & 7u;
+        if j < 4u && in0 && i1 && i2 && al[1u + o] >= th && al[9u + o] >= th {
+            let a = col[9u + o];
+            let ab = col[9u + j] - a;
+            let v = dot(col[0] - a, ab) / max(dot(ab, ab), 1e-5);
+            let vl = dot(col[1u + o] - a, ab) / max(dot(ab, ab), 1e-5);
+            let vr = dot(col[1u + j] - a, ab) / max(dot(ab, ab), 1e-5);
+            let mono = select(0.0, 1.0, vl <= v + 0.05 && v <= vr + 0.05);
+            soft = max(soft, smoothstep(0.3, 0.5, sqrt(dot(ab, ab))) * (1.0 - smoothstep(0.15, 0.25, abs(v - 0.5))) * mono);
         }
     }
-    let core = clamp(line / 2.0, 0.0, 1.0);
-    let halo = clamp(glow / 3.0, 0.0, 1.0);
-    let a = max(max(core, 0.32 * halo), select(0.0, 0.08, in0)) * u.opacity;
-    let col = mix(u.accent.rgb, vec3<f32>(1.0), 0.45 * core * core);
-    return vec4<f32>(col * a, a);
+    let core = max(clamp(line / 2.0, 0.0, 1.0), 0.85 * soft);
+    let halo = max(clamp(glow / 3.0, 0.0, 1.0), 0.5 * soft);
+    let fade = smoothstep(0.02, 0.5, amax) * u.opacity;
+    let la = max(core, 0.32 * halo) * fade;
+    let lc = mix(u.accent.rgb, vec3<f32>(1.0), 0.45 * core * core);
+    // A dark fill inside hides whatever is behind the creature.
+    let paper = select(u.ink.rgb, u.paper.rgb, luma(u.paper.rgb) < luma(u.ink.rgb));
+    let fa = 0.86 * clamp(al[0] / amax, 0.0, 1.0) * fade;
+    let fc = mix(paper, u.accent.rgb, 0.1);
+    return vec4<f32>(lc * la + fc * fa * (1.0 - la), la + fa * (1.0 - la));
 }
 
 // ---- woodcut style ----------------------------------------------------------------------
@@ -1765,6 +1823,18 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
         let spike = (exp(-q.y * in.half * 1.6) * max(1.0 - q.x / 2.4, 0.0) + exp(-q.x * in.half * 1.6) * max(1.0 - q.y / 2.4, 0.0)) * 0.5;
         let a = clamp(core + spike, 0.0, 1.0) * u.opacity;
         return vec4<f32>(mix(in.col, vec3<f32>(1.0), core * 0.5) * a, a);
+    }
+    if m == STYLE_BLUEPRINT {
+        // Blueprint: a heart as a glowing outline over a faint tint, a grain as a small dot.
+        if in.heart == 1u {
+            let dp = abs(d) * in.half;
+            let core = bp_core(dp, 1.6);
+            let a = max(max(core, 0.3 * exp(-max(dp - 0.8, 0.0) / 2.2)), select(0.0, 0.1, d < 0.0)) * in.alpha;
+            return vec4<f32>(mix(in.col, vec3<f32>(1.0), 0.45 * core * core) * a, a);
+        }
+        let rd = clamp(0.5 * in.half, 0.6, 1.3);
+        let a = (1.0 - smoothstep(rd - 0.5, rd + 0.5, length(in.uv) * in.half)) * u.opacity;
+        return vec4<f32>(in.col * a, a);
     }
     if m == 1u || m == 3u || m == STYLE_TERM || m == STYLE_CRT {
         // Pixel, mono, term and crt style: one flat sample per block, hard edges.
