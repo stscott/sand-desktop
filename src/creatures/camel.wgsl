@@ -250,7 +250,7 @@ fn fs_camel(p: vec2<f32>) -> vec4<f32> {
         let base = sk + vec2<f32>(f * yaw * sr * 0.42, -sr * 0.28);
         let ec = base + vec2<f32>(side * sr * 0.42 * (1.0 - abs(yaw)), 0.0);
         let dey = sd_ellipse(p, ec, vec2<f32>(er, er * 0.8));
-        if pix {
+        if styled_eyes() {
             // Pixel style: whole blocks, a dark heavy lid over the top row, the pupil below it
             // toward the nose; shut, a dark line.
             if vis > 0.5 {

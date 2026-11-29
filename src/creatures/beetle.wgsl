@@ -196,7 +196,7 @@ fn fs_beetle(p: vec2<f32>) -> vec4<f32> {
     let mode = rig.eye.w;
     let er0 = select(3.6, 4.4, mode > 2.5);
     let dey = sd_circle(l, ey, er0);
-    if pix {
+    if pix || (styled_eyes() && !(mode > 0.5 && mode < 1.5)) {
         // Pixel style: a block-grid eye with a whole-block pupil and glint; straining is a dark
         // >, dizzy a pupil circling the corners.
         let es = rig.body.xy + s * rot(vec2<f32>(ey.x * fs, ey.y * rig.misc.y), sg * rig.body.z);

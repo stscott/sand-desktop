@@ -203,7 +203,7 @@ fn fs_ostrich(p: vec2<f32>) -> vec4<f32> {
         let blink = rig.misc.z;
         let ry = max(er * (1.0 - 0.95 * blink), 0.6);
         let dey = sd_ellipse(p, e.xy, vec2<f32>(er * 0.92, ry));
-        if pix {
+        if styled_eyes() {
             // Pixel style: a block-grid eye, the pupil following its gaze.
             let look = rig.tusk.xy / max(0.25 * er, 1e-3);
             let ep = px_eye(p, e.xy, er, look, vec3<f32>(0.98, 0.97, 0.95), vec3<f32>(0.03), blink, skin * 0.8);

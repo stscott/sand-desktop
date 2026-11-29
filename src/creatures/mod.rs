@@ -117,6 +117,7 @@ pub fn shader_source(base: &str, style: crate::config::VisitorStyle) -> String {
         V::Crt => "crt_creature(in.px, pixel_creature(in.px))",
         V::Blueprint => "blueprint_creature(in.px)",
         V::Woodcut => "woodcut_creature(in.px)",
+        V::Clay => "clay_creature(in.px)",
     };
     s += &format!("\n@fragment\nfn fs_creature(in: CreatureOut) -> @location(0) vec4<f32> {{\n    return {body};\n}}\n");
     let mut dispatch = String::from("fn creature_at(p: vec2<f32>) -> vec4<f32> {\n    switch rig.on {\n");
@@ -868,6 +869,8 @@ impl PoseClock {
         match cfg.visitor_style {
             V::Smooth => 0.0,
             V::Cutout if cfg.visitor_fps <= 0.0 => 10.0,
+            // Stop-motion: clay steps at 12 fps unless `visitor_fps` says otherwise.
+            V::Clay if cfg.visitor_fps <= 0.0 => 12.0,
             _ => cfg.visitor_fps,
         }
     }

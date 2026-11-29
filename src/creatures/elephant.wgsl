@@ -159,7 +159,7 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
 
     // Eye with a highlight; it blinks. Pixel style: a dark block eye with a 1-block glint.
     let er = rig.eye.z;
-    if pixel_style() {
+    if styled_eyes() {
         let e = px_eye(p, rig.eye.xy, er, vec2<f32>(-facing, -1.0), vec3<f32>(0.08, 0.06, 0.07), vec3<f32>(0.95), rig.misc.z, body * 0.8);
         col = select(col, e, e.a > 0.0);
         return col;

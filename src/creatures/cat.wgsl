@@ -46,7 +46,7 @@ fn cat_eye(col: vec4<f32>, p: vec2<f32>, c: vec2<f32>, r: f32, f: f32, coat: vec
     }
     let w = rig.tusk.w;
     let lid = max(rig.misc.z, rig.tusk.z);
-    if pixel_style() {
+    if styled_eyes() {
         // Pixel style: a block-grid iris with a whole-block pupil following its gaze.
         let e = px_eye(p, c, r, rig.tusk.xy / max(0.25 * r, 1e-3), rig.tip_col.rgb, vec3<f32>(0.03), lid, coat * 0.92);
         return select(col, e, e.a > 0.0);

@@ -200,7 +200,7 @@ fn fs_anteater(p: vec2<f32>) -> vec4<f32> {
     // dark block eye with a white glint up front; startled, a white eye with a dark pupil.
     let er = rig.eye.z * (1.0 + 0.5 * h.w);
     let ry = max(er * (1.0 - 0.95 * rig.misc.z), 0.6);
-    if pix {
+    if styled_eyes() {
         let look = vec2<f32>(f, -1.0);
         var e: vec4<f32>;
         if h.w > 0.5 {

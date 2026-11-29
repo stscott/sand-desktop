@@ -16,11 +16,12 @@ pub enum VisitorStyle {
     Crt,
     Blueprint,
     Woodcut,
+    Clay,
 }
 
 impl VisitorStyle {
     /// Every style, in `ctl visitors toggle` order; the index is the shader's style number.
-    pub const ALL: [VisitorStyle; 10] = [
+    pub const ALL: [VisitorStyle; 11] = [
         VisitorStyle::Smooth,
         VisitorStyle::Pixel,
         VisitorStyle::Ascii,
@@ -31,6 +32,7 @@ impl VisitorStyle {
         VisitorStyle::Crt,
         VisitorStyle::Blueprint,
         VisitorStyle::Woodcut,
+        VisitorStyle::Clay,
     ];
 
     pub fn name(self) -> &'static str {
@@ -45,6 +47,7 @@ impl VisitorStyle {
             VisitorStyle::Crt => "crt",
             VisitorStyle::Blueprint => "blueprint",
             VisitorStyle::Woodcut => "woodcut",
+            VisitorStyle::Clay => "clay",
         }
     }
 
@@ -54,7 +57,7 @@ impl VisitorStyle {
 
     /// Whether creatures draw their simplified pixel-art shapes (`pixel_style()` in the shaders).
     pub fn pixel_based(self) -> bool {
-        !matches!(self, VisitorStyle::Smooth | VisitorStyle::Blueprint | VisitorStyle::Woodcut)
+        !matches!(self, VisitorStyle::Smooth | VisitorStyle::Blueprint | VisitorStyle::Woodcut | VisitorStyle::Clay)
     }
 
     /// The next style in `ALL`, wrapping around.
@@ -128,7 +131,7 @@ pub struct Config {
     pub visitor_style: VisitorStyle,
     /// Pixel, mono, term and crt style: block size in sand cells; ascii character cells are 3 blocks wide.
     pub visitor_pixel: u32,
-    /// Every style but smooth: visitor poses step at this rate for a sprite feel (0 = every frame; cutout then steps at 10 fps).
+    /// Every style but smooth: visitor poses step at this rate for a sprite feel (0 = every frame; cutout then steps at 10 fps and clay at 12).
     pub visitor_fps: f32,
     // Visitor creatures read their own keys (`<name>_scale`, `<name>_visits_per_hour`, ...)
     // from the raw table via `Config::num`.

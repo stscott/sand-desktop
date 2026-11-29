@@ -471,6 +471,17 @@ fn px_snap(p: vec2<f32>) -> vec2<f32> {
     return (floor(p / b) + 0.5) * b;
 }
 
+// For creature shaders: whether eyes go through `px_eye` (every pixel-based style, and clay,
+// where it draws a glossy clay ball instead).
+fn styled_eyes() -> bool {
+    return PIXEL_STYLE || STYLE == STYLE_CLAY;
+}
+
+// For creature shaders: whether visitors are drawn as claymation (eyes as `px_eye` clay balls).
+fn clay_style() -> bool {
+    return STYLE == STYLE_CLAY;
+}
+
 // A pixel-style cartoon eye on the block grid, centred near `c` (px) with radius `r` (px): a
 // square of whole blocks (at least 2x2, corners cut from 4x4 up) in `white`, a pupil half as
 // wide (at least 1 block) toward `look` with a 1-block glint once it is 2 blocks, and `lid`
@@ -483,6 +494,9 @@ fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>,
     }
     if comic_style() {
         return comic_eye(p, c, r, look, lid, lid_col);
+    }
+    if STYLE == STYLE_CLAY {
+        return clay_eye(p, c, r, look, white, pupil, lid, lid_col);
     }
     let b = px_block();
     let n = max(2.0, round(2.0 * r / b));
@@ -1120,6 +1134,115 @@ fn woodcut_creature(p: vec2<f32>) -> vec4<f32> {
         col = key;
     }
     return vec4<f32>(col * a, a);
+}
+
+// ---- clay style -------------------------------------------------------------------------
+// Claymation: the smooth drawing sampled on two rings around a slightly wobbled point (a lumpy
+// silhouette fixed to the creature), with fake normals from the coverage and brightness
+// gradient lit by one strong studio light: a broad soft highlight, darker rounded edges with a
+// little subsurface warmth, thumbprint dents and a small soft speculars on muted, plasticine
+// colours. Eyes are glossy clay balls (`clay_eye`, through `px_eye`).
+
+fn clay_hash2(i: vec2<f32>) -> f32 {
+    let v = vec2<u32>(vec2<i32>(i) + vec2<i32>(4096));
+    return f32(hash(v.x * 73856093u ^ v.y * 19349663u) & 0xffffu) / 65535.0;
+}
+
+// Smooth value noise, 0..1.
+fn clay_noise(x: vec2<f32>) -> f32 {
+    let i = floor(x);
+    let f = fract(x);
+    let w = f * f * (3.0 - 2.0 * f);
+    let a = mix(clay_hash2(i), clay_hash2(i + vec2<f32>(1.0, 0.0)), w.x);
+    let b = mix(clay_hash2(i + vec2<f32>(0.0, 1.0)), clay_hash2(i + vec2<f32>(1.0, 1.0)), w.x);
+    return mix(a, b, w.y);
+}
+
+// A glossy clay-ball eye of radius `r` at `c` (see `px_eye` for the arguments): a shaded ball
+// in `white` with a dot pupil toward `look` (a beady eye: no pupil), a soft specular, and the
+// lid covering it from the top (shut: a lid-coloured ball with a crease).
+fn clay_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>, pupil: vec3<f32>, lid: f32, lid_col: vec3<f32>) -> vec4<f32> {
+    let rr = max(r, 1.5);
+    let q = (p - c) / rr;
+    let d2 = dot(q, q);
+    if d2 > 1.0 {
+        return vec4<f32>(0.0);
+    }
+    let n = vec3<f32>(q, sqrt(1.0 - d2));
+    let l = normalize(vec3<f32>(-0.5, -0.7, 0.6));
+    let shade = 0.55 + 0.5 * max(dot(n, l), 0.0);
+    let beady = luma(pupil) > luma(white);
+    // A dark iris ball (a pug's) is lifted so it stands out from a dark mask round it.
+    let w = white * max(1.0, 0.3 / max(luma(white), 0.02));
+    var col = select(w, white * 0.8 + 0.05, beady);
+    let lk = select(look / max(length(look), 1e-3), vec2<f32>(0.0), length(look) < 1e-3);
+    if !beady && length(q - 0.35 * lk) < 0.45 {
+        col = pupil;
+    }
+    let cl = clamp(lid, 0.0, 1.0);
+    if cl > 0.85 {
+        col = lid_col;
+        if abs(q.y - 0.15) < 0.12 {
+            col = lid_col * 0.45;
+        }
+    } else if q.y < -1.0 + 2.0 * cl {
+        col = lid_col;
+    }
+    col *= shade;
+    let sp = exp(-dot(q - vec2<f32>(-0.35, -0.42), q - vec2<f32>(-0.35, -0.42)) * 30.0);
+    col = mix(col, vec3<f32>(1.0), 0.85 * sp * step(cl, 0.85));
+    return vec4<f32>(col, 1.0);
+}
+
+fn clay_creature(p: vec2<f32>) -> vec4<f32> {
+    // Creature-fixed noise coordinates (follows its body as it walks).
+    let lp = p - rig.body.xy;
+    let wob = vec2<f32>(clay_noise(lp / 14.0), clay_noise(lp / 14.0 + vec2<f32>(17.3, 5.1))) - 0.5;
+    let q = p + 2.4 * wob;
+    var s0 = vec4<f32>(0.0);
+    var g = vec2<f32>(0.0);
+    var rim = 0.0;
+    for (var k = 0u; k < 17u + u32(u.style.w); k++) {
+        let o = ring_off(k, 2.5, 7.0);
+        let s = creature_at(q + o);
+        if k == 0u {
+            s0 = s;
+            if s.a < 0.02 {
+                break;
+            }
+            continue;
+        }
+        let inside = clamp(s.a, 0.0, 1.0);
+        // Height: coverage (rounded body), raised a little where brighter.
+        let h = inside * (0.75 + 0.25 * luma(unpremul(s)));
+        g += o / dot(o, o) * h;
+        if k > 8u {
+            rim += 1.0 - inside;
+        }
+    }
+    if s0.a < 0.02 {
+        return vec4<f32>(0.0);
+    }
+    let c = unpremul(s0);
+    // Thumbprint dents: the slope of a coarser noise.
+    let e = 0.5;
+    let dn = vec2<f32>(
+        clay_noise((lp + vec2<f32>(e, 0.0)) / 18.0) - clay_noise((lp - vec2<f32>(e, 0.0)) / 18.0),
+        clay_noise((lp + vec2<f32>(0.0, e)) / 18.0) - clay_noise((lp - vec2<f32>(0.0, e)) / 18.0),
+    ) / (2.0 * e) * 18.0;
+    let n = normalize(vec3<f32>(-g * 1.6 + 0.22 * dn, 1.0));
+    let l = normalize(vec3<f32>(-0.55, -0.7, 0.55));
+    let diff = max((dot(n, l) + 0.25) / 1.25, 0.0);
+    // Muted plasticine colour.
+    let base = mix(vec3<f32>(luma(c)), c, 0.78) * 0.94 + vec3<f32>(0.03, 0.015, 0.0);
+    let edge = clamp(rim / 8.0, 0.0, 1.0);
+    var col = base * (0.42 + 0.75 * diff);
+    // Rounded edges turn darker and warmer (light scattering through the clay).
+    col = mix(col, col * vec3<f32>(0.8, 0.55, 0.45) + base * vec3<f32>(0.12, 0.04, 0.0), edge * 0.7);
+    let h = normalize(l + vec3<f32>(0.0, 0.0, 1.0));
+    col += vec3<f32>(0.16) * pow(max(dot(n, h), 0.0), 18.0);
+    let a = clamp(s0.a, 0.0, 1.0) * u.opacity;
+    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
 }
 
 struct ParticleOut {
