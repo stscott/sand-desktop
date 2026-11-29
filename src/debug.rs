@@ -7,9 +7,9 @@ use crate::creatures::{Env, Particle, Rig as RigU, Zoo};
 use crate::gpu::{CreatureFrame, Gpu, Sim, StepParams};
 use crate::grid::{Grid, Rng};
 
-const W: u32 = 3840;
+pub(crate) const W: u32 = 3840;
 /// The live surface: 4K less the bar.
-const H: u32 = 2134;
+pub(crate) const H: u32 = 2134;
 
 struct Opts {
     scenario: String,
@@ -32,27 +32,27 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
-struct Rig {
-    gpu: Gpu,
-    sim: Sim,
-    cfg: Config,
+pub(crate) struct Rig {
+    pub(crate) gpu: Gpu,
+    pub(crate) sim: Sim,
+    pub(crate) cfg: Config,
     target: wgpu::Texture,
     readback: wgpu::Buffer,
-    wind_left: u32,
+    pub(crate) wind_left: u32,
     wins_px: Vec<[i32; 4]>,
-    heights: Vec<u32>,
-    colored: Vec<u32>,
-    rigu: RigU,
+    pub(crate) heights: Vec<u32>,
+    pub(crate) colored: Vec<u32>,
+    pub(crate) rigu: RigU,
     parts: Vec<Particle>,
-    ant_sprites: Vec<crate::colony::AntSprite>,
+    pub(crate) ant_sprites: Vec<crate::colony::AntSprite>,
     /// Creature frame time (SAND_FPS, default 60; live runs at the display rate, e.g. 120).
-    dt: f32,
+    pub(crate) dt: f32,
     /// Sim steps owed at `steps_per_sec`, whatever the frame rate (as live).
     step_acc: f32,
 }
 
 impl Rig {
-    fn new(cfg: Config, grid: &Grid) -> Rig {
+    pub(crate) fn new(cfg: Config, grid: &Grid) -> Rig {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -98,7 +98,7 @@ impl Rig {
         }
     }
 
-    fn set_windows(&mut self, px: &[[i32; 4]]) {
+    pub(crate) fn set_windows(&mut self, px: &[[i32; 4]]) {
         let c = self.cfg.cell_px as i32;
         self.wins_px = px.to_vec();
         let cells: Vec<[i32; 4]> = px.iter().map(|r| [r[0] / c, r[1] / c, r[2] / c, r[3] / c]).collect();
@@ -107,7 +107,7 @@ impl Rig {
 
     /// Run `steps` simulation steps, at most two per submitted frame as in the live loop.
     /// Returns how many block moves the movement counter saw.
-    fn run(&mut self, steps: u32) -> u64 {
+    pub(crate) fn run(&mut self, steps: u32) -> u64 {
         let mut moved = 0u64;
         let mut left = steps;
         while left > 0 {
@@ -125,11 +125,11 @@ impl Rig {
         moved
     }
 
-    fn gust(&mut self) {
+    pub(crate) fn gust(&mut self) {
         self.wind_left = self.cfg.wind_steps;
     }
 
-    fn edit(&mut self, f: impl FnOnce(&mut Grid)) {
+    pub(crate) fn edit(&mut self, f: impl FnOnce(&mut Grid)) {
         let data = self.sim.read_grid_blocking(&self.gpu);
         let mut g = Grid { w: self.sim.gw as i32, h: self.sim.gh as i32, data };
         f(&mut g);
@@ -138,7 +138,7 @@ impl Rig {
 
     /// One ant tick: queue the colony's ops, apply them and snapshot the colony (blocking),
     /// feed the results back.
-    fn ant_tick(&mut self, colony: &mut crate::colony::Colony, view: &mut Vec<u32>, rng: &mut Rng, flee: Option<(f32, f32, f32)>) {
+    pub(crate) fn ant_tick(&mut self, colony: &mut crate::colony::Colony, view: &mut Vec<u32>, rng: &mut Rng, flee: Option<(f32, f32, f32)>) {
         let (x0, y0, w, h) = (colony.x0, colony.y0, colony.w, colony.h);
         let ops = if view.len() == (w * h) as usize {
             let v = crate::colony::View { cells: view, x0, y0, w, h };
@@ -165,7 +165,7 @@ impl Rig {
 
     /// One live-like frame with a creature: a sim step, the creature update, its suck and
     /// heights readbacks (blocking here), like the main loop does asynchronously.
-    fn creature_frame(&mut self, zoo: &mut Zoo, rng: &mut Rng, pal: &Palette, dt: f32) {
+    pub(crate) fn creature_frame(&mut self, zoo: &mut Zoo, rng: &mut Rng, pal: &Palette, dt: f32) {
         let cell = self.cfg.cell_px as f32;
         let env = Env { heights: &self.heights, colored: &self.colored, cell, w_px: W as f32, h_px: H as f32 };
         let suck = zoo.update(dt, &env, rng);
@@ -199,8 +199,8 @@ impl Rig {
         }
     }
 
-    /// Render the current state and write it composited over a fake desktop.
-    fn snapshot(&mut self, path: &str) {
+    /// Render the current state composited over a fake desktop (RGB, W x H).
+    pub(crate) fn frame(&mut self) -> Vec<u8> {
         let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
         let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck: None, want_heights: false, ants: &self.ant_sprites, ant_ops: &[], ant_view: None };
         self.sim.frame(&mut self.gpu, Some(&self.target), None, wgpu::TextureFormat::Rgba8Unorm, 0, &sp, false, Some(&cf));
@@ -241,18 +241,34 @@ impl Rig {
             }
         }
         self.readback.unmap();
-        let file = std::fs::File::create(path).expect("create png");
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), W, H);
-        enc.set_color(png::ColorType::Rgb);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.write_header().unwrap().write_image_data(&img).unwrap();
+        img
+    }
+
+    /// Render the current state and write it composited over a fake desktop.
+    pub(crate) fn snapshot(&mut self, path: &str) {
+        let img = self.frame();
+        write_png(path, W, H, &img);
         eprintln!("wrote {path}");
     }
+}
+
+pub(crate) fn write_png(path: &str, w: u32, h: u32, rgb: &[u8]) {
+    let file = std::fs::File::create(path).expect("create png");
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(rgb).unwrap();
 }
 
 /// Steepest resting slope (degrees) measured over 8..24 columns, plus the 99th percentile,
 /// from the contiguous-from-the-floor column heights.
 fn slope_report(rig: &mut Rig) -> String {
+    let (xmax, max, p99, around) = slopes(rig);
+    format!("slope: max {max:.1} deg at column {xmax} (heights around: {around:?}), p99 {p99:.1} deg")
+}
+
+/// (column of the steepest slope, its angle, the 99th percentile angle, heights around it).
+pub(crate) fn slopes(rig: &mut Rig) -> (usize, f32, f32, Vec<f32>) {
     let data = rig.sim.read_grid_blocking(&rig.gpu);
     let (w, h) = (rig.sim.gw as usize, rig.sim.gh as usize);
     let heights: Vec<f32> = (0..w)
@@ -272,11 +288,11 @@ fn slope_report(rig: &mut Rig) -> String {
     let around: Vec<f32> = heights[xmax.saturating_sub(12)..(xmax + 13).min(w)].to_vec();
     angles.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let p99 = angles[angles.len() * 99 / 100];
-    format!("slope: max {max:.1} deg at column {xmax} (heights around: {around:?}), p99 {p99:.1} deg")
+    (xmax, max, p99, around)
 }
 
 /// A colourful synthetic window image (colour bars over a gradient) at cell resolution.
-fn test_image(cw: i32, ch: i32) -> Vec<u32> {
+pub(crate) fn test_image(cw: i32, ch: i32) -> Vec<u32> {
     let bars = [0xE04040u32, 0xE0A030, 0xE0E040, 0x40C060, 0x4090E0, 0x8050D0, 0xF0F0F0];
     let mut v = Vec::with_capacity((cw * ch) as usize);
     for y in 0..ch {

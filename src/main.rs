@@ -10,6 +10,7 @@ mod colony;
 mod persist;
 mod quiet;
 mod service;
+mod validate;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ptr::NonNull;
@@ -2043,11 +2044,12 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         Some("ctl") => bus::ctl_client(&args[1..]),
         Some("debug-render") => debug::main(&args[1..]),
+        Some("validate") => validate::main(&args[1..]),
         Some(cmd @ ("on" | "off" | "toggle")) => service::main(cmd),
         None | Some("run") => run(),
         _ => {
             eprintln!(
-                "usage: sand-desktop [run]\n       sand-desktop on|off|toggle\n       sand-desktop ctl draw on|off|toggle | layer front|behind|toggle | carve X1 Y1 X2 Y2 | pour X Y AMOUNT | dissolve ADDRESS|active | feed [AMOUNT|all] | visit NAME | pet | ants on|off|spawn|grow N | status | quit\n       sand-desktop debug-render --scenario NAME [--frames N] [--out PREFIX]"
+                "usage: sand-desktop [run]\n       sand-desktop on|off|toggle\n       sand-desktop ctl draw on|off|toggle | layer front|behind|toggle | carve X1 Y1 X2 Y2 | pour X Y AMOUNT | dissolve ADDRESS|active | feed [AMOUNT|all] | visit NAME | pet | ants on|off|spawn|grow N | status | quit\n       sand-desktop debug-render --scenario NAME [--frames N] [--out PREFIX]\n       sand-desktop validate [--live] [--vision] [--only NAME] [--out DIR]"
             );
             2
         }

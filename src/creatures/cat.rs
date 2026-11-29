@@ -412,10 +412,10 @@ impl Cat {
         }
     }
 
-    /// Where the hind paws kick (world px).
+    /// Where the hind paws kick (world px): under the hind paws at rest.
     fn kick_point(&self) -> V2 {
         let h = self.hips()[2];
-        self.world([h[0] + 16.0, 0.0])
+        self.world([h[0] - 4.0, 0.0])
     }
 }
 
@@ -551,8 +551,7 @@ impl Creature for Cat {
                         self.kicks += 1;
                         // Sand is raked from just in front of the hind paws (beside the hole, not
                         // out of it) and thrown back over it.
-                        let kp = self.kick_point();
-                        let p = [self.hole_x + self.fx.signum() * 90.0 * s, kp[1]];
+                        let p = self.kick_point();
                         let gy = env.ground(p[0]);
                         if self.kick_grains > 0 {
                             suck = Some(Suck { x: p[0] / env.cell, y: (gy + 5.0 * s) / env.cell, r: 24.0 * s / env.cell, max: self.kick_grains });

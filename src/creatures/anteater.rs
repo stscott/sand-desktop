@@ -1047,6 +1047,10 @@ impl Creature for Anteater {
         self.set(State::Rear);
     }
 
+    fn pets(&self) -> u32 {
+        self.pets
+    }
+
     fn ants(&mut self, seen: &AntSight) -> AntHunt {
         let c = seen.cell;
         let e = [(seen.entrance.0 as f32 + 0.5) * c, seen.entrance.1 as f32 * c];

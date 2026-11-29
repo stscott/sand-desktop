@@ -2,3 +2,4 @@
 # Local test renders and live screenshots (debug-render output, dev harnesses)
 /debug
 /screenshots
+/validate-out

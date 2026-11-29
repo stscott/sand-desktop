@@ -345,6 +345,39 @@ journalctl --user -u sand-desktop             # log
 
 Build by hand: `cargo build --release` (binary at `target/release/sand-desktop`).
 
+## Validation
+
+`sand-desktop validate` checks every feature by looking at what it draws:
+
+```
+sand-desktop validate                  # offscreen checks (about 2 minutes)
+sand-desktop validate --live           # plus checks on the real desktop (about 2 more minutes)
+sand-desktop validate --vision         # plus a local vision model's opinion on some frames
+sand-desktop validate --only cat       # just the checks whose name contains "cat"
+```
+
+- **Offscreen** (the real shaders on a fake desktop, with built-in defaults rather than your
+  config): dunes form and settle to the angle of repose, a settled field stops changing, sand
+  slides off a window, a dissolving window keeps its image and crumbles from the bottom into
+  a heap of its own colours with nothing left hanging, falling sand accelerates, a tall column
+  slumps, ants dig visible tunnels, palette grains follow the theme, saved sand comes back
+  pixel-identical, and every visitor is drawn, changes the sand, can be petted (where it
+  can), and leaves; the elephant eats the window-coloured grains.
+- **Live** (`--live`, needs Hyprland, `foot`, `mpv` and `grim`, and the service stopped:
+  `sand-desktop off`): a second instance runs on a free workspace with visitors off. It checks
+  that sand is drawn over a real window and slides off it, the dunes sit in front of a window
+  that reaches into them, a settled screen stops changing, in behind mode sand passes behind
+  the window and shows again when switched back, fullscreen hides the sand, and a real
+  window dissolves from the bottom into a heap of its colours.
+- **Vision** (`--vision`): asks a vision model in ollama yes/no questions about frames that
+  pixel rules can't judge, such as whether each visitor reads as its animal or a dissolve
+  looks like a picture breaking into sand. `SAND_VISION_MODEL` (default `gemma4-abl:12b`) and
+  `SAND_VISION_URL` (default `http://localhost:11434`) pick the model.
+
+Each check prints PASS or FAIL with its measurements; frames and `report.md` go to
+`validate-out/` (`--out DIR`). The exit status is 1 if anything failed. `SAND_ADAPTER` keeps
+the offscreen renders on a given GPU.
+
 ## Limitations
 
 - Hyprland emits no event while a window is dragged or moved by a dispatcher. Tracking starts
