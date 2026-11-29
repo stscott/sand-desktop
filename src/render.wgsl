@@ -226,6 +226,9 @@ struct Rig {
     dark_col: vec4<f32>,
     ear_col: vec4<f32>,
     tip_col: vec4<f32>,
+    // Leg joints (knee or hock) for legs 0..3: knees[0].xy, knees[0].zw, knees[1].xy, knees[1].zw.
+    // All zero: the legs are drawn straight.
+    knees: array<vec4<f32>, 2>,
 };
 
 struct Particle {
@@ -307,6 +310,23 @@ fn sd_cone(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, r1: f32, r2: f32) -> f32 {
 fn smin(a: f32, b: f32, k: f32) -> f32 {
     let h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
     return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+// A leg's joint: the creature's knee, or the hip-foot midpoint if it set none.
+fn leg_knee(i: u32) -> vec2<f32> {
+    let k = rig.knees[i / 2u];
+    let v = select(k.zw, k.xy, i % 2u == 0u);
+    if v.x == 0.0 && v.y == 0.0 {
+        return mix(rig.legs[i].xy, rig.legs[i].zw, 0.5);
+    }
+    return v;
+}
+
+// Leg `i` as two tapered segments, hip to joint to foot, smoothly joined at the joint.
+fn sd_leg(p: vec2<f32>, i: u32, r_hip: f32, r_foot: f32) -> f32 {
+    let k = leg_knee(i);
+    let rk = mix(r_hip, r_foot, 0.55);
+    return smin(sd_cone(p, rig.legs[i].xy, k, r_hip, rk), sd_cone(p, k, rig.legs[i].zw, rk, r_foot), 0.3 * rk);
 }
 
 fn cov(d: f32) -> f32 {

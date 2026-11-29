@@ -167,7 +167,7 @@ fn fs_cat(p: vec2<f32>) -> vec4<f32> {
 
     // Far legs and far hind hock, in shadow.
     let dfh = smin(sd_cone(p, rig.legs[0].xy, rig.mouth.xy, lr.z * 1.4, lr.z), sd_cone(p, rig.mouth.xy, rig.legs[0].zw, lr.z, lr.w), 4.0 * s);
-    let dfar = min(dfh, sd_cone(p, rig.legs[1].xy, rig.legs[1].zw, lr.z, lr.w));
+    let dfar = min(dfh, sd_leg(p, 1u, lr.z, lr.w));
     if dfar < 2.0 {
         col = over(col, mix(coat * 0.68, dark, smoothstep(-ol, -0.3, dfar)), cov(dfar));
     }
@@ -189,7 +189,7 @@ fn fs_cat(p: vec2<f32>) -> vec4<f32> {
     // Body (haunch, chest), near legs, head: smoothly joined.
     let hn = sd_cone(p, rig.legs[2].xy, rig.mouth.zw, lr.z * 1.7, lr.z);
     let hl = smin(hn, sd_cone(p, rig.mouth.zw, rig.legs[2].zw, lr.z, lr.w), 4.0 * s);
-    let fl = sd_cone(p, rig.legs[3].xy, rig.legs[3].zw, lr.z, lr.w);
+    let fl = sd_leg(p, 3u, lr.z, lr.w);
     var d = sd_cone(p, ha, ch, lr.x, lr.y);
     d = smin(d, hl, 6.0 * s);
     d = smin(d, fl, 6.0 * s);
@@ -216,9 +216,13 @@ fn fs_cat(p: vec2<f32>) -> vec4<f32> {
         c = mix(c, stripe, band * on_body * 0.85);
         // A darker saddle along the spine.
         c = mix(c, stripe, (1.0 - smoothstep(0.05, 0.2, depth)) * on_body * 0.5);
-        // Leg stripes.
+        // Leg stripes: rings along each near leg from its hip, so they move with the leg.
         let legs = smoothstep(2.0 * s, -2.0 * s, min(hl, fl)) * step(0.0, p.y - max(rig.legs[2].y, rig.legs[3].y) - 8.0 * s) * smoothstep(-2.0 * s, 3.0 * s, sd_cone(p, ha, ch, lr.x, lr.y));
-        c = mix(c, stripe, legs * smoothstep(0.6, 0.85, sin(p.y / (6.0 * s))) * 0.6);
+        let front = fl < hl;
+        let hip = select(rig.legs[2].xy, rig.legs[3].xy, front);
+        let paw = select(rig.legs[2].zw, rig.legs[3].zw, front);
+        let leg_along = dot(p - hip, normalize(paw - hip + vec2<f32>(0.0, 1e-3)));
+        c = mix(c, stripe, legs * smoothstep(0.6, 0.85, sin(leg_along / (6.0 * s))) * 0.6);
         // Cream bib and belly.
         let bib = sd_ellipse(p, ch + vec2<f32>(lr.y * 0.55 * f, lr.y * 0.45), vec2<f32>(lr.y * 0.7, lr.y * 0.75));
         c = mix(c, cream, (1.0 - smoothstep(-4.0 * s, 6.0 * s, bib)) * on_body);

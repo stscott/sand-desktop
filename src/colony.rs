@@ -20,6 +20,9 @@ pub const OP_PUT: u32 = 2;
 pub const OP_PACK: u32 = 3;
 /// A creature puts a grain back (the cell or the first free one above it).
 pub const OP_DROP: u32 = 4;
+/// A foot presses the sand at a column: its surface grain moves to the top of the column in
+/// the value (the print's rim), leaving a dent.
+pub const OP_PRESS: u32 = 5;
 pub const MAX_OPS: usize = 256;
 pub const MAX_ANTS_DRAWN: usize = 128;
 

@@ -12,8 +12,8 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
     // Far legs, a shade darker (in shadow behind the body).
     let lr = rig.leg_r;
     let dfar = min(
-        sd_cone(p, rig.legs[0].xy, rig.legs[0].zw, lr.x, lr.y),
-        sd_cone(p, rig.legs[1].xy, rig.legs[1].zw, lr.x, lr.y),
+        sd_leg(p, 0u, lr.x, lr.y),
+        sd_leg(p, 1u, lr.x, lr.y),
     );
     if dfar < 2.0 {
         var c = mix(body, dark, 0.45);
@@ -31,11 +31,13 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
     }
 
     // Main silhouette: body, head, cheek, near legs and trunk, smoothly joined.
-    var d = sd_ellipse(p, rig.body.xy, rig.body.zw);
+    // The body in its own (slope-tilted) frame.
+    let pb = rig.body.xy + rot(p - rig.body.xy, -bitcast<f32>(rig._p0));
+    var d = sd_ellipse(pb, rig.body.xy, rig.body.zw);
     d = smin(d, sd_circle(p, rig.head.xy, rig.head.z), rig.head.w);
     d = smin(d, sd_circle(p, rig.cheek.xy, rig.cheek.z), 10.0 * s);
-    let dl2 = sd_cone(p, rig.legs[2].xy, rig.legs[2].zw, lr.x, lr.y);
-    let dl3 = sd_cone(p, rig.legs[3].xy, rig.legs[3].zw, lr.x, lr.y);
+    let dl2 = sd_leg(p, 2u, lr.x, lr.y);
+    let dl3 = sd_leg(p, 3u, lr.x, lr.y);
     d = smin(d, min(dl2, dl3), 12.0 * s);
     var dtr = 1e9;
     var seg = 0.0;
@@ -57,7 +59,7 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
         let k = clamp((p.y - top) / (rig.body.w * 3.2), 0.0, 1.0);
         c *= 1.12 - 0.34 * k;
         // Soft sheen along the back.
-        let hl = sd_ellipse(p, rig.body.xy + vec2<f32>(-0.15 * rig.body.z * facing, -0.62 * rig.body.w), vec2<f32>(0.55 * rig.body.z, 0.2 * rig.body.w));
+        let hl = sd_ellipse(pb, rig.body.xy + vec2<f32>(-0.15 * rig.body.z * facing, -0.62 * rig.body.w), vec2<f32>(0.55 * rig.body.z, 0.2 * rig.body.w));
         c = mix(c, c * 1.22, (1.0 - smoothstep(-18.0 * s, 14.0 * s, hl)) * 0.7);
         // Trunk: wrinkle bands and an accent-tinted tip.
         if dtr < d + 1.5 {
@@ -84,7 +86,7 @@ fn fs_elephant(p: vec2<f32>) -> vec4<f32> {
         let foot = rig.legs[i].zw;
         for (var n = 0; n < 3; n++) {
             let nc = foot + vec2<f32>((f32(n) - 0.6) * 0.42 * lr.y * facing, 0.62 * lr.y);
-            let dn = max(sd_circle(p, nc, 0.26 * lr.y), sd_cone(p, rig.legs[i].xy, rig.legs[i].zw, lr.x, lr.y));
+            let dn = max(sd_circle(p, nc, 0.26 * lr.y), sd_leg(p, u32(i), lr.x, lr.y));
             if dn < 1.0 {
                 col = over(col, vec3<f32>(0.86, 0.82, 0.74) * (0.75 + 0.5 * body.r), cov(dn));
             }

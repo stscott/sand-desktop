@@ -18,9 +18,10 @@ fn ae_hash(p: vec2<f32>) -> f32 {
 }
 
 // Leg with a knuckle-walking fist (front) or a flat foot (back), claws curling out.
-fn ae_leg(p: vec2<f32>, l: vec4<f32>, front: bool, f: f32, s: f32) -> f32 {
+fn ae_leg(p: vec2<f32>, i: u32, front: bool, f: f32, s: f32) -> f32 {
     let lr = rig.leg_r;
-    var d = sd_cone(p, l.xy, l.zw, lr.x, lr.y);
+    let l = rig.legs[i];
+    var d = sd_leg(p, i, lr.x, lr.y);
     if front {
         d = smin(d, sd_circle(p, l.zw + vec2<f32>(f * 3.0 * s, -1.0 * s), lr.y * 1.15), 3.0 * s);
     } else {
@@ -66,7 +67,7 @@ fn fs_anteater(p: vec2<f32>) -> vec4<f32> {
     for (var i = 0; i < 2; i++) {
         let l = rig.legs[i];
         let front = i == 1;
-        let d = ae_leg(p, l, front, f, s);
+        let d = ae_leg(p, u32(i), front, f, s);
         if d < 2.0 {
             var c = select(coat * 0.55, cream * 0.62, front);
             if front {
@@ -207,7 +208,7 @@ fn fs_anteater(p: vec2<f32>) -> vec4<f32> {
     for (var i = 2; i < 4; i++) {
         let l = rig.legs[i];
         let front = i == 3;
-        let dl = ae_leg(p, l, front, f, s);
+        let dl = ae_leg(p, u32(i), front, f, s);
         if dl < 2.0 {
             var c = select(coat * 0.72, cream, front);
             let t = clamp(dot(p - l.xy, l.zw - l.xy) / max(dot(l.zw - l.xy, l.zw - l.xy), 1.0), 0.0, 1.0);

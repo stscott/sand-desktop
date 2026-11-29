@@ -7,7 +7,7 @@
 //! y = 0 (y grows downward) and scaled by `scale`; the render shader draws it as smooth SDF
 //! shapes from the world-space positions computed here.
 
-use super::{Creature, Env, Particle, Rig, Spec, Suck, TRUNK_JOINTS, id_of};
+use super::{Creature, Env, Particle, Rig, Spec, Suck, TRUNK_JOINTS, id_of, leg_joint, tilt};
 use crate::config::{Config, Palette};
 use crate::grid::Rng;
 
@@ -61,6 +61,9 @@ const MOUTH: [f32; 3] = [160.0, -200.0, 13.0];
 const SEG: f32 = 24.0;
 /// Hips: far back, far front, near back, near front.
 const HIPS: [V2; 4] = [[-95.0, -168.0], [78.0, -168.0], [-70.0, -164.0], [104.0, -164.0]];
+/// Hip to foot along the leg (local): a little longer than standing height, so a planted leg
+/// keeps a slight bend and a lifted one folds at the knee.
+const LEG_LEN: f32 = 184.0;
 /// Walk-cycle phase offsets (lateral sequence).
 const LEG_PHASE: [f32; 4] = [0.5, 0.75, 0.0, 0.25];
 const TAIL_BASE: V2 = [-158.0, -228.0];
@@ -98,6 +101,8 @@ pub struct Elephant {
     speed: f32,
     x: f32,
     root_y: f32,
+    /// Ground slope under it (radians): the whole body tilts with the sand.
+    slope: f32,
     facing: f32,
     turn_from: f32,
     phase: f32,
@@ -151,6 +156,7 @@ impl Elephant {
             speed,
             x,
             root_y: env.h_px,
+            slope: 0.0,
             facing,
             turn_from: facing,
             phase: rng.f(),
@@ -202,7 +208,8 @@ impl Elephant {
     }
 
     fn world(&self, local: V2) -> V2 {
-        [self.x + local[0] * self.s * self.face(), self.root_y + local[1] * self.s]
+        let d = tilt([local[0] * self.s * self.face(), local[1] * self.s], self.slope);
+        [self.x + d[0], self.root_y + d[1]]
     }
 
     fn bob(&self) -> f32 {
@@ -235,6 +242,8 @@ impl Elephant {
         }
         let target_y = g / 4.0 + 7.0 * s; // feet sink a little into the sand
         self.root_y = if self.t < 0.02 { target_y } else { self.root_y + (target_y - self.root_y) * 0.25 };
+        let (xa, xb) = (self.x - HIPS[0][0].abs() * s, self.x + HIPS[0][0].abs() * s);
+        self.slope += (env.slope(xa.min(xb), xa.max(xb)) - self.slope) * 0.08;
         let bob = self.bob();
         for i in 0..4 {
             let sph = (self.phase + LEG_PHASE[i]).fract();
@@ -244,11 +253,13 @@ impl Elephant {
                 let q = (sph - 0.65) / 0.35;
                 (-0.5 + q, (std::f32::consts::PI * q).sin())
             };
-            let lx = HIPS[i][0] + u * STRIDE * self.walk_blend;
-            let fx = self.x + lx * s * f;
-            let fy = env.ground(fx) + 7.0 * s - lift * 20.0 * s * self.walk_blend;
-            self.feet[i] = [fx, fy.min(self.root_y + 10.0 * s)];
-            self.hips[i] = [self.x + HIPS[i][0] * s * f, self.root_y + HIPS[i][1] * s + bob];
+            // Hips tilt with the body; each foot steps straight under its hip (legs stay
+            // upright on a slope) and stands on the sand there.
+            self.hips[i] = self.world([HIPS[i][0], HIPS[i][1] + bob / s]);
+            let fx = self.hips[i][0] + u * STRIDE * self.walk_blend * s * f;
+            let fy = env.ground(fx.clamp(0.0, env.w_px - 1.0)) + 7.0 * s - lift * 20.0 * s * self.walk_blend;
+            // A leg reaches no further than its length (into a hole it digs, the foot hangs).
+            self.feet[i] = [fx, fy.min(self.hips[i][1] + LEG_LEN * s * 0.99)];
         }
         // Trunk: parametric chain (rest <-> curl) blended with IK toward the tip target.
         let base = self.world([TRUNK_BASE[0], TRUNK_BASE[1] + bob / s]);
@@ -601,10 +612,15 @@ impl Creature for Elephant {
         let s = self.s;
         let f = self.face();
         let bob = self.bob();
-        let w = |l: V2| -> V2 { [self.x + l[0] * s * f, self.root_y + l[1] * s + bob] };
+        let w = |l: V2| -> V2 {
+            let d = tilt([l[0] * s * f, l[1] * s + bob], self.slope);
+            [self.x + d[0], self.root_y + d[1]]
+        };
         rig.on = id_of("elephant");
         let b = w([BODY[0], BODY[1]]);
         rig.body = [b[0], b[1], BODY[2] * s * f.abs().max(0.25), BODY[3] * s];
+        // The body ellipse turns with the slope.
+        rig._p[0] = self.slope.to_bits();
         let h = w([HEAD[0], HEAD[1]]);
         rig.head = [h[0], h[1], HEAD[2] * s, 26.0 * s];
         let puff = if self.state == State::Chew { 1.0 + 0.25 * (self.chew * 10.0).sin().abs() } else { 1.0 };
@@ -623,8 +639,10 @@ impl Creature for Elephant {
         let ta = w([TUSK[0], TUSK[1]]);
         let tb = w([TUSK[2], TUSK[3]]);
         rig.tusk = [ta[0], ta[1], tb[0], tb[1]];
+        // Knees: both pairs bend forward (as an elephant's do), straightening as the foot plants.
         for i in 0..4 {
             rig.legs[i] = [self.hips[i][0], self.hips[i][1], self.feet[i][0], self.feet[i][1]];
+            rig.set_knee(i, leg_joint(self.hips[i], self.feet[i], LEG_LEN * s, f));
         }
         rig.leg_r = [33.0 * s, 31.0 * s, 0.0, 0.0];
         let tb_ = w(TAIL_BASE);
@@ -683,6 +701,10 @@ impl Creature for Elephant {
             };
             particles.push(Particle { x: p.pos[0], y: p.pos[1], v: p.v, size });
         }
+    }
+
+    fn feet(&self) -> Vec<[f32; 2]> {
+        self.feet.to_vec()
     }
 
     fn eaten(&self) -> u64 {

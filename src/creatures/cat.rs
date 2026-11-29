@@ -14,7 +14,7 @@
 //! The rig is defined in local pixels for a right-facing cat standing on y = 0 (y down),
 //! scaled by `scale`; `fx` is the displayed facing (squashes through 0 while turning).
 
-use super::{Creature, Env, Flyers, ObjectKind, Particle, Rig, Spec, Suck, TRUNK_JOINTS, WorldObject, id_of};
+use super::{Creature, Env, Flyers, ObjectKind, Particle, Rig, Spec, Suck, TRUNK_JOINTS, WorldObject, id_of, leg_joint, tilt};
 use crate::config::{Config, Palette};
 use crate::grid::Rng;
 use std::f32::consts::PI;
@@ -86,6 +86,9 @@ const CHEST_R: f32 = 28.0;
 const HEAD_R: f32 = 31.0;
 const TAIL_LEN: f32 = 132.0;
 const STRIDE: f32 = 30.0;
+/// Front leg, shoulder to paw (local): a little longer than standing height, so it bends at
+/// the wrist as the paw lifts.
+const FRONT_LEG: f32 = 50.0;
 /// Lateral gait: far hind, far front, near hind, near front.
 const LEG_PHASE: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
 const WALK_SPEED: f32 = 390.0;
@@ -137,6 +140,8 @@ pub struct Cat {
     s: f32,
     x: f32,
     root_y: f32,
+    /// Ground slope under it (radians): the whole body tilts with the sand.
+    slope: f32,
     /// Facing sign (+1 right) and displayed facing (squashes through 0 in turns).
     facing: f32,
     fx: f32,
@@ -209,6 +214,7 @@ impl Cat {
             s,
             x,
             root_y: env.ground(x.clamp(0.0, env.w_px - 1.0)),
+            slope: 0.0,
             facing,
             fx: facing,
             phase: rng.f(),
@@ -285,7 +291,8 @@ impl Cat {
     }
 
     fn world(&self, l: V2) -> V2 {
-        [self.x + (l[0] + self.lean()) * self.s * self.fx, self.root_y + (l[1] + self.bob()) * self.s]
+        let d = tilt([(l[0] + self.lean()) * self.s * self.fx, (l[1] + self.bob()) * self.s], self.slope);
+        [self.x + d[0], self.root_y + d[1]]
     }
 
     fn muzzle_l(&self) -> V2 {
@@ -613,6 +620,7 @@ impl Creature for Cat {
         let gx1 = self.x + hips[3][0] * s * self.fx;
         let g = 0.5 * (env.ground(gx0.clamp(0.0, env.w_px - 1.0)) + env.ground(gx1.clamp(0.0, env.w_px - 1.0)));
         self.root_y = approach(self.root_y, g, 600.0 * s * dt);
+        self.slope = approach(self.slope, env.slope(gx0.min(gx1), gx0.max(gx1)), 2.5 * dt);
 
         // Blinks and idle ear twitches.
         self.next_blink -= dt;
@@ -753,16 +761,21 @@ impl Creature for Cat {
         rig.tusk = [look[0] * er * 0.35, look[1] * er * 0.3, self.smug, self.widen];
         let (feet, hocks) = self.feet();
         let hips = self.hips();
-        let ground = self.root_y + self.bob() * s + 1.0 * s;
+        // Paws never below the (tilted) sand line under them.
+        let floor = |l: V2| self.world([l[0], 1.0])[1];
         for i in 0..4 {
             let hw = self.world(hips[i]);
             let mut fw = self.world(feet[i]);
-            fw[1] = fw[1].min(ground);
+            fw[1] = fw[1].min(floor(feet[i]));
             rig.legs[i] = [hw[0], hw[1], fw[0], fw[1]];
+            // Front legs bend at the wrist (forward); the hind legs have their hocks.
+            if i % 2 == 1 {
+                rig.set_knee(i, leg_joint(hw, fw, FRONT_LEG * s, self.fx.signum()));
+            }
         }
         let h0 = self.world(hocks[0]);
         let h1 = self.world(hocks[1]);
-        rig.mouth = [h0[0], h0[1].min(ground), h1[0], h1[1].min(ground)];
+        rig.mouth = [h0[0], h0[1].min(floor(hocks[0])), h1[0], h1[1].min(floor(hocks[1]))];
         // Tail: a chain of joints from the top of the rump.
         let base = add(p.haunch, [-24.0, -18.0]);
         let mut at = base;
@@ -893,6 +906,11 @@ impl Creature for Cat {
             }
             None => self.hold_from = None,
         }
+    }
+
+    fn feet(&self) -> Vec<[f32; 2]> {
+        let (feet, _) = Cat::feet(self);
+        feet.iter().map(|f| self.world(*f)).collect()
     }
 
     fn pets(&self) -> u32 {

@@ -14,7 +14,7 @@
 //! The rig is in local pixels for a right-facing camel standing on y = 0 (y down), scaled by
 //! `s`; the body pitches about its hips as the legs fold.
 
-use super::{Creature, Env, Flyers, Particle, Rig, Spec, Suck, id_of};
+use super::{Creature, Env, Flyers, Particle, Rig, Spec, Suck, id_of, tilt};
 use crate::config::{Config, Palette};
 use crate::grid::{PACKED, Rng};
 use std::f32::consts::PI;
@@ -135,6 +135,8 @@ pub struct Camel {
     s: f32,
     x: f32,
     root_y: f32,
+    /// Ground slope under it (radians): the whole body tilts with the sand.
+    slope: f32,
     facing: f32,
     phase: f32,
     walk: f32,
@@ -210,6 +212,7 @@ impl Camel {
             s,
             x,
             root_y: env.ground(x.clamp(0.0, env.w_px - 1.0)),
+            slope: 0.0,
             facing,
             phase: rng.f(),
             walk: 1.0,
@@ -276,11 +279,25 @@ impl Camel {
     }
 
     fn world(&self, l: V2) -> V2 {
-        [self.x + l[0] * self.s * self.facing, self.root_y + l[1] * self.s]
+        let d = tilt([l[0] * self.s * self.facing, l[1] * self.s], self.slope);
+        [self.x + d[0], self.root_y + d[1]]
     }
 
     fn to_local(&self, w: V2) -> V2 {
-        [(w[0] - self.x) / (self.s * self.facing), (w[1] - self.root_y) / self.s]
+        let d = tilt([w[0] - self.x, w[1] - self.root_y], -self.slope);
+        [d[0] / (self.s * self.facing), d[1] / self.s]
+    }
+
+    /// Feet (world), never below the sand under them.
+    fn feet_world(&self) -> [V2; 4] {
+        let (_, feet) = self.legs();
+        let mut out = [[0.0; 2]; 4];
+        for i in 0..4 {
+            let mut fw = self.world(feet[i]);
+            fw[1] = fw[1].min(self.world([feet[i][0], self.foot_g[i] + 1.0])[1]);
+            out[i] = fw;
+        }
+        out
     }
 
     /// Hip heights (front, hind) from the fold amounts.
@@ -627,7 +644,7 @@ impl Creature for Camel {
             let sh = self.shoulder();
             let gx = self.world([sh[0] + 128.0 + SNOUT * 0.4, 0.0])[0].clamp(0.0, env.w_px - 1.0);
             if self.munch < 0.35 {
-                self.munch_ground = (env.ground(gx) - self.root_y) / s;
+                self.munch_ground = self.to_local([gx, env.ground(gx)])[1];
             }
             ground_l = Some(self.munch_ground);
             if self.munch > 1.0 && !self.munch_suck {
@@ -787,11 +804,12 @@ impl Creature for Camel {
         let gx1 = self.world([hips[3][0], 0.0])[0].clamp(0.0, env.w_px - 1.0);
         let gnd = 0.5 * (env.ground(gx0) + env.ground(gx1));
         self.root_y = approach(self.root_y, gnd, 500.0 * s * dt);
-        // Each foot on the sand under it.
+        self.slope = approach(self.slope, env.slope(gx0.min(gx1), gx0.max(gx1)), 2.5 * dt);
+        // Each foot on the sand under it (its height in the tilted body frame).
         let (_, feet) = self.legs();
         for (i, ft) in feet.iter().enumerate() {
             let fx = self.world([ft[0], 0.0])[0].clamp(0.0, env.w_px - 1.0);
-            let want = ((env.ground(fx) - self.root_y) / s).clamp(-40.0, 40.0);
+            let want = self.to_local([fx, env.ground(fx)])[1].clamp(-40.0, 40.0);
             self.foot_g[i] += (want - self.foot_g[i]) * ease(20.0, dt);
         }
 
@@ -848,15 +866,14 @@ impl Creature for Camel {
         rig.trunk[11] = [hump[0], hump[1], HUMP[2] * s, 0.0];
         // Legs.
         let hips = self.hips();
-        let (knees, feet) = self.legs();
+        let (knees, _) = self.legs();
+        let feet = self.feet_world();
         for i in 0..4 {
             let hw = self.world(hips[i]);
             let kw = self.world(knees[i]);
-            let mut fw = self.world(feet[i]);
-            let g = self.root_y + 1.0 * s;
-            fw[1] = fw[1].min(g);
+            let fw = feet[i];
             rig.legs[i] = [hw[0], hw[1], fw[0], fw[1]];
-            rig.trunk[7 + i] = [kw[0], kw[1].min(g - 6.0 * s), 0.0, 0.0];
+            rig.trunk[7 + i] = [kw[0], kw[1].min(fw[1] - 6.0 * s), 0.0, 0.0];
         }
         rig.leg_r = [21.0 * s, 10.0 * s, 13.0 * s, 15.0 * s];
         // Neck: a curve from the shoulder forward and down, then up to the head.
@@ -1015,6 +1032,10 @@ impl Creature for Camel {
             self.look_at = Some([p.0, p.1]);
             self.look_t = self.t;
         }
+    }
+
+    fn feet(&self) -> Vec<[f32; 2]> {
+        self.feet_world().to_vec()
     }
 
     fn pets(&self) -> u32 {

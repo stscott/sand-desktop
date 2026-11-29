@@ -49,6 +49,8 @@ pub(crate) struct Rig {
     pub(crate) dt: f32,
     /// Sim steps owed at `steps_per_sec`, whatever the frame rate (as live).
     step_acc: f32,
+    /// Creature cell ops waiting for room (at most MAX_OPS go each frame, as live).
+    pending_ops: Vec<crate::colony::Op>,
 }
 
 impl Rig {
@@ -95,6 +97,7 @@ impl Rig {
             ant_sprites: Vec::new(),
             dt: 1.0 / std::env::var("SAND_FPS").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(60.0).clamp(10.0, 480.0),
             step_acc: 0.0,
+            pending_ops: Vec::new(),
         }
     }
 
@@ -170,12 +173,9 @@ impl Rig {
         let env = Env { heights: &self.heights, colored: &self.colored, cell, w_px: W as f32, h_px: H as f32 };
         let suck = zoo.update(dt, &env, rng);
         zoo.draw(&mut self.rigu, &mut self.parts, pal);
-        let ops: Vec<crate::colony::Op> = zoo
-            .drops()
-            .into_iter()
-            .take(crate::colony::MAX_OPS)
-            .map(|(x, y, v)| [(x / cell) as u32, (y / cell).max(0.0) as u32, crate::colony::OP_DROP, v])
-            .collect();
+        self.pending_ops.extend(zoo.ops(cell));
+        let n = self.pending_ops.len().min(crate::colony::MAX_OPS);
+        let ops: Vec<crate::colony::Op> = self.pending_ops.drain(..n).collect();
         let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
         let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck, want_heights: true, ants: &[], ant_ops: &ops, ant_view: None };
         // Sim steps at steps_per_sec (at most 2 per frame), as the live loop does.

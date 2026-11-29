@@ -133,6 +133,17 @@ impl Env<'_> {
         self.h_px - self.heights[c] as f32 * self.cell
     }
 
+    /// Ground slope between pixel columns `xa` < `xb` (radians, y down: negative when the
+    /// ground rises toward `xb`), each end averaged over a few columns so single grains don't
+    /// rock a body, and clamped to ±0.45.
+    pub fn slope(&self, xa: f32, xb: f32) -> f32 {
+        let at = |x: f32| (self.ground(x - 2.0 * self.cell) + self.ground(x) + self.ground(x + 2.0 * self.cell)) / 3.0;
+        let (xa, xb) = (xa.clamp(0.0, self.w_px - 1.0), xb.clamp(0.0, self.w_px - 1.0));
+        if xb - xa < 1.0 {
+            return 0.0;
+        }
+        ((at(xb) - at(xa)) / (xb - xa)).atan().clamp(-0.45, 0.45)
+    }
     /// Grains resting in piles (approximate total).
     pub fn pile_grains(&self) -> u64 {
         self.heights.iter().map(|&h| h as u64).sum()
@@ -218,6 +229,36 @@ pub struct Rig {
     pub dark_col: [f32; 4],
     pub ear_col: [f32; 4],
     pub tip_col: [f32; 4],
+    /// Leg joints (knee or hock), pixels: legs 0, 1 in `knees[0]` (xy, zw), legs 2, 3 in
+    /// `knees[1]`. Left zero, the shader draws the leg straight.
+    pub knees: [[f32; 4]; 2],
+}
+
+impl Rig {
+    pub fn set_knee(&mut self, leg: usize, k: [f32; 2]) {
+        let o = (leg % 2) * 2;
+        self.knees[leg / 2][o] = k[0];
+        self.knees[leg / 2][o + 1] = k[1];
+    }
+}
+
+/// The joint of a two-segment leg of total length `len` from `hip` to `foot`, bending so
+/// the joint points toward `toward` (+1 right, -1 left). Straight (the midpoint) when the
+/// foot is out of reach.
+pub fn leg_joint(hip: [f32; 2], foot: [f32; 2], len: f32, toward: f32) -> [f32; 2] {
+    let d = [foot[0] - hip[0], foot[1] - hip[1]];
+    let l = (d[0] * d[0] + d[1] * d[1]).sqrt().max(1e-3);
+    let mid = [hip[0] + d[0] * 0.5, hip[1] + d[1] * 0.5];
+    let half = len * 0.5;
+    if l >= len {
+        return mid;
+    }
+    let h = (half * half - l * l * 0.25).sqrt();
+    let mut n = [-d[1] / l, d[0] / l];
+    if n[0] * toward < 0.0 {
+        n = [-n[0], -n[1]];
+    }
+    [mid[0] + n[0] * h, mid[1] + n[1] * h]
 }
 
 /// A particle: position in pixels, the grain value (for its colour), size (half-width) in
@@ -255,6 +296,14 @@ pub trait Creature {
     /// Grains to put back into the grid (pixels, value): sneezes, digging, spraying.
     fn drops(&mut self) -> Vec<(f32, f32, u32)> {
         Vec::new()
+    }
+    /// Where its feet (or treads) touch down, pixels: each one leaves a print in the sand.
+    fn feet(&self) -> Vec<[f32; 2]> {
+        Vec::new()
+    }
+    /// Width of a footprint, pixels.
+    fn foot_width(&self) -> f32 {
+        0.0
     }
     /// Clickable box in pixels (x0, y0, x1, y1): while Some, clicks there come to it.
     fn hitbox(&self) -> Option<[f32; 4]> {
@@ -436,11 +485,21 @@ pub struct Zoo {
     pub objects: Vec<WorldObject>,
     /// Set when a poop was laid (the scheduler sends the beetle); cleared by the reader.
     pub poop_news: bool,
+    /// Per foot: where it last left a print (x), NaN while lifted.
+    printed: Vec<f32>,
+    /// Footprints made this frame (pixels: x, ground y, width).
+    prints: Vec<(f32, f32, f32)>,
+}
+
+/// Rotate a creature-relative offset (pixels) by the ground slope `a` about its root.
+pub fn tilt(d: [f32; 2], a: f32) -> [f32; 2] {
+    let (s, c) = a.sin_cos();
+    [c * d[0] - s * d[1], s * d[0] + c * d[1]]
 }
 
 impl Zoo {
     pub fn new(cfg: &Config) -> Zoo {
-        Zoo { cfg: cfg.clone(), current: None, wanted: 0, visits: 0, pets: 0, objects: Vec::new(), poop_news: false }
+        Zoo { cfg: cfg.clone(), current: None, wanted: 0, visits: 0, pets: 0, objects: Vec::new(), poop_news: false, printed: Vec::new(), prints: Vec::new() }
     }
 
     /// Before an ant tick: show a hunting visitor the colony and apply its hunt. `heights`
@@ -539,6 +598,22 @@ impl Zoo {
             self.poop_news = true;
         }
         let suck = c.update(dt, env, rng);
+        // Footprints: a foot on the sand that has moved since its last print leaves a new one.
+        let feet = c.feet();
+        let width = c.foot_width();
+        // A planted foot that slides less than about half its width doesn't print again.
+        let step = (0.6 * width).max(3.0 * env.cell);
+        self.printed.resize(feet.len(), f32::NAN);
+        for (i, f) in feet.iter().enumerate() {
+            let x = f[0].clamp(0.0, env.w_px - 1.0);
+            let g = env.ground(x);
+            if f[1] < g - 3.0 * env.cell {
+                self.printed[i] = f32::NAN;
+            } else if self.printed[i].is_nan() || (self.printed[i] - x).abs() > step {
+                self.printed[i] = x;
+                self.prints.push((x, g, width));
+            }
+        }
         if c.finished() {
             // A last word on the objects (a poop rolled off on its way out).
             c.objects(&mut self.objects);
@@ -565,9 +640,30 @@ impl Zoo {
         }
     }
 
-    /// Grains the visitor puts back, pixels + value.
-    pub fn drops(&mut self) -> Vec<(f32, f32, u32)> {
-        self.current.as_mut().map_or_else(Vec::new, |c| c.drops())
+    /// Cell operations for this frame: grains the visitor puts back (drops) and its
+    /// footprints (each pushes the surface grains under a foot aside and packs them, leaving a
+    /// dent with a rim). `cell`: pixels per cell.
+    pub fn ops(&mut self, cell: f32) -> Vec<crate::colony::Op> {
+        use crate::colony::{OP_DROP, OP_PRESS};
+        let mut ops: Vec<crate::colony::Op> = self.current.as_mut().map_or_else(Vec::new, |c| c.drops()).into_iter().map(|(x, y, v)| [(x / cell) as u32, (y / cell).max(0.0) as u32, OP_DROP, v]).collect();
+        for (x, y, w) in self.prints.drain(..) {
+            let (cx, cy) = ((x / cell) as i32, (y / cell).max(0.0) as u32);
+            // Every column under the foot loses its top grains (more under a bigger foot: an
+            // elephant presses about six deep, a cat two) onto a rim beside the print on its
+            // side, spread over half the foot's width: a dent with a raised lip either side.
+            let half = ((w / cell / 2.0).round() as i32).max(1);
+            let depth = ((w / 10.0).round() as i32).clamp(2, 6);
+            for _ in 0..depth {
+                for k in 0..half {
+                    for (col, to) in [(cx + k, cx + half + k), (cx - 1 - k, cx - half - 1 - k)] {
+                        if col >= 0 && to >= 0 {
+                            ops.push([col as u32, cy, OP_PRESS, to as u32]);
+                        }
+                    }
+                }
+            }
+        }
+        ops
     }
 
     pub fn hitbox(&self) -> Option<[f32; 4]> {

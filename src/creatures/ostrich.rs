@@ -11,7 +11,7 @@
 //! its head and the sneeze), so it eats nothing. Rig in local pixels for a right-facing
 //! ostrich standing on y = 0 (y down), scaled by `scale`.
 
-use super::{Creature, Env, Flyers, Particle, Rig, Spec, Suck, id_of};
+use super::{Creature, Env, Flyers, Particle, Rig, Spec, Suck, id_of, tilt};
 use crate::config::{Config, Palette};
 use crate::grid::Rng;
 use std::f32::consts::PI;
@@ -116,6 +116,8 @@ pub struct Ostrich {
     s: f32,
     x: f32,
     root_y: f32,
+    /// Ground slope under it (radians): the whole body tilts with the sand.
+    slope: f32,
     facing: f32,
     phase: f32,
     speed: f32,
@@ -172,6 +174,7 @@ impl Ostrich {
             s,
             x,
             root_y: env.ground(x.clamp(0.0, env.w_px - 1.0)),
+            slope: 0.0,
             facing,
             phase: 0.0,
             speed: RUN,
@@ -235,9 +238,15 @@ impl Ostrich {
         self.flat(q)
     }
 
-    /// Local point (no tilt) to world pixels.
+    /// Local point to world pixels without the body's own pose tilt (the ground slope applies).
     fn flat(&self, q: V2) -> V2 {
-        [self.x + q[0] * self.s * self.facing, self.root_y + (q[1] + self.bob()) * self.s]
+        let d = tilt([q[0] * self.s * self.facing, (q[1] + self.bob()) * self.s], self.slope);
+        [self.x + d[0], self.root_y + d[1]]
+    }
+
+    /// The sand line under local x (world y): level with the root, tilted with the slope.
+    fn sand_line(&self, lx: f32) -> f32 {
+        self.root_y + tilt([lx * self.s * self.facing, self.s], self.slope)[1]
     }
 
     /// Head centre (world) and the "dive" weight (neck enters the sand vertically).
@@ -375,6 +384,25 @@ impl Ostrich {
 
     fn feet(&self) -> [V2; 2] {
         [self.flat([HIP[0] - HIP_SPREAD, 0.0]), self.flat([HIP[0] + HIP_SPREAD, 0.0])]
+    }
+
+    /// Each leg's foot (world, on the tilted sand line at the lowest) and how high its knee
+    /// is raised.
+    fn leg_feet(&self) -> [(V2, f32); 2] {
+        let squat = matches!(self.state, State::Plunge | State::Buried);
+        let mut out = [([0.0; 2], 0.0); 2];
+        for (leg, o) in out.iter_mut().enumerate() {
+            let side = if leg == 0 { -HIP_SPREAD } else { HIP_SPREAD };
+            let (fl, kneeup) = match self.state {
+                State::Enter | State::Bolt => self.gait_foot(leg),
+                State::Skid => ([HIP[0] + 70.0 + 26.0 * leg as f32, 0.0], 0.0),
+                _ => ([HIP[0] + side * 2.2 + if squat { -6.0 } else { 0.0 }, 0.0], 0.0),
+            };
+            let mut foot = self.flat(fl);
+            foot[1] = foot[1].min(self.sand_line(fl[0]));
+            *o = (foot, kneeup);
+        }
+        out
     }
 
     /// Foot target (local) for a leg in the gait cycle, and how much its knee is raised.
@@ -626,6 +654,7 @@ impl Creature for Ostrich {
             let [a, b] = self.feet();
             let g = 0.5 * (env.ground(a[0].clamp(0.0, env.w_px - 1.0)) + env.ground(b[0].clamp(0.0, env.w_px - 1.0)));
             self.root_y = approach(self.root_y, g, 900.0 * s * dt);
+            self.slope = approach(self.slope, env.slope(self.x - 50.0 * s, self.x + 50.0 * s), 2.5 * dt);
         }
         // Blinks.
         self.next_blink -= dt;
@@ -745,17 +774,12 @@ impl Creature for Ostrich {
         rig.trunk[4][3] = blur;
         rig.trunk[5][3] = self.phase;
         // Legs (far, near): thigh hip->knee, shin knee->foot, toes. The joint bends back.
-        let squat = matches!(self.state, State::Plunge | State::Buried);
+        let feet = self.leg_feet();
         for leg in 0..2 {
             let side = if leg == 0 { -HIP_SPREAD } else { HIP_SPREAD };
             let hip = self.world([HIP[0] + side * 0.5, HIP[1] + 6.0]);
-            let (fl, kneeup) = match self.state {
-                State::Enter | State::Bolt => self.gait_foot(leg),
-                State::Skid => ([HIP[0] + 70.0 + 26.0 * leg as f32, 0.0], 0.0),
-                _ => ([HIP[0] + side * 2.2 + if squat { -6.0 } else { 0.0 }, 0.0], 0.0),
-            };
-            let mut foot = self.flat(fl);
-            foot[1] = foot[1].min(self.root_y + 1.0 * s);
+            let foot = feet[leg].0;
+            let kneeup = feet[leg].1;
             let mut k = knee(hip, foot, THIGH * s, SHIN * s, -f);
             // High knee: the knee jerks up and forward in the swing.
             k = add(k, [f * 55.0 * s * kneeup, -28.0 * s * kneeup]);
@@ -878,6 +902,10 @@ impl Creature for Ostrich {
             self.look_at = Some([p.0, p.1]);
             self.look_t = self.t;
         }
+    }
+
+    fn feet(&self) -> Vec<[f32; 2]> {
+        self.leg_feet().iter().map(|f| f.0).collect()
     }
 
     fn pets(&self) -> u32 {

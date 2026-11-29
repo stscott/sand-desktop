@@ -18,7 +18,7 @@
 //! front of the rake head). World objects (the cat's poop) are left alone. Rig in local pixels
 //! for a right-facing robot standing on y = 0 (y down), scaled by `s`.
 
-use super::{Creature, Env, Flyers, Particle, Rig, Spec, Suck, WorldObject, id_of};
+use super::{Creature, Env, Flyers, Particle, Rig, Spec, Suck, WorldObject, id_of, tilt};
 use crate::config::{Config, Palette};
 use crate::grid::{OCC, PACKED, PAL, Rng};
 use std::f32::consts::PI;
@@ -204,6 +204,8 @@ pub struct Rake {
     sc: f32,
     x: f32,
     root_y: f32,
+    /// Ground slope under it (radians): the whole bot tilts with the sand.
+    slope: f32,
     facing: f32,
     turn: f32,
     step: f32,
@@ -314,6 +316,7 @@ impl Rake {
             sc: scale,
             x,
             root_y: env.ground(x.clamp(0.0, env.w_px - 1.0)),
+            slope: 0.0,
             facing,
             turn: facing,
             step: 0.0,
@@ -387,7 +390,8 @@ impl Rake {
         matches!(self.state, State::Rake)
     }
 
-    /// Local point to world (the wiggle tilts everything above the treads).
+    /// Local point to world (the wiggle tilts everything above the treads; the ground slope
+    /// tilts all of it).
     fn world(&self, l: V2, upper: bool) -> V2 {
         let mut q = l;
         if upper {
@@ -396,7 +400,8 @@ impl Rake {
         let k = if self.turn.abs() < 0.2 { 0.2 * self.turn.signum() } else { self.turn };
         // A little rumble from the motor while it moves.
         let rumble = if upper { 0.6 * (self.step * 5.0).sin() } else { 0.0 };
-        [self.x + q[0] * self.s * k, self.root_y + (q[1] + rumble) * self.s]
+        let d = tilt([q[0] * self.s * k, (q[1] + rumble) * self.s], self.slope);
+        [self.x + d[0], self.root_y + d[1]]
     }
 
     /// Rake head centre on the sand (world) and the hands' grip (world).
@@ -956,6 +961,7 @@ impl Creature for Rake {
         self.step += moving / (9.0 * s);
         let g = ground(self.x);
         self.root_y = if self.root_y == 0.0 { g } else { approach(self.root_y, g, 300.0 * sc * dt) };
+        self.slope = approach(self.slope, env.slope(self.x - BASE_W * s, self.x + BASE_W * s), 2.5 * dt);
         self.next_blink -= dt;
         if self.next_blink <= 0.0 {
             self.blink = 1.0;

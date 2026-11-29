@@ -7,7 +7,7 @@
 //! Like the elephant, the rig is defined in local pixels for a right-facing pug standing on
 //! y = 0 (y grows downward), scaled by `scale`; the shader draws it from world positions.
 
-use super::{Creature, Emotes, Env, Flyers, Particle, Rig, Spec, Suck, id_of};
+use super::{Creature, Emotes, Env, Flyers, Particle, Rig, Spec, Suck, id_of, leg_joint, tilt};
 use crate::config::{Config, Palette};
 use crate::grid::Rng;
 
@@ -71,6 +71,8 @@ const NOSE: V2 = [139.0, -108.0];
 const TAIL: V2 = [-60.0, -104.0];
 /// Hips: far back, far front, near back, near front.
 const HIPS: [V2; 4] = [[-48.0, -50.0], [46.0, -50.0], [-36.0, -46.0], [58.0, -46.0]];
+/// Hip to paw along the leg (local), a little longer than standing height.
+const LEG_LEN: f32 = 56.0;
 /// Diagonal pairs trot together.
 const LEG_PHASE: [f32; 4] = [0.0, 0.5, 0.5, 0.0];
 const STRIDE: f32 = 34.0;
@@ -104,6 +106,8 @@ pub struct Pug {
     s: f32,
     x: f32,
     root_y: f32,
+    /// Ground slope under it (radians): the whole body tilts with the sand.
+    slope: f32,
     facing: f32,
     phase: f32,
     walk: f32,
@@ -165,6 +169,7 @@ impl Pug {
             s,
             x,
             root_y: env.ground(x.clamp(0.0, env.w_px - 1.0)),
+            slope: 0.0,
             facing,
             phase: rng.f(),
             walk: 1.0,
@@ -236,7 +241,36 @@ impl Pug {
         let piv = lerp(PIVOT, PIVOT_ROLLED, smooth(self.roll));
         let q = add(rot(sub(l, PIVOT), -r), piv);
         let wig = if self.state == State::Pet { 3.0 * (self.t * 22.0).sin() } else { 0.0 };
-        [self.x + (q[0] + wig) * self.s * self.facing, self.root_y + q[1] * self.s + self.bob() * self.s]
+        let d = tilt([(q[0] + wig) * self.s * self.facing, (q[1] + self.bob()) * self.s], self.slope);
+        [self.x + d[0], self.root_y + d[1]]
+    }
+
+    /// Paws (world): short and stocky, a trot cycle; digging scrapes the near front paw;
+    /// eating splays the front paws with the shoulders down; rolled over they wiggle in the air.
+    fn paws(&self) -> [V2; 4] {
+        let wig = (self.t * 18.0).sin();
+        let e = smooth(self.eat);
+        let mut out = [[0.0; 2]; 4];
+        for (i, hip) in HIPS.iter().enumerate() {
+            let a = 2.0 * std::f32::consts::PI * (self.phase + LEG_PHASE[i]);
+            let mut foot = [hip[0] + a.sin() * 16.0 * self.walk, -(a.cos().max(0.0)) * 10.0 * self.walk];
+            if self.state == State::Dig && i % 2 == 1 {
+                foot = self.dig_paw(i == 3);
+            }
+            if i % 2 == 1 {
+                foot[0] += e * if i == 3 { 14.0 } else { -6.0 };
+            }
+            if self.roll > 0.0 {
+                foot = lerp(foot, [hip[0] + 8.0 * (wig + i as f32).sin(), hip[1] + 44.0], smooth(self.roll));
+            }
+            let mut fw = self.world(foot);
+            if self.roll <= 0.0 {
+                // Never below the (tilted) sand line under the paw.
+                fw[1] = fw[1].min(self.world([foot[0], 2.0])[1]);
+            }
+            out[i] = fw;
+        }
+        out
     }
 
     /// Head offset (local): lowered to sniff, dig and eat; tipped back before a sneeze.
@@ -430,6 +464,7 @@ impl Creature for Pug {
         let gx1 = self.x + HIPS[3][0] * s * self.facing;
         let g = 0.5 * (env.ground(gx0.clamp(0.0, env.w_px - 1.0)) + env.ground(gx1.clamp(0.0, env.w_px - 1.0)));
         self.root_y = if self.root_y == 0.0 { g } else { approach(self.root_y, g, 600.0 * s * dt) };
+        self.slope = approach(self.slope, env.slope(gx0.min(gx1), gx0.max(gx1)), 2.5 * dt);
 
         let mut suck = None;
         let dip = matches!(self.state, State::Sniff | State::Dig | State::Eat) as i32 as f32;
@@ -657,30 +692,13 @@ impl Creature for Pug {
             None => [f * 0.4, if self.head_dip > 0.5 { 0.5 } else { 0.0 }],
         };
         rig.tusk = [look[0] * EYE[2] * s * 0.32, look[1] * EYE[2] * s * 0.32, self.happy, self.tongue];
-        // Legs: short and stocky, a trot cycle; digging scrapes the near front paw; eating
-        // splays the front paws with the shoulders down.
-        let wig = (self.t * 18.0).sin();
-        let e = smooth(self.eat);
+        // Legs: hip to paw with a joint, front knees bending forward, hind hocks back.
+        let paws = self.paws();
         for (i, hip) in HIPS.iter().enumerate() {
-            let a = 2.0 * std::f32::consts::PI * (self.phase + LEG_PHASE[i]);
-            let mut foot = [hip[0] + a.sin() * 16.0 * self.walk, -(a.cos().max(0.0)) * 10.0 * self.walk];
-            if self.state == State::Dig && i % 2 == 1 {
-                foot = self.dig_paw(i == 3);
-            }
-            if i % 2 == 1 {
-                foot[0] += e * if i == 3 { 14.0 } else { -6.0 };
-            }
-            if self.roll > 0.0 {
-                // Paws wiggle in the air.
-                foot = lerp(foot, [hip[0] + 8.0 * (wig + i as f32).sin(), hip[1] + 44.0], smooth(self.roll));
-            }
             let hw = self.world(self.pitched(*hip));
-            let mut fw = self.world(foot);
-            if self.roll <= 0.0 {
-                // Feet never below the sand line under the body.
-                fw[1] = fw[1].min(self.root_y + self.bob() * s + 2.0 * s);
-            }
-            rig.legs[i] = [hw[0], hw[1], fw[0], fw[1]];
+            rig.legs[i] = [hw[0], hw[1], paws[i][0], paws[i][1]];
+            let toward = if i % 2 == 1 { self.facing } else { -self.facing };
+            rig.set_knee(i, leg_joint(hw, paws[i], LEG_LEN * s, toward));
         }
         rig.leg_r = [17.0 * s, 15.0 * s, 0.0, 0.0];
         let tb = self.world(self.pitched(TAIL));
@@ -793,6 +811,10 @@ impl Creature for Pug {
             }
             None => self.hold_from = None,
         }
+    }
+
+    fn feet(&self) -> Vec<[f32; 2]> {
+        if self.roll > 0.0 { Vec::new() } else { self.paws().to_vec() }
     }
 
     fn pets(&self) -> u32 {

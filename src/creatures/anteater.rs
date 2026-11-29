@@ -15,7 +15,7 @@
 //! [`Creature::ants`]. Rig in local pixels for a right-facing anteater standing on y = 0
 //! (y down), scaled by `s`.
 
-use super::{AntHunt, AntSight, Creature, Env, Flyers, Particle, Rig, Spec, Suck, id_of};
+use super::{AntHunt, AntSight, Creature, Env, Flyers, Particle, Rig, Spec, Suck, id_of, leg_joint};
 use crate::config::{Config, Palette};
 use crate::grid::Rng;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -92,6 +92,8 @@ const TAIL_J: usize = 5;
 const PIVOT: V2 = [-55.0, -68.0];
 /// Hips: far back, far front, near back, near front.
 const HIPS: [V2; 4] = [[-62.0, -72.0], [50.0, -72.0], [-48.0, -66.0], [64.0, -66.0]];
+/// Hip to paw along the leg (local), a little longer than standing height.
+const LEG_LEN: f32 = 78.0;
 const LEG_PHASE: [f32; 4] = [0.0, 0.5, 0.5, 0.0];
 const STRIDE: f32 = 30.0;
 const TAIL_BASE: V2 = [-92.0, -118.0];
@@ -265,6 +267,40 @@ impl Anteater {
     fn flat(&self, q: V2) -> V2 {
         let k = if self.turn.abs() < 0.25 { 0.25 * self.turn.signum() } else { self.turn };
         [self.x + q[0] * self.s * k, self.root_y + (q[1] + self.bob()) * self.s]
+    }
+
+    /// Paws (world): a slow amble; front claws rip in turn while digging; spread when rearing.
+    fn paws(&self) -> [V2; 4] {
+        let (s, f) = (self.s, self.facing);
+        let mut out = [[0.0; 2]; 4];
+        for (i, hip) in HIPS.iter().enumerate() {
+            let a = 2.0 * PI * (self.phase + LEG_PHASE[i]);
+            let mut foot = [hip[0] + a.sin() * 14.0 * self.walk, -(a.cos().max(0.0)) * 10.0 * self.walk];
+            let front = i % 2 == 1;
+            if front && self.state == State::Dig {
+                let ph = (self.strike_t + if i == 1 { 0.5 } else { 0.0 }).fract();
+                let up = [hip[0] + 34.0, -46.0];
+                let down = [hip[0] + 62.0, 2.0];
+                foot = if ph < 0.6 { lerp(down, up, smooth(ph / 0.6)) } else { lerp(up, down, ((ph - 0.6) / 0.15).min(1.0)) };
+            }
+            // Hind feet stay planted (rearing turns about them).
+            let mut fw = if front { self.world(foot) } else { self.flat(foot) };
+            if self.state == State::Rear && front {
+                // Arms out wide: the threat hug.
+                let hw = self.world(*hip);
+                let up = smooth(self.state_t / 0.35) * (1.0 - smooth((self.state_t - 1.35) / 0.35));
+                let spread = if i == 1 { [34.0, -112.0] } else { [64.0, -30.0] };
+                let wob = 5.0 * (self.t * 12.0 + i as f32 * 2.0).sin();
+                let arm = add(hw, [f * spread[0] * s, (spread[1] + wob) * s]);
+                fw = lerp(fw, arm, up);
+            } else {
+                // Never below the sand line (tilted with the body for the front feet).
+                let gl = if front { self.world([foot[0], 0.0])[1] } else { self.root_y + self.bob() * s };
+                fw[1] = fw[1].min(gl + 2.0 * s);
+            }
+            out[i] = fw;
+        }
+        out
     }
 
     /// Head centre (world).
@@ -921,33 +957,13 @@ impl Creature for Anteater {
         rig.ear = [ear[0], ear[1], 7.0 * s, 0.0];
         let eye = add(h, [f * 7.0 * s, -6.0 * s]);
         rig.eye = [eye[0], eye[1], 4.2 * s, 0.0];
-        // Legs: a slow amble; front claws rip in turn while digging; spread when rearing.
+        // Legs: hip to paw with a joint, front elbows forward, hind hocks back.
+        let paws = self.paws();
         for (i, hip) in HIPS.iter().enumerate() {
-            let a = 2.0 * PI * (self.phase + LEG_PHASE[i]);
-            let mut foot = [hip[0] + a.sin() * 14.0 * self.walk, -(a.cos().max(0.0)) * 10.0 * self.walk];
-            let front = i % 2 == 1;
-            if front && self.state == State::Dig {
-                let ph = (self.strike_t + if i == 1 { 0.5 } else { 0.0 }).fract();
-                let up = [hip[0] + 34.0, -46.0];
-                let down = [hip[0] + 62.0, 2.0];
-                foot = if ph < 0.6 { lerp(down, up, smooth(ph / 0.6)) } else { lerp(up, down, ((ph - 0.6) / 0.15).min(1.0)) };
-            }
             let hw = self.world(*hip);
-            // Hind feet stay planted (rearing turns about them).
-            let mut fw = if front { self.world(foot) } else { self.flat(foot) };
-            if self.state == State::Rear && front {
-                // Arms out wide: the threat hug.
-                let up = smooth(self.state_t / 0.35) * (1.0 - smooth((self.state_t - 1.35) / 0.35));
-                let spread = if i == 1 { [34.0, -112.0] } else { [64.0, -30.0] };
-                let wob = 5.0 * (self.t * 12.0 + i as f32 * 2.0).sin();
-                let arm = add(hw, [f * spread[0] * s, (spread[1] + wob) * s]);
-                fw = lerp(fw, arm, up);
-            } else {
-                // Never below the sand line (tilted with the body for the front feet).
-                let gl = if front { self.world([foot[0], 0.0])[1] } else { self.root_y + self.bob() * s };
-                fw[1] = fw[1].min(gl + 2.0 * s);
-            }
-            rig.legs[i] = [hw[0], hw[1], fw[0], fw[1]];
+            rig.legs[i] = [hw[0], hw[1], paws[i][0], paws[i][1]];
+            let toward = if i % 2 == 1 { f } else { -f };
+            rig.set_knee(i, leg_joint(hw, paws[i], LEG_LEN * s, toward));
         }
         rig.leg_r = [17.0 * s, 11.0 * s, 0.0, 0.0];
         // Coat: grey-brown, nudged toward the theme; black stripe, cream edges and legs.
@@ -1045,6 +1061,12 @@ impl Creature for Anteater {
             self.dust(e, 10, 0.5, &mut rng);
         }
         self.set(State::Rear);
+    }
+
+    fn feet(&self) -> Vec<[f32; 2]> {
+        let paws = self.paws();
+        // Front paws spread wide while rearing are in the air.
+        if self.state == State::Rear { vec![paws[0], paws[2]] } else { paws.to_vec() }
     }
 
     fn pets(&self) -> u32 {

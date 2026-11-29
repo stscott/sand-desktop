@@ -14,8 +14,8 @@ fn fs_pug(p: vec2<f32>) -> vec4<f32> {
 
     // Far legs, in shadow.
     let dfar = min(
-        sd_cone(p, rig.legs[0].xy, rig.legs[0].zw, lr.x, lr.y),
-        sd_cone(p, rig.legs[1].xy, rig.legs[1].zw, lr.x, lr.y),
+        sd_leg(p, 0u, lr.x, lr.y),
+        sd_leg(p, 1u, lr.x, lr.y),
     );
     if dfar < 2.0 {
         col = over(col, mix(fawn * 0.74, dark, smoothstep(-ol, -0.3, dfar)), cov(dfar));
@@ -44,8 +44,8 @@ fn fs_pug(p: vec2<f32>) -> vec4<f32> {
     d = smin(d, sd_circle(p, rig.head.xy, rig.head.z), rig.head.w);
     d = smin(d, sd_circle(p, mz.xy, mz.z), 6.0 * s);
     let dl = min(
-        sd_cone(p, rig.legs[2].xy, rig.legs[2].zw, lr.x, lr.y),
-        sd_cone(p, rig.legs[3].xy, rig.legs[3].zw, lr.x, lr.y),
+        sd_leg(p, 2u, lr.x, lr.y),
+        sd_leg(p, 3u, lr.x, lr.y),
     );
     d = smin(d, dl, 8.0 * s);
     if d < 2.0 {

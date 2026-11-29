@@ -50,7 +50,7 @@ use capture::{CaptureHandler, Capturer, Image, Pending, Purpose};
 use config::{Config, Palette};
 use gpu::{CreatureFrame, Gpu, Sim, StepParams};
 use creatures::{Env, Particle, Rig, Zoo};
-use colony::{AntSprite, Colony, MAX_OPS, OP_DROP, Op, View};
+use colony::{AntSprite, Colony, MAX_OPS, Op, View};
 use grid::{Grid, Rng};
 use hypr::MonState;
 
@@ -523,11 +523,9 @@ impl App {
             o.running = true;
             o.last_event = now;
             o.dirty = true;
-            // Grains a creature puts back (sneezes, digging): drop ops on the GPU.
+            // Grains a creature puts back (sneezes, digging) and its footprints: GPU cell ops.
             let c = cell_px * sc;
-            for (x, y, v) in o.zoo.drops() {
-                o.drop_ops.push([(x / c) as u32, (y / c).max(0.0) as u32, OP_DROP, v]);
-            }
+            o.drop_ops.extend(o.zoo.ops(c));
         }
         if !o.drop_ops.is_empty() {
             o.dirty = true;
