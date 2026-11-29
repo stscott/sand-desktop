@@ -57,9 +57,9 @@ impl Rig {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        // Keep test renders off the display GPU when the experiments card is present.
-        let want = if cfg.adapter.is_empty() { "3080" } else { cfg.adapter.as_str() };
-        let gpu = Gpu::new(instance, None, want);
+        // SAND_ADAPTER (GPU name substring) keeps test renders off the display GPU on multi-GPU machines.
+        let want = std::env::var("SAND_ADAPTER").unwrap_or_else(|_| cfg.adapter.clone());
+        let gpu = Gpu::new(instance, None, &want);
         let sim = Sim::new(&gpu, grid.w as u32, grid.h as u32, &grid.data);
         sim.set_render_params(&gpu, &cfg, &Palette::load(), cfg.cell_px as f32, false);
         sim.set_main_view(&gpu, W as f32, H as f32, None);

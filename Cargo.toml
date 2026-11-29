@@ -2,6 +2,12 @@
 name = "sand-desktop"
 version = "0.1.0"
 edition = "2024"
+description = "A GPU falling-sand layer over Hyprland windows, with visiting animals"
+license = "MIT"
+repository = "https://github.com/stscott/sand-desktop"
+readme = "README.md"
+keywords = ["hyprland", "wayland", "falling-sand", "wgpu", "desktop"]
+categories = ["simulation", "gui"]
 
 [dependencies]
 bytemuck = "1.25.2"

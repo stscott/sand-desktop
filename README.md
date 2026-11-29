@@ -1,14 +1,78 @@
 # sand-desktop
 
-An animated falling-sand layer for Hyprland (Omarchy). The sand sits **on top of windows**:
-windows are slippery tilted glass, so sand that lands on one briefly covers it, then slides
-toward the window's nearer side edge and pours off onto whatever is below. On the bare desktop
-the sand forms wind-shaped dunes. Closing a window crumbles it into sand in the window's own
-colours, which then mixes into the desert. With draw mode on you can carve grooves with the
-mouse.
+An animated falling-sand layer for Hyprland, made for [Omarchy](https://omarchy.org). The sand
+sits **on top of windows**: windows are slippery tilted glass, so sand that lands on one
+briefly covers it, then slides toward the window's nearer side edge and pours off onto
+whatever is below. On the bare desktop the sand forms wind-shaped dunes. Closing a window
+crumbles it into sand in the window's own colours, which then mixes into the desert. Now and
+then a visitor wanders in: an elephant that vacuums up heaps, a pug, a cat, an ostrich, a
+dung beetle, an ant colony and its anteater, a camel, a sandworm, and a robot groundskeeper
+that rakes the dunes flat.
+
+![A window crumbling into sand](docs/dissolve.jpg)
+
+![Visitors: the sandworm and a pug](docs/visitors.jpg)
 
 It is a standalone Wayland client (Rust, wgpu on Vulkan, smithay-client-toolkit), so if it
-misbehaves only this process dies. It never runs inside omarchy-shell.
+misbehaves only this process dies. It never runs inside omarchy-shell; the optional Omarchy
+bar widget is just an on/off switch for it.
+
+## Status: an experiment, lightly tested
+
+This project was an experiment to see how quickly something like this could be built with
+AI. It was written in about a day, almost entirely by an AI coding agent working from
+prompts and feedback. It has been run on exactly one machine: Omarchy (Arch, Hyprland) with
+an NVIDIA RTX 4090 at 4K, 120 Hz, a single monitor. It has not been tried on AMD or Intel
+GPUs, multiple monitors, fractional scaling, or any other distro or compositor. Expect rough
+edges. It draws over your windows (with no input unless you turn draw mode on), and
+`sand-desktop off` turns it off.
+
+Issues and pull requests are welcome; there is no roadmap or promise of maintenance.
+
+## Requirements
+
+- **Hyprland**: it uses Hyprland IPC for window geometry and the `hyprland_toplevel_export_v1`
+  protocol to capture a window before it crumbles. The example keybinds below use Hyprland's
+  Lua config syntax, as on current Omarchy.
+- A Vulkan-capable GPU and driver.
+- Rust (`cargo`, edition 2024) to build it.
+- Optional: Omarchy (sand colours follow the current theme; otherwise built-in sand colours
+  are used), an NVIDIA GPU (NVML is used to stay quiet while the GPU is busy), `foot` and
+  `jq` for `demo.sh`.
+
+## Install
+
+```sh
+git clone https://github.com/stscott/sand-desktop
+cd sand-desktop
+./install.sh
+```
+
+`install.sh` builds a release binary, copies it to `~/.local/bin/sand-desktop`, installs the
+systemd user service `sand-desktop.service` (tied to the graphical session) and turns it on.
+On Omarchy it also adds the **Sand Desktop** bar widget. Options: `--no-start` (install
+but leave it off), `--link` (symlink the binary and widget to the checkout instead of
+copying, for hacking on it), `--uninstall` (removes everything it added; your config and
+saved sand are kept). After a `git pull`, run `./install.sh` again to rebuild.
+
+## Turning it on and off
+
+```sh
+sand-desktop off      # stop it and keep it off across logins (saves the sand first)
+sand-desktop on       # start it and start it at every login
+sand-desktop toggle
+```
+
+These are `systemctl --user enable --now` / `disable --now sand-desktop.service`. On Omarchy,
+click the bar widget (a grain icon, dimmed when off) to toggle; right-click it to summon a
+random visitor. If the widget isn't on your bar: `omarchy plugin enable stscott.sand-desktop`.
+A keybind works too:
+
+```lua
+o.bind("SUPER + CTRL + ALT + S", "Toggle sand desktop", "sand-desktop toggle")
+```
+
+Try `./demo.sh` in a terminal for a guided tour of every trick.
 
 ## How it works
 
@@ -92,7 +156,9 @@ misbehaves only this process dies. It never runs inside omarchy-shell.
   (`<name>_visits_per_hour`, Poisson, at least a minute apart) when the sand has been idle a
   minute, there is sand to eat, nobody else (incl. the elephant) is on screen, the screen is
   not locked or off, and the quiet rule allows; `ctl visit <name>` summons one any time
-  (except in fullscreen). **The pug** trots in, sniffs (dust puffs), digs (sand flies back
+  (except in fullscreen). The visitors: `elephant`, `pug`, `cat`, `ostrich`, `beetle`,
+  `anteater`, `camel`, `sandworm` and `rake` (the robot groundskeeper). **The pug** trots
+  in, sniffs (dust puffs), digs (sand flies back
   between its legs and lands behind it), licks up about `pug_appetite` grains, sneezes about
   a tenth of them back out of its nose, maybe does a zoomie, and trots off. While a visitor
   that can be petted is on screen, the layer's input region is its tight bounding box
@@ -117,12 +183,13 @@ misbehaves only this process dies. It never runs inside omarchy-shell.
 ## Control
 
 ```
+sand-desktop on|off|toggle             # start/stop the service (persists across logins)
 sand-desktop ctl draw on|off|toggle    # mouse carving; off by default
 sand-desktop ctl carve X1 Y1 X2 Y2     # carve a groove (logical px, first output)
 sand-desktop ctl pour X Y AMOUNT       # drop a heap of AMOUNT grains centred on X,Y
 sand-desktop ctl dissolve ADDRESS|active  # crumble a window into sand, then close it (target required)
 sand-desktop ctl feed [AMOUNT|all]     # call the elephant to eat AMOUNT grains (default all)
-sand-desktop ctl visit NAME            # summon a visitor (pug, elephant, ...)
+sand-desktop ctl visit NAME            # summon a visitor (pug, elephant, sandworm, ...)
 sand-desktop ctl pug                   # same as visit pug
 sand-desktop ctl pet                   # pet the visitor on screen (same as a click on it)
 sand-desktop ctl ants on|off|spawn     # enable/pause the ants (kept across restarts); spawn founds a colony now or adds 3 ants
@@ -132,12 +199,12 @@ sand-desktop ctl quit
 sand-desktop debug-render --scenario dune|window-slide|dissolve|stream|spike|elephant|ants|visit:NAME [--frames N] [--out PREFIX]
 ```
 
-The control socket is `$XDG_RUNTIME_DIR/sand-desktop.sock`. The binary is also linked as
-`~/.local/bin/sand-desktop`.
+The control socket is `$XDG_RUNTIME_DIR/sand-desktop.sock`.
 
-`debug-render` runs the same compute and render shaders offscreen at 3840x2134 (the live surface) (on the RTX
-3080 Ti when present) with synthetic windows and writes PNG frames composited over a fake
-desktop, for checking the look without touching the live screen. `ants` runs a colony at
+`debug-render` runs the same compute and render shaders offscreen at 3840x2134 with synthetic
+windows and writes PNG frames composited over a fake desktop, for checking the look without
+touching the live screen (`SAND_ADAPTER=<GPU name substring>` picks the GPU, e.g. to keep it
+off the one driving the display). `ants` runs a colony at
 accelerated time (`--frames` ant ticks, default 9000 = 15 min) and then collapses it with a
 pour and lets the ants dig out. `visit:NAME` (or `visit:a,b` for several in turn) pours a heap
 and runs the visit. Environment knobs: `SAND_FPS` (creature frame rate, default 60; live runs at
@@ -150,7 +217,7 @@ While draw mode is on, the layer takes pointer input over the whole screen (it i
 the windows): left-drag carves a groove, and nothing else gets clicks until you switch draw
 mode off again.
 
-### Suggested keybinds (not installed; add them yourself)
+### Suggested keybinds (not installed; add them to `~/.config/hypr/bindings.lua`)
 
 Omarchy's close binding is `o.bind("SUPER + W", "Close window", hl.dsp.window.close())`
 (`/usr/share/omarchy/default/hypr/bindings/tiling.lua`). To make it crumble windows into
@@ -197,7 +264,8 @@ o.bind("SUPER + ALT + D", "Toggle sand drawing", "sand-desktop ctl draw toggle")
 | `trunk_reach_px` | 36 | the elephant pulls only grains this close to its trunk opening |
 | `pug_scale` | 1.0 | pug size (about 190 px tall at 1.0) |
 | `pug_appetite` | 5000 | grains a pug eats per visit |
-| `<name>_visits_per_hour` | 0 | surprise visits per hour for each visitor (e.g. `pug_visits_per_hour`) |
+| `<name>_visits_per_hour` | per visitor | surprise visits per hour (defaults: cat, beetle, ostrich 6; camel 4; anteater 3; sandworm, rake 2; pug, elephant 0) |
+| `<name>_scale` | 1.0 | size of each visitor (e.g. `camel_scale`) |
 | `game_process_patterns` | [] | extra process names that count as games (quiet rule) |
 | `gpu_busy_pct` | 40 | a GPU above this for two samples 1 s apart means quiet |
 | `gpu_busy_mem_mb` | 2000 | another compute process using this much VRAM means quiet |
@@ -218,11 +286,10 @@ It runs as a systemd user service tied to the graphical session:
 ```
 systemctl --user status sand-desktop
 systemctl --user restart sand-desktop
-systemctl --user disable --now sand-desktop   # stop it and keep it from starting again
 journalctl --user -u sand-desktop             # log
 ```
 
-Build: `cargo build --release` (binary at `target/release/sand-desktop`).
+Build by hand: `cargo build --release` (binary at `target/release/sand-desktop`).
 
 ## Limitations
 
@@ -234,3 +301,10 @@ Build: `cargo build --release` (binary at `target/release/sand-desktop`).
 - A resize of the output regenerates the sand (saved state is only restored at the same size).
 - Ants work on a snapshot of their region; while grains are actively falling there they may
   act on a slightly stale view for a frame (ops that no longer apply are rejected on the GPU).
+- Only tested on one machine (see [Status](#status-an-experiment-lightly-tested)).
+
+## License
+
+MIT, see [LICENSE](LICENSE). Dependencies are MIT/Apache-2.0/Zlib/ISC-style permissive,
+except `wayland-protocols-hyprland` (generated Hyprland protocol bindings), which is
+LGPL-3.0. This repository ships source only; if you distribute binaries, mind its terms.

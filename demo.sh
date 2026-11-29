@@ -1,8 +1,9 @@
 #!/bin/bash
 # sand-desktop demo: a guided show of every trick. Press Enter to advance each act.
-# Run it in a terminal pane: ~/ai/sand-desktop/demo.sh   (Ctrl-C quits; the sand stays as it is)
+# Run it in a terminal: ./demo.sh   (Ctrl-C quits; the sand stays as it is). Needs foot and jq.
 set -u
 C=sand-desktop
+HERE=$(dirname "$(readlink -f "$0")")
 W=$(hyprctl monitors -j | jq '.[0].width')
 H=$(hyprctl monitors -j | jq '.[0].height')
 DEMO_TITLE="sand-demo"
@@ -37,7 +38,7 @@ rain 60000; wait_idle
 next
 
 say "2. Windows are slippery glass" "Sand landing on a window slides off its sides."
-hyprctl dispatch "hl.dsp.exec_cmd(\"foot --title $DEMO_TITLE $HOME/ai/sand-desktop/screenshots/colorbars.sh\", { float = true, size = \"1400 900\", move = \"$((W / 2 - 700)) $((H / 2 - 600))\" })" >/dev/null
+hyprctl dispatch "hl.dsp.exec_cmd(\"foot --title $DEMO_TITLE $HERE/scripts/colorbars.sh\", { float = true, size = \"1400 900\", move = \"$((W / 2 - 700)) $((H / 2 - 600))\" })" >/dev/null
 for _ in $(seq 20); do [[ -n $(demo_window) ]] && break; sleep 0.25; done
 sleep 1
 $C ctl pour $((W / 2)) 150 50000 >/dev/null; wait_idle

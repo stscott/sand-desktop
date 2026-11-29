@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "stscott.sand-desktop",
+  "name": "Sand Desktop",
+  "version": "0.1.0",
+  "author": "Steven Scott",
+  "license": "MIT",
+  "description": "Bar switch for sand-desktop, the falling-sand layer: click turns it on or off, right-click calls a visitor.",
+  "homepage": "https://github.com/stscott/sand-desktop",
+  "repository": "https://github.com/stscott/sand-desktop",
+  "keywords": ["sand", "desktop", "toy"],
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Sand Desktop",
+    "description": "Turn the falling sand on or off",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
