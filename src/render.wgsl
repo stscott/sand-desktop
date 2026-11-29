@@ -498,7 +498,7 @@ fn px_snap(p: vec2<f32>) -> vec2<f32> {
 // For creature shaders: whether eyes go through `px_eye` (every pixel-based style, and clay,
 // where it draws a glossy clay ball instead).
 fn styled_eyes() -> bool {
-    return PIXEL_STYLE || STYLE == STYLE_CLAY;
+    return PIXEL_STYLE || STYLE == STYLE_CLAY || STYLE == STYLE_DECO;
 }
 
 // For creature shaders: whether visitors are drawn as claymation (eyes as `px_eye` clay balls).
@@ -531,6 +531,11 @@ fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>,
     }
     if STYLE == STYLE_CLAY {
         return clay_eye(p, c, r, look, white, pupil, lid, lid_col);
+    }
+    if STYLE == STYLE_DECO {
+        let e = deco_eye(p, c, r, look, white, pupil, lid);
+        eye_hit = eye_hit || e.a > 0.0;
+        return e;
     }
     let b = px_block();
     let n = max(2.0, round(2.0 * r / b));
@@ -1699,6 +1704,145 @@ fn constellation_creature(p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(min(rgb, vec3<f32>(a)) * o, a * o);
 }
 
+// ---- deco style -------------------------------------------------------------------------
+// Art Deco poster: the smooth drawing sampled on a ring 2.2 px round the pixel for a bold, even
+// gold outline (a black keyline just outside) and black lines between colour regions. Each
+// region's colour is mapped by lightness and hue family to black, bronze, gold, cream or teal,
+// and shading gives way to ornament fixed to the body: dense stepped gold lines in black,
+// chevrons in bronze, concentric arcs round the head in teal, sunburst rays from the head in
+// gold (with a flat linear sheen), plain cream in the lights. Eyes are geometric almonds in a
+// gold ring (`deco_eye`, through `px_eye`).
+
+// Set by `px_eye` when it draws an eye pixel in deco: the style keeps eye
+// pixels as drawn instead of restyling them.
+var<private> eye_hit: bool;
+
+const DECO_GOLD: vec3<f32> = vec3<f32>(0.86, 0.67, 0.28);
+const DECO_BLACK: vec3<f32> = vec3<f32>(0.04, 0.04, 0.05);
+const DECO_CREAM: vec3<f32> = vec3<f32>(0.95, 0.9, 0.77);
+const DECO_TEAL: vec3<f32> = vec3<f32>(0.04, 0.33, 0.32);
+const DECO_BRONZE: vec3<f32> = vec3<f32>(0.5, 0.33, 0.13);
+
+// Flat gold with a soft linear sheen across the body.
+fn deco_gold(lp: vec2<f32>) -> vec3<f32> {
+    let band = 0.5 + 0.5 * sin(dot(lp, vec2<f32>(0.7071, -0.7071)) / 13.0);
+    return DECO_GOLD * (0.9 + 0.2 * band * band);
+}
+
+// A deco eye: a cream almond (two arcs meeting in points) in a gold ring, a round black pupil
+// toward `look`, the lid black from the top (shut: a gold line). Alpha 0 outside.
+fn deco_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>, pupil: vec3<f32>, lid: f32) -> vec4<f32> {
+    let rr = max(r, 2.5) * 1.2;
+    let q = p - c;
+    // Almond: intersection of two circles above and below the centre.
+    let k = rr * 1.25;
+    let off = k - rr * 0.62;
+    let d = max(length(q - vec2<f32>(0.0, off)), length(q + vec2<f32>(0.0, off))) - k;
+    let ring = max(1.3, 0.2 * rr);
+    if d > ring {
+        return vec4<f32>(0.0);
+    }
+    if d > 0.0 {
+        return vec4<f32>(DECO_GOLD, 1.0);
+    }
+    if lid > 0.85 {
+        return select(vec4<f32>(DECO_BLACK, 1.0), vec4<f32>(DECO_GOLD, 1.0), abs(q.y) < ring * 0.6);
+    }
+    if q.y < (2.0 * lid - 1.0) * rr * 0.62 {
+        return vec4<f32>(DECO_BLACK, 1.0);
+    }
+    let beady = luma(pupil) > luma(white);
+    let pc = clamp(look, vec2<f32>(-1.0), vec2<f32>(1.0)) * vec2<f32>(0.45, 0.2) * rr;
+    let pr = select(0.42, 0.3, beady) * rr;
+    if length(q - pc) < pr {
+        return vec4<f32>(select(DECO_BLACK, DECO_GOLD, beady), 1.0);
+    }
+    return vec4<f32>(select(DECO_CREAM, DECO_BLACK, beady), 1.0);
+}
+
+fn deco_creature(p: vec2<f32>) -> vec4<f32> {
+    var c0 = vec3<f32>(0.0);
+    var in0 = false;
+    var e0 = false;
+    var edge = false;
+    var near = false;
+    var bound = false;
+    // Mean colour of the covered samples: regions take their tone from it, so fine texture
+    // (a sand ball's speckle) does not break into noise.
+    var msum = vec3<f32>(0.0);
+    var mn = 0.0;
+    // One `creature_at` call site in a loop the driver can't unroll (u.style.w is 0).
+    for (var k = 0u; k < 9u + u32(u.style.w); k++) {
+        eye_hit = false;
+        let s = creature_at(p + ring_off(k, 2.2, 0.0));
+        let inside = s.a >= 0.5;
+        let c = unpremul(s);
+        if k == 0u {
+            c0 = c;
+            in0 = inside;
+            e0 = eye_hit;
+            msum = select(vec3<f32>(0.0), c, inside);
+            mn = select(0.0, 1.0, inside);
+            continue;
+        }
+        if !in0 {
+            near = near || inside;
+        } else if !inside {
+            edge = true;
+        } else if !e0 && !eye_hit && length(c - c0) > 0.34 && luma(c0) >= luma(c) {
+            bound = true;
+        }
+        if inside {
+            msum += c;
+            mn += 1.0;
+        }
+    }
+    let a = u.opacity;
+    let lp = p - rig.body.xy;
+    if !in0 {
+        return select(vec4<f32>(0.0), vec4<f32>(DECO_BLACK * a, a), near);
+    }
+    if e0 {
+        return vec4<f32>(c0 * a, a);
+    }
+    if edge {
+        return vec4<f32>(deco_gold(lp) * a, a);
+    }
+    if bound {
+        return vec4<f32>(DECO_BLACK * a, a);
+    }
+    let cm = mix(c0, msum / max(mn, 1.0), 0.7);
+    let lift = clamp(0.42 / max(luma(rig.body_col.rgb), 0.01), 1.0, 3.0);
+    let l = luma(cm) * lift;
+    let sat = max(max(cm.r, cm.g), cm.b) - min(min(cm.r, cm.g), cm.b);
+    let cool = cm.b >= cm.r || sat < 0.1;
+    let hc = select(rig.body.xy, rig.head.xy, any(rig.head.xy != vec2<f32>(0.0)));
+    let hq = p - hc;
+    var col: vec3<f32>;
+    if luma(c0) < 0.04 {
+        // True blacks (pupils, mouths) stay plain.
+        col = DECO_BLACK;
+    } else if l < 0.2 {
+        // Dark: dense stepped gold lines.
+        let y = lp.y + 2.0 * floor(lp.x / 10.0);
+        col = select(DECO_BLACK, DECO_GOLD * 0.85, fract(y / 3.5) < 0.3);
+    } else if l > 0.78 {
+        col = DECO_CREAM;
+    } else if cool {
+        // Cool hues and greys: teal with concentric gold arcs round the head.
+        col = select(DECO_TEAL, DECO_GOLD * 0.8, fract(length(hq) / 7.0) < 0.15);
+    } else if l < 0.4 {
+        // Warm mid-dark: bronze with black chevrons.
+        let x = abs(fract(lp.x / 10.0) - 0.5) * 10.0;
+        col = select(DECO_BRONZE, DECO_BLACK, fract((lp.y + x) / 5.0) < 0.28);
+    } else {
+        // Warm mid: gold with sunburst rays from the head.
+        let ray = fract(atan2(hq.y, hq.x) * 28.0 / 6.2831853) < 0.5;
+        col = deco_gold(lp) * select(0.86, 1.0, ray);
+    }
+    return vec4<f32>(col * a, a);
+}
+
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -1767,6 +1911,10 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     }
     if m == STYLE_CONSTELLATION {
         o.col = select(mix(o.col, vec3<f32>(1.0), 0.5), mix(u.accent.rgb, vec3<f32>(1.0), 0.3), pt.v < 0x100u);
+    }
+    if m == STYLE_DECO && o.heart == 0u {
+        o.col = DECO_GOLD;
+        o.heart = select(0u, 3u, (n & 1u) == 1u);
     }
     if m == STYLE_CRT {
         o.col = crt_shade(select(max(crt_level(o.col), 1u), 3u, pt.v < 0x100u));
@@ -1846,6 +1994,13 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
             return vec4<f32>(in.col * a, a);
         }
         let a = select(0.0, u.opacity, length(q) < 1.0);
+        return vec4<f32>(in.col * a, a);
+    }
+    if m == STYLE_DECO && in.heart != 1u {
+        // Deco: a gold diamond, or a gold chevron (heart 3).
+        let q = in.uv;
+        let on = select(abs(q.x) + abs(q.y) < 0.95, abs(q.x) < 0.95 && abs(q.y + 0.9 * abs(q.x) - 0.3) < 0.34, in.heart == 3u);
+        let a = select(0.0, u.opacity, on);
         return vec4<f32>(in.col * a, a);
     }
     if in.heart == 1u {
