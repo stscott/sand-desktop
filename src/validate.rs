@@ -1039,12 +1039,12 @@ pub fn main(args: &[String]) -> i32 {
                     let _ = STYLE.set(v);
                 }
                 None => {
-                    eprintln!("validate: --style smooth|pixel|ascii|mono|term|cutout");
+                    eprintln!("validate: --style smooth|pixel|ascii|mono|term|cutout|comic");
                     return 2;
                 }
             },
             _ => {
-                eprintln!("usage: sand-desktop validate [--live] [--vision] [--only SUBSTRING] [--style smooth|pixel|ascii|mono|term|cutout] [--out DIR]");
+                eprintln!("usage: sand-desktop validate [--live] [--vision] [--only SUBSTRING] [--style smooth|pixel|ascii|mono|term|cutout|comic] [--out DIR]");
                 return 2;
             }
         }

@@ -626,9 +626,12 @@ impl Sim {
         gpu.visitor_style.set(cfg.visitor_style);
         let block = cell_phys * cfg.visitor_pixel as f32;
         let mut style = [0.0; 12 + 64];
-        // Cutout is drawn at full resolution: creatures' simplified drawing on a 1 px grid.
-        style[1] = if cfg.visitor_style == crate::config::VisitorStyle::Cutout { 1.0 } else { block };
-        style[2] = 3.0 * block;
+        // Cutout and comic are drawn at full resolution: creatures' simplified drawing on a 1 px
+        // grid. z: the ascii character cell width, or the comic halftone dot pitch.
+        use crate::config::VisitorStyle as V;
+        let full = matches!(cfg.visitor_style, V::Cutout | V::Comic);
+        style[1] = if full { 1.0 } else { block };
+        style[2] = if cfg.visitor_style == V::Comic { (1.25 * block).max(4.0) } else { 3.0 * block };
         style[4..8].copy_from_slice(&pal.foreground);
         style[8..12].copy_from_slice(&pal.background);
         style[12..].copy_from_slice(pal.ansi.as_flattened());

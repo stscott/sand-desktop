@@ -245,7 +245,7 @@ sand-desktop ctl feed [AMOUNT|all]     # call the elephant to eat AMOUNT grains 
 sand-desktop ctl visit NAME            # summon a visitor (pug, elephant, sandworm, ...)
 sand-desktop ctl pug                   # same as visit pug
 sand-desktop ctl pet                   # pet the visitor on screen (same as a click on it)
-sand-desktop ctl visitors smooth|pixel|ascii|mono|term|cutout|toggle  # how visitors are drawn; toggle cycles (kept across restarts)
+sand-desktop ctl visitors smooth|pixel|ascii|mono|term|cutout|comic|toggle  # how visitors are drawn; toggle cycles (kept across restarts)
 sand-desktop ctl ants on|off|spawn     # enable/pause the ants (kept across restarts); spawn founds a colony now or adds 3 ants
 sand-desktop ctl ants grow N           # add N ants to the colony now (and wake it)
 sand-desktop ctl status                # grid, state (active/idle/hidden), grains, steps, elephant, ants
@@ -321,8 +321,8 @@ o.bind("SUPER + ALT + D", "Toggle sand drawing", "sand-desktop ctl draw toggle")
 | `pug_appetite` | 5000 | grains a pug eats per visit |
 | `<name>_visits_per_hour` | per visitor | surprise visits per hour (defaults: cat, beetle, ostrich 6; camel 4; anteater 3; sandworm, rake 2; pug, elephant 0) |
 | `<name>_scale` | 1.0 | size of each visitor (e.g. `camel_scale`) |
-| `visitor_style` | "smooth" | `"pixel"` draws every visitor as pixel art on the sand grid: flat shading bands, hard edges, a one-block dark outline. `"ascii"` draws them as terminal text art: one glyph per character cell in the visitor's colours on a dimmed cell, denser glyphs for brighter parts, `_ - \| / \` along the edges, `o` for eyes. `"mono"` is 1-bit pixel art in the theme's foreground and background: solid outline, dithered shading. `"term"` is the pixel art in the theme's 16 terminal colours: every block takes the closest one (keeping light parts lighter than dark ones), the outline the darkest; it follows theme changes. `"cutout"` draws them at full resolution as construction-paper cutouts: flat slightly faded paper colours with a faint fibre grain, scissor-cut edges, small drop shadows under the pieces, big white oval eyes with dot pupils, choppy stop-motion poses. `ctl visitors` switches it live |
-| `visitor_pixel` | 2 | pixel, mono and term style block size, in sand cells; ascii character cells are 3 blocks wide and 6 tall |
+| `visitor_style` | "smooth" | `"pixel"` draws every visitor as pixel art on the sand grid: flat shading bands, hard edges, a one-block dark outline. `"ascii"` draws them as terminal text art: one glyph per character cell in the visitor's colours on a dimmed cell, denser glyphs for brighter parts, `_ - \| / \` along the edges, `o` for eyes. `"mono"` is 1-bit pixel art in the theme's foreground and background: solid outline, dithered shading. `"term"` is the pixel art in the theme's 16 terminal colours: every block takes the closest one (keeping light parts lighter than dark ones), the outline the darkest; it follows theme changes. `"cutout"` draws them at full resolution as construction-paper cutouts: flat slightly faded paper colours with a faint fibre grain, scissor-cut edges, small drop shadows under the pieces, big white oval eyes with dot pupils, choppy stop-motion poses. `"comic"` draws them at full resolution as a printed comic book: a bold black ink outline (heavier on the shadow side), thin ink lines between parts, flat saturated colours shaded with halftone dots, solid black deep shadows, slightly off-register colour, white eyes with bold pupils and a highlight; HONK gets comic lettering on a yellow burst. `ctl visitors` switches it live |
+| `visitor_pixel` | 2 | pixel, mono and term style block size, in sand cells; ascii character cells are 3 blocks wide and 6 tall; comic halftone dots are spaced 1.25 blocks apart |
 | `visitor_fps` | 0 | every style but smooth: step visitor poses at this rate for a sprite feel (e.g. 12; 0 = every frame, except cutout, which steps at 10); the sand keeps running smoothly |
 | `game_process_patterns` | [] | extra process names that count as games (quiet rule) |
 | `gpu_busy_pct` | 40 | a GPU above this for two samples 1 s apart means quiet |
@@ -358,7 +358,7 @@ sand-desktop validate                  # offscreen checks (about 2 minutes)
 sand-desktop validate --live           # plus checks on the real desktop (about 2 more minutes)
 sand-desktop validate --vision         # plus a local vision model's opinion on some frames
 sand-desktop validate --only cat       # just the checks whose name contains "cat"
-sand-desktop validate --style pixel    # draw the visitors in pixel, ascii, mono, term or cutout style (default smooth)
+sand-desktop validate --style pixel    # draw the visitors in pixel, ascii, mono, term, cutout or comic style (default smooth)
 ```
 
 - **Offscreen** (the real shaders on a fake desktop, with built-in defaults rather than your

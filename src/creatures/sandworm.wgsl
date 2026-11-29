@@ -327,9 +327,25 @@ fn sandworm_honk(p: vec2<f32>) -> f32 {
 }
 
 fn sandworm_text(col: vec4<f32>, d: f32, w: f32, a: f32, fill: vec3<f32>) -> vec4<f32> {
-    var c = over(col, vec3<f32>(0.03, 0.02, 0.02), cov(d - w - 3.5) * a);
-    c = over(c, fill, cov(d - w) * a);
+    // Comic style: bold lettering, a heavier ink outline and a red fill over its yellow burst.
+    let ol = select(3.5, 6.0, comic_style());
+    var c = over(col, vec3<f32>(0.03, 0.02, 0.02), cov(d - w - ol) * a);
+    c = over(c, select(fill, vec3<f32>(0.92, 0.12, 0.08), comic_style()), cov(d - w) * a);
     return c;
+}
+
+// Comic style: a spiky yellow burst in an ink outline behind a text emote centred at `c`
+// (radii `r` px). Other styles: unchanged.
+fn sandworm_burst(col: vec4<f32>, p: vec2<f32>, c: vec2<f32>, r: vec2<f32>, a: f32) -> vec4<f32> {
+    if !comic_style() {
+        return col;
+    }
+    let q = (p - c) / r;
+    let k = fract(atan2(q.y, q.x) * 14.0 / 6.2831853 + 0.25);
+    let d = (length(q) - (0.74 + 0.26 * abs(2.0 * k - 1.0))) * min(r.x, r.y);
+    var o = over(col, vec3<f32>(0.03, 0.02, 0.02), cov(d) * a);
+    o = over(o, vec3<f32>(1.0, 0.86, 0.15), cov(d + 4.0) * a);
+    return o;
 }
 
 // Pointed leaf (vesica) along y, half length b, half width w (< b), centred on the origin.
@@ -686,6 +702,7 @@ fn fs_sandworm(p0: vec2<f32>) -> vec4<f32> {
         let h = 95.0 * s;
         let q = (p0 - em) / h;
         let d = min(sandworm_seg(q, vec2<f32>(0.0, -0.5), vec2<f32>(0.0, 0.18)) - 0.06, length(q - vec2<f32>(0.0, 0.42)) - 0.09) * h;
+        col = sandworm_burst(col, p0, em, vec2<f32>(0.6, 0.85) * h, rig.cheek.x);
         col = sandworm_text(col, d, 0.0, rig.cheek.x, vec3<f32>(1.0, 0.25, 0.12));
     }
     if rig.cheek.y > 0.01 {
@@ -693,6 +710,7 @@ fn fs_sandworm(p0: vec2<f32>) -> vec4<f32> {
         let jit = vec2<f32>(sin(t * 53.0), cos(t * 47.0)) * 3.0 * s;
         let q = (p0 - em - jit) / h + vec2<f32>(1.6, 0.9);
         let d = sandworm_honk(q) * h;
+        col = sandworm_burst(col, p0, em + jit - vec2<f32>(0.0, 0.4) * h, vec2<f32>(2.1, 0.95) * h, rig.cheek.y);
         col = sandworm_text(col, d, 0.09 * h, rig.cheek.y, vec3<f32>(1.0, 0.9, 0.3));
     }
     return col;

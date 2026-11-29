@@ -20,7 +20,7 @@ struct U {
     // Target origin and size in pixels: the full surface, or the colony pane's sub-rect.
     view: vec4<f32>,
     // Visitors: x unused (the style is the shader's `STYLE`), y = pixel/mono block size in
-    // pixels (a whole number of cells), z = ascii character cell width in pixels.
+    // pixels (a whole number of cells), z = ascii character cell width or comic dot pitch in pixels.
     style: vec4<f32>,
     // Theme foreground and background: mono ink and paper, ascii text shade.
     ink: vec4<f32>,
@@ -359,7 +359,7 @@ fn sd_heart(q: vec2<f32>) -> f32 {
 // Each creature's `fn fs_<name>(p: vec2<f32>) -> vec4<f32>` (src/creatures/<name>.wgsl) is
 // appended after this file, followed by the generated `creature_at(p)` that switches on rig.on
 // (the creature's id in the registry), and `fs_creature`, which calls the path for `STYLE`
-// (0 smooth, 1 pixel, 2 ascii, 3 mono, 4 term, 5 cutout; prepended to this file): every `creature_at` call
+// (0 smooth, 1 pixel, 2 ascii, 3 mono, 4 term, 5 cutout, 6 comic; prepended to this file): every `creature_at` call
 // inlines all the creatures, so each style's shader holds only its own.
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -394,6 +394,47 @@ fn pixel_style() -> bool {
 // For creature shaders: whether visitors draw as paper cutouts (`px_eye` then draws a cutout eye).
 fn cutout_style() -> bool {
     return STYLE == 5u;
+}
+
+// For creature shaders: whether visitors draw as a printed comic (`px_eye` then draws a comic eye).
+fn comic_style() -> bool {
+    return STYLE == 6u;
+}
+
+// A comic-style eye for the eye `px_eye` would draw at `c` with radius `r`: clean white in a
+// bold ink ring, a big black pupil toward `look` with a white highlight up-left, `lid` covering
+// it from the top in `lid_col` above an ink line (shut: a thick ink line). Alpha 0 outside.
+fn comic_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, lid: f32, lid_col: vec3<f32>) -> vec4<f32> {
+    let rr = max(r, 2.5) * 1.15;
+    let q = p - c;
+    let d = length(q * vec2<f32>(1.0, 0.92)) - rr;
+    let ink = vec4<f32>(0.02, 0.02, 0.03, 1.0);
+    let lw = max(1.6, 0.16 * rr);
+    if d > 0.0 {
+        return vec4<f32>(0.0);
+    }
+    if d > -lw {
+        return ink;
+    }
+    if lid > 0.85 {
+        return select(vec4<f32>(lid_col, 1.0), ink, abs(q.y - 0.15 * rr) < lw);
+    }
+    let ly = (2.0 * lid - 1.0) * rr;
+    if q.y < ly - lw {
+        return vec4<f32>(lid_col, 1.0);
+    }
+    if q.y < ly && lid > 0.05 {
+        return ink;
+    }
+    let pc = clamp(look, vec2<f32>(-1.0), vec2<f32>(1.0)) * 0.35 * rr;
+    let pr = 0.5 * rr;
+    if length(q - pc - vec2<f32>(-0.3, -0.3) * pr) < max(0.32 * pr, 1.0) {
+        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    }
+    if length(q - pc) < pr {
+        return ink;
+    }
+    return vec4<f32>(0.98, 0.98, 0.96, 1.0);
 }
 
 // A cutout-style eye for the eye `px_eye` would draw at `c` with radius `r`: a big upright
@@ -438,6 +479,9 @@ fn px_snap(p: vec2<f32>) -> vec2<f32> {
 fn px_eye(p: vec2<f32>, c: vec2<f32>, r: f32, look: vec2<f32>, white: vec3<f32>, pupil: vec3<f32>, lid: f32, lid_col: vec3<f32>) -> vec4<f32> {
     if cutout_style() {
         return cutout_eye(p, c, r, look, lid, lid_col);
+    }
+    if comic_style() {
+        return comic_eye(p, c, r, look, lid, lid_col);
     }
     let b = px_block();
     let n = max(2.0, round(2.0 * r / b));
@@ -811,6 +855,75 @@ fn cutout_creature(p: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 
+// Comic colour: flat and saturated, scaled to full brightness (comic_creature sets the tone).
+fn comic_flat(c: vec3<f32>) -> vec3<f32> {
+    let l = max(luma(c), 1e-3);
+    let s = clamp(mix(vec3<f32>(l), c, 1.35), vec3<f32>(0.0), vec3<f32>(1.0));
+    return s / max(luma(s), 1e-3);
+}
+
+// Comic style: the creature's simplified drawing at full resolution as a printed comic panel.
+// A bold ink outline just inside the silhouette, thicker on the lower right (the shadow side)
+// than the upper left; thinner ink lines where colour regions meet; flat saturated fills shaded
+// with Ben-Day dots on a 45-degree screen fixed to the screen (dot size grows with darkness;
+// the deepest shadows are solid black, the brightest parts flat white), and the colour plate
+// printed about 1 px off register from the ink.
+fn comic_creature(p: vec2<f32>) -> vec4<f32> {
+    // 0: here (the ink plate); 1-3: lower-right reach of the thick outline; 4, 5: upper-left
+    // reach of the thin one (and the part-line samples); 6: the misregistered colour plate. One
+    // call site in a loop the driver can't unroll (u.style.w is 0).
+    let offs = array<vec2<f32>, 7>(
+        vec2<f32>(0.0), vec2<f32>(5.0, 0.0), vec2<f32>(0.0, 5.0), vec2<f32>(3.5, 3.5),
+        vec2<f32>(-2.0, 0.0), vec2<f32>(0.0, -2.0), vec2<f32>(-1.0, -1.0),
+    );
+    var smp: array<vec4<f32>, 7>;
+    for (var k = 0u; k < 7u + u32(u.style.w); k++) {
+        smp[k] = creature_at(p + offs[k]);
+    }
+    let ink = vec4<f32>(0.02, 0.02, 0.03, 1.0);
+    let here = smp[0].a >= 0.5;
+    let plate = smp[6].a >= 0.5;
+    if !here && !plate {
+        return vec4<f32>(0.0);
+    }
+    var edge = false;
+    for (var k = 1u; k < 6u; k++) {
+        edge = edge || smp[k].a < 0.5;
+    }
+    if here && edge {
+        return ink;
+    }
+    let c0 = unpremul(smp[0]);
+    if here {
+        let dl = max(distance(c0, unpremul(smp[4])), distance(c0, unpremul(smp[5])));
+        if dl > 0.16 && luma(c0) > 0.07 {
+            return ink;
+        }
+    }
+    // The colour plate, a pixel off register: it may peek out past the ink on the upper left.
+    let c = select(c0, unpremul(smp[6]), plate);
+    let l = luma(c);
+    if l < 0.1 {
+        return ink;
+    }
+    if l > 0.86 {
+        return vec4<f32>(1.0, 1.0, 0.98, 1.0);
+    }
+    // Four tones: flat, small dark dots, bigger dark dots, ink dots on a darker fill.
+    let tone = floor(l * 4.0);
+    let base = clamp(comic_flat(c) * 0.82, vec3<f32>(0.0), vec3<f32>(1.0));
+    if tone >= 3.0 {
+        return vec4<f32>(base, 1.0);
+    }
+    let pitch = max(u.style.z, 4.0);
+    let q = vec2<f32>(p.x + p.y, p.y - p.x) * 0.70710678 / pitch;
+    let g = fract(q) - 0.5;
+    let rad = select(0.3, 0.42, tone < 2.0);
+    let dot_col = select(base * 0.45, ink.rgb, tone < 1.0);
+    let fill = select(base, base * 0.75, tone < 1.0);
+    return vec4<f32>(select(fill, dot_col, length(g) < rad), 1.0);
+}
+
 struct ParticleOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -866,6 +979,9 @@ fn vs_particle(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -
     if m == 5u {
         o.col = paper_tone(o.col);
     }
+    if m == 6u && o.heart == 0u {
+        o.col = comic_flat(o.col) * 0.8;
+    }
     return o;
 }
 
@@ -891,6 +1007,17 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
         }
         let s = select(0.0, 0.3 * a, paper_bit(in.uv - sh, in.heart == 1u));
         return vec4<f32>(0.0, 0.0, 0.0, s);
+    }
+    if m == 6u {
+        // Comic: a heart or a dust puff (three overlapping circles), flat colour in an ink outline.
+        let q = in.uv;
+        var sd = d;
+        if in.heart != 1u {
+            sd = min(min(length(q - vec2<f32>(-0.38, -0.12)) - 0.5, length(q - vec2<f32>(0.38, -0.12)) - 0.5), length(q - vec2<f32>(0.0, 0.3)) - 0.6);
+        }
+        let a = select(0.0, select(u.opacity, in.alpha, in.heart == 1u), sd < 0.0);
+        let c = select(in.col, vec3<f32>(0.02, 0.02, 0.03), sd > -max(0.25, 1.5 / max(in.half, 1.0)));
+        return vec4<f32>(c * a, a);
     }
     if m == 1u || m == 3u || m == 4u {
         // Pixel, mono and term style: one flat sample per block, hard edges.

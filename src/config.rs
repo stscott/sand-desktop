@@ -12,11 +12,12 @@ pub enum VisitorStyle {
     Mono,
     Term,
     Cutout,
+    Comic,
 }
 
 impl VisitorStyle {
     /// Every style, in `ctl visitors toggle` order; the index is the shader's style number.
-    pub const ALL: [VisitorStyle; 6] = [VisitorStyle::Smooth, VisitorStyle::Pixel, VisitorStyle::Ascii, VisitorStyle::Mono, VisitorStyle::Term, VisitorStyle::Cutout];
+    pub const ALL: [VisitorStyle; 7] = [VisitorStyle::Smooth, VisitorStyle::Pixel, VisitorStyle::Ascii, VisitorStyle::Mono, VisitorStyle::Term, VisitorStyle::Cutout, VisitorStyle::Comic];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -26,6 +27,7 @@ impl VisitorStyle {
             VisitorStyle::Mono => "mono",
             VisitorStyle::Term => "term",
             VisitorStyle::Cutout => "cutout",
+            VisitorStyle::Comic => "comic",
         }
     }
 
