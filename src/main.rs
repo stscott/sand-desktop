@@ -319,10 +319,7 @@ impl App {
             );
             let instance = match &self.gpu {
                 Some(g) => g.instance.clone(),
-                None => wgpu::Instance::new(wgpu::InstanceDescriptor {
-                    backends: wgpu::Backends::VULKAN,
-                    ..wgpu::InstanceDescriptor::new_without_display_handle()
-                }),
+                None => gpu::instance(),
             };
             let surface = unsafe {
                 instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -330,7 +327,7 @@ impl App {
                     raw_window_handle: window,
                 })
             }
-            .expect("create surface");
+            .unwrap_or_else(|e| gpu::surface_failed(&instance, e));
             if self.gpu.is_none() {
                 self.gpu = Some(Gpu::new(instance, Some(&surface), &self.cfg.adapter));
             }

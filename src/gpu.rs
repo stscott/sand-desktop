@@ -113,12 +113,59 @@ fn uniform(dynamic: bool) -> wgpu::BindingType {
     }
 }
 
+/// Exit status when no usable GPU adapter exists (sysexits EX_UNAVAILABLE). The systemd unit
+/// lists it in `RestartPreventExitStatus`, so a machine without one does not restart forever.
+pub const EXIT_NO_GPU: i32 = 69;
+
+/// The Vulkan instance. Honours wgpu's `WGPU_*` instance flags, notably
+/// `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER` (development Mesa drivers report Vulkan
+/// conformance 0.0.0.0 and wgpu hides them without it).
+pub fn instance() -> wgpu::Instance {
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        flags: wgpu::InstanceFlags::default().with_env(),
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    })
+}
+
+/// No adapter at all: say why in plain words and exit with `EXIT_NO_GPU` (no panic backtrace).
+fn no_adapter(err: &wgpu::RequestAdapterError, surface: bool) -> ! {
+    let what = if surface { "Vulkan GPU that can draw to this display" } else { "Vulkan GPU" };
+    let allowed = std::env::var("WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER").is_ok_and(|v| v != "0");
+    let hint = if allowed {
+        "WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER is already set, so check the driver install itself."
+    } else {
+        "If it lists your GPU with conformanceVersion 0.0.0.0 (a development driver, e.g. a Mesa git build), \
+         wgpu hides it unless WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1 is set; for the service run \
+         `systemctl --user edit sand-desktop` and add `Environment=WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` \
+         under [Service]."
+    };
+    // wgpu explains every backend; only Vulkan is requested, so keep its part.
+    let full = err.to_string();
+    let why = full.split([';', ',']).map(str::trim).find(|s| s.starts_with("vulkan")).unwrap_or(&full);
+    eprintln!(
+        "sand-desktop: cannot start: found no {what} (wgpu: {why}). Check that `vulkaninfo --summary` lists your GPU \
+         and its Vulkan driver is installed. {hint} Exiting with status {EXIT_NO_GPU}."
+    );
+    std::process::exit(EXIT_NO_GPU);
+}
+
+/// Creating the window surface failed. With no Vulkan driver loaded at all that is the first
+/// symptom of having no GPU, so report it as such; anything else stays a bug (panic).
+pub fn surface_failed(instance: &wgpu::Instance, err: wgpu::CreateSurfaceError) -> ! {
+    if let Err(e) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
+        no_adapter(&e, true);
+    }
+    panic!("create surface: {err:?}");
+}
+
 impl Gpu {
     /// `surface`: the adapter must be able to present to it (None for headless rendering).
     /// `want`: adapter name substring (empty = first suitable).
     pub fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, want: &str) -> Gpu {
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
         let mut adapter = None;
+        let mut seen = Vec::new();
         for a in adapters {
             let info = a.get_info();
             if surface.is_some_and(|s| !a.is_surface_supported(s)) {
@@ -128,15 +175,26 @@ impl Gpu {
             if wanted && adapter.is_none() {
                 eprintln!("sand-desktop: using adapter {} ({:?})", info.name, info.backend);
                 adapter = Some(a);
+            } else {
+                seen.push(info.name);
             }
         }
         let adapter = adapter.unwrap_or_else(|| {
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            let a = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: surface,
                 ..Default::default()
             }))
-            .expect("no compatible GPU adapter")
+            .unwrap_or_else(|e| no_adapter(&e, surface.is_some()));
+            // A wanted name that matched nothing must not silently land on another GPU.
+            if !want.is_empty() {
+                eprintln!(
+                    "sand-desktop: no adapter matches \"{want}\" (found: {}); falling back to {}",
+                    if seen.is_empty() { "none usable".into() } else { seen.join(", ") },
+                    a.get_info().name
+                );
+            }
+            a
         });
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("sand"),

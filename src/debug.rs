@@ -56,10 +56,7 @@ pub(crate) struct Rig {
 
 impl Rig {
     pub(crate) fn new(cfg: Config, grid: &Grid) -> Rig {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        let instance = crate::gpu::instance();
         // SAND_ADAPTER (GPU name substring) keeps test renders off the display GPU on multi-GPU machines.
         let want = std::env::var("SAND_ADAPTER").unwrap_or_else(|_| cfg.adapter.clone());
         let gpu = Gpu::new(instance, None, &want);
