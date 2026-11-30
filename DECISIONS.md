@@ -21,3 +21,9 @@ The check renders the same sand with the built-in theme (warm; terminal colours 
 - deco: fixed gold fans on a fixed dark ground; only dissolved-window grains fill the fans with their own colour, theme grains never take a theme colour. Reported as `n/a: style does not use the sand palette`, not as a pass.
 - psychedelic: fixed saturated band colours; only dissolved-window grains turn the hue, theme grains never take a theme colour. Reported as n/a for the same reason.
 - An n/a style is still rendered with both themes: if its strip changes, the check fails and asks for a rule, so the n/a claim cannot go stale.
+
+## Visitors and tooling (2026-11-29)
+
+- 2026-11-29: The elephant stops pulling sand once it has eaten what it was fed (it used to keep sucking until the spot ran dry, 45-54k grains for a 30k feed). Why: `ctl feed N` and the grain cap mean "eat N"; visits are now shorter (about 18 s instead of 26-32 s in the validate scene). Undo: revert "Elephant: stop eating once it has had what it was fed".
+- 2026-11-29: The validate elephant check counts grains on the grid (ate within 10% of the feed, over half of it window-coloured) instead of requiring the blue pixels to halve. Why: blue is only the third of the coloured heap that ends up under the elephant's body; with correct eating that rule failed 11 of 40 runs at a 0.42-0.56 ratio. Undo: revert "validate: judge the elephant by the grains it eats".
+- 2026-11-29: `check.sh` fails on clippy errors but not clippy warnings, and on any compiler warning. Why: matches CI; the tree still has 30-odd clippy warnings. Undo: edit the clippy line in check.sh.

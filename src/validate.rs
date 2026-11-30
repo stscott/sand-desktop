@@ -662,7 +662,7 @@ fn check_visitor(cx: &mut Ctx, name: &str) {
     let mut pass = drawn > min_drawn && left_at.is_some() && changed > 0.0002 && petted != Some(false);
     if name == "elephant" {
         // It eats what it was fed, not more, and mostly the window-coloured grains, though
-        // they are a few percent of the sand. Counted on the grid: blue pixels alone would
+        // they are about a sixth of the sand. Counted on the grid: blue pixels alone would
         // track only the third of the heap that ends up under its body.
         let grains_after = grains(&mut rig);
         let eaten = grains_before.0 - grains_after.0;
