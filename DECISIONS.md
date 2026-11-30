@@ -1,6 +1,6 @@
 # Decisions
 
-Reversible choices made without asking, one line each with the reason.
+Reversible choices and the reasons for them.
 
 ## Portability (2026-11-29)
 
@@ -9,7 +9,7 @@ Reversible choices made without asking, one line each with the reason.
 - A window surface that cannot be created because no Vulkan driver loaded is reported as the no-GPU case (same paragraph, exit 69); other surface errors still panic.
 - The wgpu instance honours all `WGPU_*` instance flags (`InstanceFlags::default().with_env()`), not only the noncompliant-adapter one: they are wgpu's standard switches and change nothing when unset.
 
-## Theme check per sand style (`check_theme`, `theme_use` in `src/validate.rs`)
+## Theme check per sand style (2026-11-29; `check_theme`, `theme_use` in `src/validate.rs`)
 
 The check renders the same sand with the built-in theme (warm; terminal colours included, so `SAND_THEME` does not change the verdict) and with a blue one, and counts pixels whose hue moved toward blue by more than 0.15 and ended up blue (hue measure: b − r over r + g + b; ending with b > r keeps a warm colour that only goes dark or grey from counting). What has to turn blue depends on what the style's shader draws theme-coloured grains with:
 

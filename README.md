@@ -118,16 +118,17 @@ sand_style = "normal"     # normal pixel term mono ascii crt blueprint woodcut c
   (they come back when you switch).
 - In `dali` the elephant walks on towering stilt legs. Its shape is chosen when it arrives,
   so after switching it applies from its next visit.
-- The painted styles cost real GPU time. Measured on an Apple M1 Max (Asahi Mesa Vulkan) at
+- The heavier styles cost real GPU time. Measured on an Apple M1 Max (Asahi Mesa Vulkan) at
   3456x2234, where a 120 Hz frame has 8.3 ms: the default styles take 0.7 ms to redraw
   settled sand and 2.5 ms while it moves; `vangogh` sand takes 8.4 ms settled and 15.5 ms
   moving; a visitor drawn in the `dali`, `vangogh` or `blueprint` style takes 19.7, 14.9 and
   11.3 ms a frame (`psychedelic`, `mosaic` and `constellation` 8.4-9.7 ms, `smooth` 1.6 ms).
   Those are wall-clock times with the GPU waited on every frame, so they somewhat overstate
   the live cost. Settled sand is not redrawn, so the cost only applies while something moves.
-- `dali` is the most expensive visitor style, mostly for the long legs. On an RTX 3080 Ti at
-  4K (3840x2134) one visitor takes about 2-3 ms of a frame (camel 2.55 ms, elephant 2.94 ms,
-  ostrich 1.79 ms) against about 0.05 ms in `smooth`, inside the 8.3 ms of a 120 Hz frame.
+- `dali` is the most expensive visitor style. Timed offscreen on an RTX 3080 Ti (a second GPU
+  in the same machine) at 3840x2134, drawing one visitor takes about 2-3 ms of a frame (camel
+  2.55 ms, elephant 2.94 ms, ostrich 1.79 ms) against about 0.05 ms in `smooth`; the whole
+  frame with the Dali elephant is 3.3 ms, inside the 8.3 ms of a 120 Hz frame.
 
 More detail per sand style is in [Sand styles](#sand-styles) under Config.
 
@@ -343,7 +344,10 @@ touching the live screen (`SAND_ADAPTER=<GPU name substring>` picks the GPU, e.g
 off the one driving the display). `ants` runs a colony at
 accelerated time (`--frames` ant ticks, default 9000 = 15 min) and then collapses it with a
 pour and lets the ants dig out. `visit:NAME` (or `visit:a,b` for several in turn) pours a heap
-and runs the visit. Environment knobs: `SAND_FPS` (creature frame rate, default 60; live runs at
+and runs the visit. `frametime:NAME` measures what drawing one visitor costs in the configured
+`visitor_style`: it freezes the visit `SAND_FRAMETIME_AT` seconds in (default 6) and times
+`--frames` renders (default 400) with and without the visitor, printing the medians and the
+difference. Environment knobs: `SAND_FPS` (creature frame rate, default 60; live runs at
 the display rate, so `SAND_FPS=120` checks frame-rate independence; the sim still steps at
 `steps_per_sec`), `SAND_SNAP_EVERY` (frames between snapshots), `SAND_HEAP_X` (heaps to pour,
 `x[:grains],...` in px), `SAND_POUR_AT` (`secs:x[:grains]`, a pour during the visit). The

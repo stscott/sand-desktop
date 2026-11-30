@@ -2,7 +2,7 @@
 # Fast checks (well under 2 minutes once built): clippy errors (as CI), a release build with
 # no compiler warnings, the unit tests, and two real offscreen render checks (dunes, and the
 # elephant visit, which exercises the creature, suction and readback paths). Needs a Vulkan
-# GPU. SAND_ADAPTER picks one by name; unset, a GPU that drives no display is used if
+# GPU. SAND_ADAPTER picks one by name; unset, a GPU with no connected display is used if
 # nvidia-smi lists one (scripts/adapter.sh), otherwise wgpu's default.
 # Full suite: target/release/sand-desktop validate (about 2 minutes more).
 set -euo pipefail

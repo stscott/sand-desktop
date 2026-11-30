@@ -5,7 +5,7 @@
 #   scripts/sweep.sh TAG RUNS MAXJOBS [validate args...]
 #
 # RUNS runs per style; STYLES="dali smooth" sweeps those visitor styles (unset: the default).
-# Extra args go to validate after `--only visit-` (a second `--only` narrows it). Output goes
+# Extra args go to validate after `--only visit-` (a second `--only` replaces it, e.g. `--only visit-elephant`). Output goes
 # to debug/sweep/TAG/STYLE/: `results` (one line per run), the stdout of passing runs, and the
 # whole output (frames, report, stderr) of every failing run as fail-N/.
 #
@@ -14,6 +14,7 @@
 # MINFREE (MiB of free GPU memory needed before starting a run, default 450). A run that
 # can't create its GPU device (memory taken by other work) is retried, not counted.
 set -u
+(($# >= 3)) || { echo "usage: scripts/sweep.sh TAG RUNS MAXJOBS [validate args...]" >&2; exit 2; }
 cd "$(dirname "$(readlink -f "$0")")/.."
 tag=$1 runs=$2 maxjobs=$3
 shift 3

@@ -45,17 +45,17 @@ changes. README.md is the user documentation; keep it in step with user-visible 
 
 - Multi-GPU machines: set `SAND_ADAPTER` (GPU name substring) for validate/debug-render so
   test renders run on a secondary GPU, not the one driving the display (and maybe a game).
-  `check.sh` and `scripts/sweep.sh` pick a GPU with no display themselves when `nvidia-smi`
+  `check.sh` and `scripts/sweep.sh` pick a GPU with no connected display themselves when `nvidia-smi`
   lists one (`scripts/adapter.sh`).
 - A GPU nearly full of other work (a local LLM) makes device creation fail with
   `request_device: ... OutOfMemory` (exit 101, no report). That is the machine, not a check:
   free memory or retry.
-- Never start the service or `validate --live` while the user is working or gaming: both draw
+- Never start the service or `validate --live` while someone is using the desktop: both draw
   on the real desktop.
 - Shaders are compiled at run time from `include_str!` sources: a WGSL error only shows when
   the style that uses it is drawn (`validate --style STYLE`), not at `cargo build`.
-- CI (`.github/workflows/ci.yml`) runs clippy (errors fatal, warnings not), build and tests
-  on x86_64 and arm64, but no GPU checks: validate only runs locally.
+- CI (`.github/workflows/ci.yml`) runs build and tests on x86_64 and arm64 and clippy on
+  x86_64 (errors fatal, warnings not), but no GPU checks: validate only runs locally.
 - Frame times are only meaningful on a quiet machine: record the load average with them.
 
 ## Never commit
