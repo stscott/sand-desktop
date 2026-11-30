@@ -247,6 +247,15 @@ impl Rig {
         img
     }
 
+    /// Render one frame (no sim steps, no readback) and wait for the GPU: the per-frame draw
+    /// cost at full size.
+    pub(crate) fn render(&mut self) {
+        let sp = StepParams { wind: 0.0, loose: self.cfg.loose, slip: self.cfg.window_slip, friction: 0.0, slope: self.cfg.repose_deg.to_radians().tan() };
+        let cf = CreatureFrame { rig: &self.rigu, particles: &self.parts, suck: None, want_heights: false, ants: &self.ant_sprites, ant_ops: &[], ant_view: None };
+        self.sim.frame(&mut self.gpu, Some(&self.target), None, wgpu::TextureFormat::Rgba8Unorm, 0, &sp, false, Some(&cf));
+        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
     /// Render the current state and write it composited over a fake desktop.
     pub(crate) fn snapshot(&mut self, path: &str) {
         let img = self.frame();
@@ -318,7 +327,7 @@ pub fn main(args: &[String]) -> i32 {
     let o = match parse(args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("debug-render: {e}\nusage: sand-desktop debug-render --scenario dune|window-slide|dissolve|drop|stream|spike|elephant|ants [--frames N] [--out PREFIX]");
+            eprintln!("debug-render: {e}\nusage: sand-desktop debug-render --scenario dune|window-slide|dissolve|drop|stream|spike|elephant|ants|visit:NAME[,NAME]|frametime:NAME [--frames N] [--out PREFIX]");
             return 2;
         }
     };
@@ -733,6 +742,60 @@ pub fn main(args: &[String]) -> i32 {
                 eprintln!("  gpu heights 950..970: {:?}", &hs[950..970]);
             }
             rig.snapshot(&p("settled"));
+        }
+        v if v.starts_with("frametime:") => {
+            // Draw cost of a visitor (`frametime:camel`) in the configured visitor style: a heap,
+            // `ctl visit`, frozen SAND_FRAMETIME_AT s in (default 6, well on screen), then
+            // --frames renders (default 400) timed with and without it drawn, interleaved so
+            // load from other GPU users hits both alike. Prints median / p10 / p90 ms.
+            let name = &v["frametime:".len()..];
+            rig.run(600);
+            rig.edit(|g| {
+                g.pour(1900.0 / c as f32, 1500.0 / c as f32, 25_000, &mut rng);
+            });
+            rig.run(500);
+            let pal = Palette::load();
+            let mut zoo = Zoo::new(&rig.cfg);
+            rig.creature_frame(&mut zoo, &mut rng, &pal, rig.dt);
+            let env = Env { heights: &rig.heights, colored: &rig.colored, cell: c as f32, w_px: W as f32, h_px: H as f32 };
+            if !zoo.visit(name, &env, &mut rng) {
+                eprintln!("debug-render: no creature {name}");
+                return 2;
+            }
+            let at: f32 = std::env::var("SAND_FRAMETIME_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(6.0);
+            for _ in 0..(at / rig.dt) as u32 {
+                rig.creature_frame(&mut zoo, &mut rng, &pal, rig.dt);
+            }
+            rig.snapshot(&p("frame"));
+            let b = rig.rigu.bbox;
+            let n = if o.frames > 0 { o.frames } else { 400 };
+            let on = rig.rigu.on;
+            let (mut with, mut without) = (Vec::new(), Vec::new());
+            for k in 0..n + 20 {
+                for (shown, times) in [(on, &mut with), (0, &mut without)] {
+                    rig.rigu.on = shown;
+                    let t = std::time::Instant::now();
+                    rig.render();
+                    // The first frames warm up pipelines and caches.
+                    if k >= 20 {
+                        times.push(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+            }
+            rig.rigu.on = on;
+            let stats = |v: &mut Vec<f64>| {
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                (v[v.len() / 2], v[v.len() / 10], v[v.len() * 9 / 10])
+            };
+            let (wm, w10, w90) = stats(&mut with);
+            let (om, o10, o90) = stats(&mut without);
+            println!(
+                "frametime {name} style {:?} {W}x{H} box {:.0}x{:.0}: with {wm:.3} ms (p10 {w10:.3}, p90 {w90:.3}); without {om:.3} ms (p10 {o10:.3}, p90 {o90:.3}); visitor {:.3} ms",
+                rig.cfg.visitor_style,
+                b[2] - b[0],
+                b[3] - b[1],
+                wm - om
+            );
         }
         s => {
             eprintln!("debug-render: unknown scenario {s}");
