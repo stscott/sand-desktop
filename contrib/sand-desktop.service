@@ -3,11 +3,17 @@ Description=sand-desktop: falling sand layer over Hyprland windows
 PartOf=graphical-session.target
 After=graphical-session.target
 Requisite=graphical-session.target
+# Stop after 5 starts within 30 s (manual restarts count too): a crash at startup would
+# otherwise restart every 3 s forever. `systemctl --user reset-failed sand-desktop` clears it.
+StartLimitIntervalSec=30
+StartLimitBurst=5
 
 [Service]
 ExecStart=%h/.local/bin/sand-desktop
 Restart=on-failure
 RestartSec=3
+# 69: no usable GPU (sand-desktop prints why); restarting would not help.
+RestartPreventExitStatus=69
 
 [Install]
 WantedBy=graphical-session.target
