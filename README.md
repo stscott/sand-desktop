@@ -67,7 +67,8 @@ Visitors and sand can each be drawn in a different style, and the two settings a
 independent: pixel-art visitors on painted sand is fine. Styles only change the look; the
 sand keeps its real colours underneath, switching back restores the normal look exactly, and
 settled sand still stops being drawn. `mono`, `term`, `crt`, `blueprint` and `woodcut` take
-their colours from the Omarchy theme and follow it when it changes.
+their colours from the Omarchy theme and follow it when it changes; `deco` and `psychedelic`
+sand use their own fixed colours whatever the theme.
 
 ```
 sand-desktop ctl visitors STYLE|toggle   # toggle steps to the next style
@@ -117,6 +118,13 @@ sand_style = "normal"     # normal pixel term mono ascii crt blueprint woodcut c
   (they come back when you switch).
 - In `dali` the elephant walks on towering stilt legs. Its shape is chosen when it arrives,
   so after switching it applies from its next visit.
+- The painted styles cost real GPU time. Measured on an Apple M1 Max (Asahi Mesa Vulkan) at
+  3456x2234, where a 120 Hz frame has 8.3 ms: the default styles take 0.7 ms to redraw
+  settled sand and 2.5 ms while it moves; `vangogh` sand takes 8.4 ms settled and 15.5 ms
+  moving; a visitor drawn in the `dali`, `vangogh` or `blueprint` style takes 19.7, 14.9 and
+  11.3 ms a frame (`psychedelic`, `mosaic` and `constellation` 8.4-9.7 ms, `smooth` 1.6 ms).
+  Those are wall-clock times with the GPU waited on every frame, so they somewhat overstate
+  the live cost. Settled sand is not redrawn, so the cost only applies while something moves.
 
 More detail per sand style is in [Sand styles](#sand-styles) under Config.
 
@@ -125,7 +133,9 @@ More detail per sand style is in [Sand styles](#sand-styles) under Config.
 It was also a test of how quickly this could be built with AI: it was written in about a day,
 almost entirely by an AI coding agent working from prompts and feedback. It has been run on
 exactly one machine: Omarchy (Arch, Hyprland) with an NVIDIA RTX 4090 at 4K, 120 Hz, a
-single monitor. It has not been tried on AMD or Intel GPUs, multiple monitors, fractional
+single monitor. The offscreen checks (`sand-desktop validate`, not `--live`) also pass on an
+Apple M1 Max (Arch Linux ARM, aarch64, Mesa's Asahi Vulkan driver), but the live layer has not
+been run there. It has not been tried on AMD or Intel GPUs, multiple monitors, fractional
 scaling, or any other distro or compositor. Expect rough edges. By default it draws over your
 windows (with no input unless you turn draw mode on); `behind_windows = true` keeps it under
 them, and `sand-desktop off` turns it off.
@@ -137,11 +147,15 @@ Issues and pull requests are welcome; there is no roadmap or promise of maintena
 - **Hyprland**: it uses Hyprland IPC for window geometry and the `hyprland_toplevel_export_v1`
   protocol to capture a window before it crumbles. The example keybinds below use Hyprland's
   Lua config syntax, as on current Omarchy.
-- A Vulkan-capable GPU and driver.
+- A Vulkan GPU and driver that wgpu accepts: `vulkaninfo --summary` (from `vulkan-tools`)
+  should list your GPU. wgpu hides drivers that report no Vulkan conformance, such as
+  development Mesa builds (`conformanceVersion = 0.0.0.0` in that output); set
+  `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` to use one anyway (see
+  [Troubleshooting](#troubleshooting)).
 - Rust (`cargo`, edition 2024) to build it.
 - Optional: Omarchy (sand colours follow the current theme; otherwise built-in sand colours
-  are used), an NVIDIA GPU (NVML is used to stay quiet while the GPU is busy), `foot` and
-  `jq` for `demo.sh`.
+  are used), an NVIDIA GPU (NVML is used to stay quiet while the GPU is busy; with other
+  GPUs only games are detected, see the quiet rule), `foot` and `jq` for `demo.sh`.
 
 ## Install
 
@@ -281,8 +295,11 @@ Try `./demo.sh` in a terminal for a guided tour of every trick.
   launcher or Wine service (Battle.net alone does not count), a native Steam game
   (SteamAppId), gamescope, a `game_process_patterns` match, a GPU above `gpu_busy_pct` for two
   samples 1 s apart (NVML, sampled only while we are idle), or another process using more than
-  `gpu_busy_mem_mb` of VRAM for compute. Checked on a worker thread only before a spawn or
-  wake and about every 30 s while ants are scheduled. If a game starts while a visitor is on
+  `gpu_busy_mem_mb` of VRAM for compute. The two GPU tests need NVML, so they only see NVIDIA
+  GPUs: on AMD, Intel or Apple GPUs (or without the NVIDIA driver) the log says `NVML
+  unavailable (...); game detection by process only`, and only the game tests apply. Checked
+  on a worker thread only before a spawn or wake and about every 30 s while ants are
+  scheduled. If a game starts while a visitor is on
   screen it hurries off and the ants go to sleep. Manual ctl commands still work.
   `ctl status` shows `quiet: game Overwatch.exe` / `quiet: gpu 0 at 78%` / `quiet: compute
   pid 1234 6.0GB` / `quiet: no`.
@@ -438,6 +455,26 @@ journalctl --user -u sand-desktop             # log
 
 Build by hand: `cargo build --release` (binary at `target/release/sand-desktop`).
 
+### Troubleshooting
+
+- **It does not start** (`journalctl --user -u sand-desktop` shows `cannot start: found no
+  Vulkan GPU`, exit status 69): wgpu found no GPU it accepts. Check `vulkaninfo --summary`.
+  If it lists your GPU with `conformanceVersion = 0.0.0.0` (a development driver, such as a
+  Mesa git build), allow it for the service with `systemctl --user edit sand-desktop` and
+  ```
+  [Service]
+  Environment=WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1
+  ```
+  then `systemctl --user restart sand-desktop` (or prefix a manual run with
+  `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`). The service does not restart on this
+  error, and for any other crash it stops trying once it has been started 5 times within
+  30 seconds (manual restarts count too); `systemctl --user reset-failed sand-desktop` lets
+  it start again. Installs from before this rule pick up the new unit when `./install.sh` is
+  run again.
+- **Wrong GPU**: the log names the adapter it uses. `adapter` in the config (or
+  `SAND_ADAPTER` for `validate`/`debug-render`) picks one by name; a name that matches no GPU
+  is reported in the log along with the GPU it fell back to.
+
 ## Validation
 
 `sand-desktop validate` checks every feature by looking at what it draws:
@@ -469,7 +506,8 @@ sand-desktop validate --style pixel    # draw the visitors in another style (def
   looks like a picture breaking into sand. `SAND_VISION_MODEL` (default `gemma4-abl:12b`) and
   `SAND_VISION_URL` (default `http://localhost:11434`) pick the model.
 
-Each check prints PASS or FAIL with its measurements; frames and `report.md` go to
+Each check prints PASS or FAIL with its measurements (or N/A, with the reason, when it does not
+apply to the style under test); frames and `report.md` go to
 `validate-out/` (`--out DIR`). The exit status is 1 if anything failed. `SAND_ADAPTER` keeps
 the offscreen renders on a given GPU. `SAND_THEME=/path/to/theme` (a directory holding a
 `colors.toml`, such as one under `/usr/share/omarchy/themes/`) draws in that theme's colours
