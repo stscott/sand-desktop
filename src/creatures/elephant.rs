@@ -529,10 +529,16 @@ impl Creature for Elephant {
                     mul(d, 1.0 / len(d).max(1e-3))
                 };
                 let touching = len(sub(tip, self.tip_target)) < 24.0 * s;
+                // Enough eaten (or a full mouthful): stop pulling and let the grains already in
+                // flight reach the trunk before curling.
+                let sated = self.belly >= 60000 || self.eaten >= self.wanted;
                 if touching {
                     self.far_t = 0.0;
-                    let c = add(tip, mul(axis, 0.6 * r));
-                    suck = Some(Suck { x: c[0] / env.cell, y: c[1] / env.cell, r: r / env.cell, max: 4096 });
+                    if !sated {
+                        let c = add(tip, mul(axis, 0.6 * r));
+                        let max = (self.wanted - self.eaten).min(4096) as u32;
+                        suck = Some(Suck { x: c[0] / env.cell, y: c[1] / env.cell, r: r / env.cell, max });
+                    }
                 } else if self.state_t > 0.6 {
                     self.far_t += dt;
                 }
@@ -547,8 +553,8 @@ impl Creature for Elephant {
                         stepping = true;
                     }
                 }
-                let full = (self.belly >= 60000 || self.eaten >= self.wanted) && self.queue.is_empty();
-                let dry = self.since_suck > 1.2 && self.state_t > 1.5;
+                let full = sated && self.queue.is_empty();
+                let dry = !sated && self.since_suck > 1.2 && self.state_t > 1.5;
                 if !stepping && (full || dry || self.state_t > 14.0 || self.visit > 68.0) {
                     if self.belly > 0 {
                         self.set(State::Curl);
