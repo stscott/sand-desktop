@@ -390,7 +390,7 @@ impl Pug {
         let h = self.head_off();
         for _ in 0..n {
             let at = self.world([HEAD[0] + h[0] + (rng.f() - 0.5) * 60.0, HEAD[1] + h[1] - 40.0 - rng.f() * 20.0]);
-            self.emotes.heart(at, rng.f() * 6.28);
+            self.emotes.heart(at, rng.f() * std::f32::consts::TAU);
         }
     }
 

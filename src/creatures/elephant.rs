@@ -754,7 +754,7 @@ impl Creature for Elephant {
         // On stilts the ears are narrower and hang lower, drooping.
         let (e, ear_w, droop) = if self.lift > 0.0 { (w([EAR[0] + 6.0, EAR[1] + 22.0]), 0.62, 0.22) } else { (w([EAR[0], EAR[1]]), 1.0, 0.0) };
         rig.ear = [e[0], e[1], EAR[2] * ear_w * s * f.abs().max(0.3), EAR[3] * s];
-        let ear_ang = (-0.12 - droop + 0.13 * (1.0 - droop * 2.5) * (self.t * 2.3).sin() + 0.07 * (6.2832 * self.phase).sin() * self.walk_blend) * f.signum();
+        let ear_ang = (-0.12 - droop + 0.13 * (1.0 - droop * 2.5) * (self.t * 2.3).sin() + 0.07 * (std::f32::consts::TAU * self.phase).sin() * self.walk_blend) * f.signum();
         let blink = {
             let k = (self.t % 3.7) / 3.7;
             if k > 0.96 { 1.0 - ((k - 0.98).abs() / 0.02) } else { 0.0 }
@@ -810,7 +810,7 @@ impl Creature for Elephant {
             let k = i as f32 / (TRUNK_JOINTS - 1) as f32;
             // Stilts: a long thin trunk.
             let base_r = (25.0 - 13.0 * k) * s * if self.lift > 0.0 { 0.72 } else { 1.0 };
-            let pulse = (6.2832 * (2.2 * self.t + i as f32 * 0.13)).sin().max(0.0);
+            let pulse = (std::f32::consts::TAU * (2.2 * self.t + i as f32 * 0.13)).sin().max(0.0);
             let bulge = 1.0 + 0.28 * pulse * pulse * self.suck_w;
             let j = self.joints[i];
             // `w` stays: it carries the front wrists (set above).

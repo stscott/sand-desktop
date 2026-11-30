@@ -724,7 +724,7 @@ impl Creature for Beetle {
                     self.squash = 1.2;
                     for k in 0..2 {
                         let at = self.world([36.0 + 8.0 * k as f32, -30.0 - 10.0 * k as f32]);
-                        self.emotes.heart(at, rng.f() * 6.28);
+                        self.emotes.heart(at, rng.f() * std::f32::consts::TAU);
                     }
                     eprintln!("sand-desktop: the beetle spotted the poop");
                 }
@@ -763,7 +763,7 @@ impl Creature for Beetle {
                     // Found it! A happy wiggle, then shape the ball round it.
                     self.squash = 1.15;
                     let at = self.world([40.0, -30.0]);
-                    self.emotes.heart(at, rng.f() * 6.28);
+                    self.emotes.heart(at, rng.f() * std::f32::consts::TAU);
                     if let Some(t) = &mut self.target {
                         t.buried = false;
                     }

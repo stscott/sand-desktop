@@ -311,7 +311,7 @@ fn sandworm(c: &mut Chart, r: &Rig) {
         let mut prev = None;
         let mut first = None;
         for k in 0..4 {
-            let a = turn + k as f32 * 1.5708;
+            let a = turn + k as f32 * std::f32::consts::FRAC_PI_2;
             let i = c.star([x + a.cos() * rad, y + a.sin() * rad], JOINT * alpha, prev.or(Some(hub)));
             first.get_or_insert(i);
             prev = Some(i);
