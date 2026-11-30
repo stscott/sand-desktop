@@ -44,8 +44,9 @@ changes. README.md is the user documentation; keep it in step with user-visible 
 ## Traps
 
 - Multi-GPU machines: set `SAND_ADAPTER` (GPU name substring) for validate/debug-render so
-  test renders stay off the display GPU. On the owner's tower that is `SAND_ADAPTER=3080`
-  (the 4090 drives the display and games; it may be used too, but check for a running game).
+  test renders run on a secondary GPU, not the one driving the display (and maybe a game).
+  `check.sh` and `scripts/sweep.sh` pick a GPU with no display themselves when `nvidia-smi`
+  lists one (`scripts/adapter.sh`).
 - A GPU nearly full of other work (a local LLM) makes device creation fail with
   `request_device: ... OutOfMemory` (exit 101, no report). That is the machine, not a check:
   free memory or retry.
@@ -60,4 +61,4 @@ changes. README.md is the user documentation; keep it in step with user-visible 
 ## Never commit
 
 `target/`, `debug/` (scratch renders and sweep output), `validate-out/`, `screenshots/`, user
-config or saved sand, model files, or anything from the owner's desktop captures.
+config or saved sand, model files, or captures of a real desktop.

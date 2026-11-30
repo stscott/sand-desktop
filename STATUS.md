@@ -24,15 +24,15 @@
   | ostrich | 0.05 ms | 0.84 ms | 1.79 ms | +0.95 ms |
 
   The whole frame with the Dali elephant is 3.3 ms of the 8.3 ms a 120 Hz frame allows, so no
-  optimisation was made. The 4090 (which runs the live app) could not be timed on a quiet
-  GPU; it is usually about twice as fast as the 3080 Ti at this kind of shader work, so
-  expect roughly 1-1.5 ms there [not measured].
+  optimisation was made. An RTX 4090 was not timed; it is usually about twice as fast as the
+  3080 Ti at this kind of shader work, so expect roughly 1-1.5 ms there [not measured].
 - The ostrich's "drawn over its box" share is 15.1% in the cutout style against a 15% minimum:
   it does not vary between runs, but a small art change could tip it over.
 - Validate needs a free GPU: with a local LLM filling the card, device creation fails
   (exit 101, no report).
 - `cargo clippy` still reports about 30 warnings; the tree is not rustfmt-clean.
-- Only tested on one machine (NVIDIA, Hyprland).
+- The live layer has only run on one machine (NVIDIA, Hyprland); the offscreen checks also
+  pass on an Apple M1 Max (Mesa Asahi Vulkan).
 
 ## Next
 

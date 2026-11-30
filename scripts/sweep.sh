@@ -9,7 +9,7 @@
 # to debug/sweep/TAG/STYLE/: `results` (one line per run), the stdout of passing runs, and the
 # whole output (frames, report, stderr) of every failing run as fail-N/.
 #
-# Environment: SAND_ADAPTER (GPU name substring, default 3080), EXE (binary, default
+# Environment: SAND_ADAPTER (GPU name substring; unset: see scripts/adapter.sh), EXE (binary, default
 # target/release/sand-desktop; copy it elsewhere to keep building while a sweep runs),
 # MINFREE (MiB of free GPU memory needed before starting a run, default 450). A run that
 # can't create its GPU device (memory taken by other work) is retried, not counted.
@@ -18,9 +18,12 @@ cd "$(dirname "$(readlink -f "$0")")/.."
 tag=$1 runs=$2 maxjobs=$3
 shift 3
 exe=${EXE:-$PWD/target/release/sand-desktop}
-export SAND_ADAPTER=${SAND_ADAPTER:-3080}
+source scripts/adapter.sh
 minfree=${MINFREE:-450}
-gpu=$(nvidia-smi --query-gpu=index,name --format=csv,noheader 2>/dev/null | grep -i "$SAND_ADAPTER" | head -1 | cut -d, -f1)
+gpu=
+if [[ -n ${SAND_ADAPTER:-} ]]; then
+  gpu=$(nvidia-smi --query-gpu=index,name --format=csv,noheader 2>/dev/null | grep -iF "$SAND_ADAPTER" | head -1 | cut -d, -f1)
+fi
 free_mb() {
   if [[ -n $gpu ]]; then nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits -i "$gpu"; else echo 999999; fi
 }
