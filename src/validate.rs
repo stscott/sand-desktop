@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::config::{Config, Palette, VisitorStyle};
 use crate::creatures::{Env, REGISTRY, Zoo};
 use crate::debug::{self, H, Rig, W};
-use crate::grid::{Grid, OCC, Rng};
+use crate::grid::{Grid, OCC, PAL, Rng};
 
 // ---------------------------------------------------------------------------------------
 // Images
@@ -570,7 +570,7 @@ fn check_visitor(cx: &mut Ctx, name: &str) {
         g.pour(1900.0 / c, 1500.0 / c, 25_000, &mut rng);
         if name == "elephant" {
             // Window-coloured grains for it to eat first.
-            let grains: Vec<(i32, i32, u32)> = (0..30_000).map(|k| (500 + (k % 150) as i32, 300 + (k / 150) as i32, OCC | [0x3060e0u32, 0xe0c040, 0x40c070][(k / 50) % 3])).collect();
+            let grains: Vec<(i32, i32, u32)> = (0..FEED as usize).map(|k| (500 + (k % 150) as i32, 300 + (k / 150) as i32, OCC | [0x3060e0u32, 0xe0c040, 0x40c070][(k / 50) % 3])).collect();
             g.insert(&grains);
         }
     });
@@ -594,10 +594,10 @@ fn check_visitor(cx: &mut Ctx, name: &str) {
         colony = Some(col);
     }
     let before = frame(&mut rig);
-    let blue_before = before.count([0, 0, W as i32, H as i32], |_, _, p| bluish(p)).0;
+    let grains_before = if name == "elephant" { grains(&mut rig) } else { (0, 0) };
     let ok = if name == "elephant" {
         // The window-coloured grains (a `feed all` would take several visits).
-        zoo.feed(30_000, &env(&rig), &mut rng)
+        zoo.feed(FEED, &env(&rig), &mut rng)
     } else {
         zoo.visit(name, &env(&rig), &mut rng)
     };
@@ -649,7 +649,7 @@ fn check_visitor(cx: &mut Ctx, name: &str) {
     }
     frames.push(cx.save(&after, &format!("visit-{name}-after")));
     let mut detail = format!(
-        "drawn over {:.0}% of its box; left after {}; {:.2}% of the screen changed",
+        "drawn over {:.1}% of its box; left after {}; {:.2}% of the screen changed",
         drawn * 100.0,
         left_at.map_or("never (120 s)".into(), |t| format!("{t:.0} s")),
         changed * 100.0
@@ -661,14 +661,35 @@ fn check_visitor(cx: &mut Ctx, name: &str) {
     let min_drawn = if name == "elephant" && rig.cfg.visitor_style == VisitorStyle::Dali { 0.06 } else { 0.15 };
     let mut pass = drawn > min_drawn && left_at.is_some() && changed > 0.0002 && petted != Some(false);
     if name == "elephant" {
-        let blue_after = after.count([0, 0, W as i32, H as i32], |_, _, p| bluish(p)).0;
-        detail += &format!("; window-coloured (blue) grain pixels {blue_before} -> {blue_after}");
-        pass &= blue_after * 2 < blue_before;
+        // It eats what it was fed, not more, and mostly the window-coloured grains, though
+        // they are a few percent of the sand. Counted on the grid: blue pixels alone would
+        // track only the third of the heap that ends up under its body.
+        let grains_after = grains(&mut rig);
+        let eaten = grains_before.0 - grains_after.0;
+        let coloured = grains_before.1 - grains_after.1;
+        let share = coloured as f32 / eaten.max(1) as f32;
+        detail += &format!(
+            "; ate {eaten} grains (fed {FEED}), {:.0}% of them window-coloured (those are {:.1}% of all sand)",
+            share * 100.0,
+            grains_before.1 as f32 * 100.0 / grains_before.0.max(1) as f32
+        );
+        pass &= (eaten as f32 - FEED as f32).abs() <= 0.1 * FEED as f32 && share > 0.5;
     }
     cx.record(&format!("{name}: visits, acts on the sand, leaves"), pass, detail, frames);
     if let Some(l) = look {
         cx.look(&format!("{name}: looks like {} (vision)", describe(name)), &l, &format!("Is there a cartoon drawing of {} in this image?", describe(name)));
     }
+}
+
+/// What the elephant check feeds: as many grains as the window-coloured heap holds.
+const FEED: u64 = 30_000;
+
+/// Grains on the grid: (all, window-coloured).
+fn grains(rig: &mut Rig) -> (i64, i64) {
+    let cells = rig.sim.read_grid_blocking(&rig.gpu);
+    let all = cells.iter().filter(|&&v| v & OCC != 0).count() as i64;
+    let coloured = cells.iter().filter(|&&v| v & OCC != 0 && v & PAL == 0).count() as i64;
+    (all, coloured)
 }
 
 fn check_ants(cx: &mut Ctx) {
