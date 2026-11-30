@@ -9,6 +9,8 @@ const DALI_DEPTH: i32 = 96;
 // The low sun's rise per cell, looking left from a surface point (shadows reach 1/0.2 times
 // a dune's height to its right).
 const DALI_SUN: f32 = 0.2;
+// Half-height of the sun's disc per cell of distance: how fast a shadow's edge softens.
+const DALI_PENUMBRA: f32 = 0.03;
 
 fn sand_style(c: SandPx) -> vec4<f32> {
     let cp = vec2<f32>(c.cell) + c.f;
@@ -36,28 +38,47 @@ fn sand_style(c: SandPx) -> vec4<f32> {
     } else if !own && depth == 1 {
         col = mix(col, vec3<f32>(1.0, 0.92, 0.75), 0.25);
     }
-    // Long hard shadow: a surface cell (and the band under it) is in shade when sand to its
-    // left rises above the line toward the low sun.
+    // Long shadow: a surface cell (and the band under it) is in shade when sand to its left
+    // rises above the line toward the low sun. The sun has a size, so the shadow's edge
+    // softens with distance from the dune casting it (a hard on/off per column cuts the band
+    // into vertical stripes). The march runs to the screen edge, steps growing with distance:
+    // cut short, a tall dune's shadow would end in a false lit patch with a hard seam.
     if depth < 24 {
         let top = c.cell.y - depth;
-        var lit = true;
+        // The surface height from the blurred occupancy around the top cell, so the ray's
+        // start doesn't jump a cell or more between neighbouring columns of a ragged surface.
+        var fill = 0.0;
+        for (var k = -8; k <= 8; k++) {
+            fill += sand_shade(vec2<f32>(f32(c.cell.x) + 0.5, f32(top + k) + 0.5)).r;
+        }
+        let surf = f32(top) + 9.0 - fill;
+        var lit = 1.0;
         // Marched over the blurred surface, starting a few cells up so single grains and
         // ripples don't cast stripes.
-        for (var i = 2; i < 160; i++) {
-            let x = f32(c.cell.x) + 0.5 - f32(i * 2);
-            let y = f32(top) - 2.5 - f32(i * 2) * DALI_SUN;
-            if y < 0.0 || x < 0.0 {
+        var d = 4.0;
+        for (var i = 0; i < 400; i++) {
+            let x = f32(c.cell.x) + 0.5 - d;
+            let y = surf - 2.5 - d * DALI_SUN;
+            let pen = min(1.0 + d * DALI_PENUMBRA, 8.0);
+            if x < 0.0 || y < -pen {
                 break;
             }
-            if sand_shade(vec2<f32>(x, y)).r > 0.6 {
-                lit = false;
+            // The share of the sun's disc (y - pen .. y + pen) behind sand, from taps no more
+            // than two cells apart so it changes smoothly from column to column.
+            let n = i32(ceil(pen));
+            var o = 0.0;
+            for (var t = -n; t <= n; t++) {
+                o += smoothstep(0.45, 0.75, sand_shade(vec2<f32>(x, y + pen * f32(t) / f32(n))).r);
+            }
+            o *= smoothstep(4.0, 24.0, d) / f32(2 * n + 1);
+            lit = min(lit, 1.0 - o);
+            if lit <= 0.0 {
                 break;
             }
+            d += max(2.0, d * 0.04);
         }
-        if !lit {
-            let fade = 1.0 - f32(depth) / 24.0;
-            col = mix(col, mix(col * 0.55, vec3<f32>(0.2, 0.25, 0.42), 0.4), 0.85 * fade);
-        }
+        let fade = 1.0 - f32(depth) / 24.0;
+        col = mix(col, mix(col * 0.55, vec3<f32>(0.2, 0.25, 0.42), 0.4), 0.85 * fade * (1.0 - lit));
     }
     return vec4<f32>(col, cover);
 }
