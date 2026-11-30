@@ -316,8 +316,9 @@ fn parse_hex(s: &str) -> Option<[f32; 4]> {
 }
 
 impl Palette {
-    pub fn load() -> Self {
-        let mut p = Palette {
+    /// The built-in colours, used where the theme has none.
+    pub fn builtin() -> Self {
+        Palette {
             brown: [0.55, 0.40, 0.25, 1.0],
             yellow: [0.86, 0.74, 0.47, 1.0],
             orange: [0.80, 0.55, 0.30, 1.0],
@@ -326,7 +327,11 @@ impl Palette {
             foreground: [0.85, 0.85, 0.85, 1.0],
             ansi: [0x121212, 0xcc5555, 0x77aa66, 0xd8b060, 0x6688cc, 0xb077b0, 0x66aaaa, 0xd8d8d8, 0x707070, 0xee8888, 0xa8d090, 0xf0d890, 0x99b8ee, 0xd8a8d8, 0x99d8d8, 0xf0f0f0]
                 .map(|v| [((v >> 16) & 255) as f32 / 255.0, ((v >> 8) & 255) as f32 / 255.0, (v & 255) as f32 / 255.0, 1.0]),
-        };
+        }
+    }
+
+    pub fn load() -> Self {
+        let mut p = Palette::builtin();
         // `SAND_THEME` (a theme directory holding colors.toml) overrides the current theme, for
         // checking the look in other themes offscreen.
         let path = match std::env::var_os("SAND_THEME") {

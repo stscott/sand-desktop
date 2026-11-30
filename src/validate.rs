@@ -255,6 +255,8 @@ fn base64(b: &[u8]) -> String {
 struct Check {
     name: String,
     ok: bool,
+    /// Does not apply to the style under test: reported as n/a, neither pass nor fail.
+    na: bool,
     detail: String,
     frames: Vec<PathBuf>,
 }
@@ -274,7 +276,13 @@ impl Ctx {
 
     fn record(&mut self, name: &str, ok: bool, detail: String, frames: Vec<PathBuf>) {
         println!("{} {name}: {detail}", if ok { "PASS" } else { "FAIL" });
-        self.checks.push(Check { name: name.into(), ok, detail, frames });
+        self.checks.push(Check { name: name.into(), ok, na: false, detail, frames });
+    }
+
+    /// A check that does not apply to the style under test, with the reason.
+    fn not_applicable(&mut self, name: &str, detail: String, frames: Vec<PathBuf>) {
+        println!("N/A  {name}: {detail}");
+        self.checks.push(Check { name: name.into(), ok: true, na: true, detail, frames });
     }
 
     /// A vision check, recorded as its own row; skipped without --vision.
@@ -290,16 +298,22 @@ impl Ctx {
     fn report(&self) -> std::io::Result<()> {
         let mut s = String::from("# sand-desktop validation\n\n| | check | detail |\n|---|---|---|\n");
         for c in &self.checks {
-            s += &format!("| {} | {} | {} |\n", if c.ok { "PASS" } else { "**FAIL**" }, c.name, c.detail.replace('|', "/"));
+            s += &format!("| {} | {} | {} |\n", c.verdict(), c.name, c.detail.replace('|', "/"));
         }
         s += "\n## Frames\n\n";
         for c in &self.checks {
             for f in &c.frames {
                 let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                s += &format!("**{}** ({})\n\n![{name}]({name})\n\n", c.name, if c.ok { "pass" } else { "fail" });
+                s += &format!("**{}** ({})\n\n![{name}]({name})\n\n", c.name, c.verdict().trim_matches('*').to_lowercase());
             }
         }
         std::fs::write(self.out.join("report.md"), s)
+    }
+}
+
+impl Check {
+    fn verdict(&self) -> &'static str {
+        if self.na { "n/a" } else if self.ok { "PASS" } else { "**FAIL**" }
     }
 }
 
@@ -694,19 +708,119 @@ fn check_ants(cx: &mut Ctx) {
     );
 }
 
+/// Which theme colours a sand style draws theme-coloured sand with, read from its shader
+/// (`src/sand/<style>.wgsl`), so the theme check knows what has to follow the theme.
+enum ThemeUse {
+    /// The sand colours (brown, orange, yellow), alone or blended half and half with fixed colours.
+    Sand,
+    /// Fixed colours tinted by a small share of the sand colours: a smaller hue shift counts.
+    Tint,
+    /// Bright marks (glyphs, stars) in the grain colours over a dim ground: the marks are judged.
+    Marks,
+    /// The theme foreground on the background (ink on paper), not the sand colours.
+    Ink,
+    /// Shades of the theme accent, not the sand colours.
+    Accent,
+    /// Fixed colours only: no theme colour reaches theme-coloured sand. Reported as n/a.
+    Unused(&'static str),
+}
+
+fn theme_use(s: crate::config::SandStyle) -> ThemeUse {
+    use crate::config::SandStyle as S;
+    match s {
+        // Term snaps the sand colours to the nearest of the theme's terminal colours.
+        S::Normal | S::Pixel | S::Term | S::Woodcut | S::Comic | S::Cutout | S::Clay | S::Monet | S::Dali | S::Mosaic => ThemeUse::Sand,
+        // Marble warms its cream stone 12% toward the theme; vangogh mixes 35% of it into its
+        // ochre strokes (half that in shadow strokes); underpainting, impasto accents and the
+        // surface dashes are fixed colours.
+        S::Marble | S::Vangogh => ThemeUse::Tint,
+        S::Ascii | S::Constellation => ThemeUse::Marks,
+        S::Mono => ThemeUse::Ink,
+        S::Crt | S::Blueprint => ThemeUse::Accent,
+        S::Deco => ThemeUse::Unused("deco draws fixed gold fans on a dark ground; only dissolved-window grains fill the fans with their own colour"),
+        S::Psychedelic => ThemeUse::Unused("psychedelic draws fixed saturated bands; only dissolved-window grains turn their hue"),
+    }
+}
+
+/// How blue a pixel's colour is, independent of brightness (b - r over r + g + b; very dark
+/// pixels damped).
+fn tint(p: [u8; 3]) -> f32 {
+    let [r, g, b] = p.map(f32::from);
+    (b - r) / (r + g + b).max(60.0)
+}
+
+/// The built-in theme (warm), or with the colours the style draws with turned blue. Built-in
+/// either way, terminal colours included, so the result does not depend on SAND_THEME.
+fn theme_palette(u: &ThemeUse, blue: bool) -> Palette {
+    let mut p = Palette::builtin();
+    if blue {
+        match u {
+            ThemeUse::Ink => {
+                p.foreground = [0.35, 0.50, 0.95, 1.0];
+                p.background = [0.05, 0.08, 0.35, 1.0];
+            }
+            ThemeUse::Accent => p.accent = [0.20, 0.35, 0.95, 1.0],
+            ThemeUse::Sand | ThemeUse::Tint | ThemeUse::Marks | ThemeUse::Unused(_) => {
+                p.brown = [0.15, 0.25, 0.70, 1.0];
+                p.orange = [0.20, 0.35, 0.85, 1.0];
+                p.yellow = [0.35, 0.50, 0.95, 1.0];
+            }
+        }
+    }
+    p
+}
+
 fn check_theme(cx: &mut Ctx) {
+    const NAME: &str = "theme: palette grains follow the theme colours";
+    let rule = theme_use(sand_style());
     let (mut rig, _) = rig(0x5eed_0007);
     rig.run(300);
-    let mut pal = Palette::load();
-    pal.brown = [0.15, 0.25, 0.70, 1.0];
-    pal.orange = [0.20, 0.35, 0.85, 1.0];
-    pal.yellow = [0.35, 0.50, 0.95, 1.0];
-    rig.sim.set_render_params(&rig.gpu, &rig.cfg, &pal, rig.cfg.cell_px as f32, false);
-    let f = frame(&mut rig);
+    let mut render = |blue: bool| {
+        rig.sim.set_render_params(&rig.gpu, &rig.cfg, &theme_palette(&rule, blue), rig.cfg.cell_px as f32, false);
+        frame(&mut rig)
+    };
+    let warm = render(false);
+    let f = render(true);
     let floor = [0, H as i32 - 60, W as i32, H as i32];
-    let blue = f.frac(floor, |_, _, p| bluish(p));
     let shot = cx.save(&f.crop([0, H as i32 - 400, W as i32, H as i32]), "theme");
-    cx.record("theme: palette grains follow the theme colours", blue > 0.4, format!("{:.0}% of the bottom strip turned blue with a blue palette", blue * 100.0), vec![shot]);
+    // A pixel whose colour moved clearly toward blue between the warm and the blue theme and
+    // ended up blue (b > r), so a warm colour that only goes dark or grey does not count. Tint
+    // styles keep part of their fixed warm colours, so for them the shift alone counts.
+    let tinted = matches!(rule, ThemeUse::Tint);
+    let min_shift = if tinted { 0.04 } else { 0.15 };
+    let bluer = |x: i32, y: i32, p: [u8; 3]| tint(p) - tint(warm.px(x, y)) > min_shift && (tinted || tint(p) > 0.0);
+    let what = match rule {
+        ThemeUse::Ink => "theme foreground and background (it draws in those, not the sand colours)",
+        ThemeUse::Accent => "theme accent (it draws in its shades, not the sand colours)",
+        ThemeUse::Tint => "theme sand colours (it only tints fixed colours with them, so a slight shift counts)",
+        _ => "theme sand colours",
+    };
+    match rule {
+        ThemeUse::Unused(why) => {
+            // Say so rather than pass, and keep the claim true: if the style starts using the
+            // sand colours, it needs a rule here.
+            let changed = f.diff(&warm, floor, 0);
+            if changed == 0.0 {
+                cx.not_applicable(NAME, format!("n/a: style does not use the sand palette: {why} (blue theme sand colours change nothing)"), vec![shot]);
+            } else {
+                cx.record(NAME, false, format!("listed as not using the sand palette ({why}), but {:.1}% of the bottom strip changed with it: give it a rule in theme_use", changed * 100.0), vec![shot]);
+            }
+        }
+        ThemeUse::Marks => {
+            // Glyphs and stars are bright; the dim ground and haze between them are not judged.
+            // Only marks lit in both renders count: ascii picks dimmer glyphs for a darker
+            // palette, and a glyph that went out is not one that turned blue.
+            let lit = |p: [u8; 3]| p.into_iter().max().unwrap_or(0) > 100;
+            let marks = f.count(floor, |x, y, p| lit(p) && lit(warm.px(x, y))).0;
+            let moved = f.count(floor, |x, y, p| lit(p) && lit(warm.px(x, y)) && bluer(x, y, p)).0;
+            let share = moved as f32 / marks.max(1) as f32;
+            cx.record(NAME, marks >= 200 && share > 0.4, format!("{:.0}% of the {marks} bright marks (glyphs, stars) in the bottom strip turned bluer with blue {what}", share * 100.0), vec![shot]);
+        }
+        _ => {
+            let blue = f.frac(floor, bluer);
+            cx.record(NAME, blue > 0.4, format!("{:.0}% of the bottom strip turned bluer with blue {what}", blue * 100.0), vec![shot]);
+        }
+    }
 }
 
 fn check_persist(cx: &mut Ctx) {
@@ -1132,7 +1246,9 @@ pub fn main(args: &[String]) -> i32 {
         live_checks(&mut cx, exe);
     }
     let failed = cx.checks.iter().filter(|c| !c.ok).count();
-    println!("\n{} checks, {failed} failed, {:.0} s; report: {}", cx.checks.len(), t.elapsed().as_secs_f32(), out.join("report.md").display());
+    let na = cx.checks.iter().filter(|c| c.na).count();
+    let na = if na > 0 { format!(", {na} not applicable to this style") } else { String::new() };
+    println!("\n{} checks, {failed} failed{na}, {:.0} s; report: {}", cx.checks.len(), t.elapsed().as_secs_f32(), out.join("report.md").display());
     if let Err(e) = cx.report() {
         eprintln!("validate: report: {e}");
     }
