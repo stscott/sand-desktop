@@ -306,11 +306,14 @@ impl Ctx {
 /// The visitor style every rig uses (`--style`).
 static STYLE: std::sync::OnceLock<VisitorStyle> = std::sync::OnceLock::new();
 
-/// Defaults (not the user's config file), so results don't depend on local tweaks.
+/// Defaults (not the user's config file), so results don't depend on local tweaks; only the
+/// `--style` and `--sand-style` under test.
+fn test_cfg() -> Config {
+    Config { visitor_style: *STYLE.get().unwrap_or(&VisitorStyle::Smooth), sand_style: sand_style(), ..Config::default() }
+}
+
 fn rig(seed: u64) -> (Rig, Rng) {
-    let mut cfg = Config::default();
-    cfg.visitor_style = *STYLE.get().unwrap_or(&VisitorStyle::Smooth);
-    cfg.sand_style = sand_style();
+    let cfg = test_cfg();
     let c = cfg.cell_px as i32;
     let mut rng = Rng::new(seed);
     let grid = Grid::initial(W as i32 / c, H as i32 / c, cfg.density, cfg.wind, &mut rng);
@@ -719,7 +722,7 @@ fn check_persist(cx: &mut Ctx) {
         (_, None) => (false, "load found nothing".into()),
         (Ok(()), Some(d)) => {
             let grid = Grid { w: gw as i32, h: gh as i32, data: d };
-            let mut back = Rig::new(Config::default(), &grid);
+            let mut back = Rig::new(test_cfg(), &grid);
             let b = frame(&mut back);
             let diff = b.diff(&a, [0, 0, W as i32, H as i32], 0);
             (diff == 0.0, format!("restored sand differs in {:.4}% of pixels", diff * 100.0))
