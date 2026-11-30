@@ -125,6 +125,9 @@ sand_style = "normal"     # normal pixel term mono ascii crt blueprint woodcut c
   11.3 ms a frame (`psychedelic`, `mosaic` and `constellation` 8.4-9.7 ms, `smooth` 1.6 ms).
   Those are wall-clock times with the GPU waited on every frame, so they somewhat overstate
   the live cost. Settled sand is not redrawn, so the cost only applies while something moves.
+- `dali` is the most expensive visitor style, mostly for the long legs. On an RTX 3080 Ti at
+  4K (3840x2134) one visitor takes about 2-3 ms of a frame (camel 2.55 ms, elephant 2.94 ms,
+  ostrich 1.79 ms) against about 0.05 ms in `smooth`, inside the 8.3 ms of a 120 Hz frame.
 
 More detail per sand style is in [Sand styles](#sand-styles) under Config.
 
@@ -260,8 +263,10 @@ Try `./demo.sh` in a terminal for a guided tour of every trick.
   elephant walks in from the nearer screen edge, lowers its trunk onto the biggest heap
   (window-coloured sand first), vacuums it up in a visible stream (a GPU suck pass removes
   the grains and turns them into particles flying into the trunk tip), curls the trunk, shoots
-  the load into its mouth, chews, and walks off. A visit lasts about 20-35 s; `feed all` takes
-  several visits.
+  the load into its mouth, chews, and walks off. It eats what it was fed (the `ctl feed`
+  amount, or enough to bring the total back below `max_grains`) and then stops pulling, so
+  visits are short: about 18 s in the validation scene, where it used to keep eating until
+  the spot ran dry and stayed 26-32 s. `feed all` takes several visits.
 - **Ants:** after `ants_after_mins` of undisturbed sand (or `ctl ants spawn`), a few ants walk
   in, found a colony in the deepest sand and dig: a slanted shaft, branches and chambers,
   carrying one grain at a time up to a gentle cone-shaped mound a little way from the entrance;
@@ -327,7 +332,7 @@ sand-desktop ctl ants grow N           # add N ants to the colony now (and wake 
 sand-desktop ctl sand STYLE|toggle     # how the sand is drawn (see sand_style); toggle cycles (kept across restarts)
 sand-desktop ctl status                # grid, state (active/idle/hidden), grains, steps, elephant, ants
 sand-desktop ctl quit
-sand-desktop debug-render --scenario dune|window-slide|dissolve|drop|stream|spike|elephant|ants|visit:NAME [--frames N] [--out PREFIX]
+sand-desktop debug-render --scenario dune|window-slide|dissolve|drop|stream|spike|elephant|ants|visit:NAME|frametime:NAME [--frames N] [--out PREFIX]
 ```
 
 The control socket is `$XDG_RUNTIME_DIR/sand-desktop.sock`.
@@ -494,7 +499,8 @@ sand-desktop validate --style pixel    # draw the visitors in another style (def
   a heap of its own colours with nothing left hanging, falling sand accelerates, a tall column
   slumps, ants dig visible tunnels, palette grains follow the theme, saved sand comes back
   pixel-identical, and every visitor is drawn, changes the sand, can be petted (where it
-  can), and leaves; the elephant eats the window-coloured grains.
+  can), and leaves; the elephant eats what it was fed (within 10%), mostly window-coloured
+  grains.
 - **Live** (`--live`, needs Hyprland, `foot`, `mpv` and `grim`, and the service stopped:
   `sand-desktop off`): a second instance runs on a free workspace with visitors off. It checks
   that sand is drawn over a real window and slides off it, the dunes sit in front of a window
